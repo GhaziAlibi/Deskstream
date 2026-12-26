@@ -49,7 +49,13 @@ docker exec deskstream-relay-1 deskstream-server allow
 
 ### Getting the `deskstream` command
 
-Download it from the [releases](https://github.com/GhaziAlibi/Deskstream/releases):
+On Arch and CachyOS, install [`deskstream-bin`](https://aur.archlinux.org/packages/deskstream-bin) from the AUR, or [`deskstream`](https://aur.archlinux.org/packages/deskstream) to compile it:
+
+```sh
+yay -S deskstream-bin
+```
+
+Or download it from the [releases](https://github.com/GhaziAlibi/Deskstream/releases):
 
 | System | File | Also needs |
 |---|---|---|
@@ -76,7 +82,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** `deploy/deskstream.service` on Linux. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
+**Start sharing at login:** `systemctl --user enable --now deskstream` with the AUR packages, or `deploy/deskstream.service` on other Linux systems. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
 ## Two ways to host it on a VPS
 
@@ -243,6 +249,8 @@ target/release/examples/relay_load URL CODE 40 10       # relay delay and loss a
 ## Releasing
 
 Every change to `main` becomes a release: GitHub builds and tests everything, then publishes the image and the downloads. The last number of the version goes up by itself. For a larger step, set `version` in `Cargo.toml`, such as `0.2.0`, and build once so that `Cargo.lock` follows. Pull requests are built and tested the same way, without publishing.
+
+After a release, the two AUR packages in `deploy/aur` are built from it and updated. This needs the secret `AUR_SSH_KEY` in the repository: a private key that is registered in the AUR account. Without it, only that step is skipped. The versions in `deploy/aur` stay as they are, as the right ones are filled in on the way.
 
 ## Not there yet
 
