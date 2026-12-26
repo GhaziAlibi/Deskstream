@@ -49,19 +49,21 @@ pub fn set(dir: &Path, pin: &str) -> Result<()> {
 }
 
 /// Not shown while typing, as somebody may be watching this very screen.
-pub fn ask(dir: &Path) -> Result<()> {
-    let pin = if stdin().is_terminal() {
-        let pin = rpassword::prompt_password("New PIN, at least 6 characters: ")?;
-        if rpassword::prompt_password("Again: ")? != pin {
+pub fn prompt(what: &str) -> Result<String> {
+    if stdin().is_terminal() {
+        let typed = rpassword::prompt_password(format!("{what}: "))?;
+        if rpassword::prompt_password("Again: ")? != typed {
             bail!("the two are different; nothing was changed");
         }
-        pin
-    } else {
-        let mut line = String::new();
-        stdin().read_line(&mut line)?;
-        line.trim_end_matches(['\r', '\n']).into()
-    };
-    set(dir, &pin)?;
+        return Ok(typed);
+    }
+    let mut line = String::new();
+    stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).into())
+}
+
+pub fn ask(dir: &Path) -> Result<()> {
+    set(dir, &prompt("New PIN, at least 6 characters")?)?;
     println!("Saved. Paired browsers must enter it on their next visit. Guests are not asked.");
     Ok(())
 }

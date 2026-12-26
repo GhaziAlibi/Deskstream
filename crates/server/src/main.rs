@@ -21,7 +21,6 @@ deskstream-server [--config FILE] COMMAND
   stop             stop it and do not start it again
   run              run in this terminal or in a container; needs no config file
   enroll NAME      print a one-time code that registers a machine called NAME
-  password USER    ask for a password and print the [login] that makes the page ask for it
   devices          list registered machines
   remove NAME      unregister a machine
 
@@ -47,9 +46,6 @@ fn main() -> Result<()> {
         ["start"] => return service::start(&path),
         ["stop"] => return service::stop(),
         _ => {}
-    }
-    if let ["password", user] = args[..] {
-        return login::ask(user, &path);
     }
     let cfg = config::load(&path)?;
     let store = store::Store::new(&cfg.state_dir)?;

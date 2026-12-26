@@ -6,6 +6,7 @@ pub mod cc;
 pub mod e2e;
 pub mod fec;
 pub mod frame;
+pub mod login;
 pub mod msg;
 pub mod packet;
 pub mod probe;

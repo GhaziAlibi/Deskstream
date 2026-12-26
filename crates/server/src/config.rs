@@ -1,7 +1,7 @@
-use crate::login::Account;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{net::IpAddr, path::PathBuf};
+use wire::login::Account;
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]

@@ -124,11 +124,13 @@ With `public_url` set, browsers get in only through the proxy. The relay refuses
 
 ## Login
 
-To make the page ask for a user and a password, run this on the server and put what it prints at the end of `/etc/deskstream/server.toml`:
+To make the page ask for a user and a password, run this on your computer, with the same `deskstream` that shares the screen:
 
 ```sh
-deskstream-server password USER
+deskstream password USER
 ```
+
+Put what it prints at the end of `/etc/deskstream/server.toml` on the server:
 
 ```toml
 [login]
@@ -136,7 +138,7 @@ user = "me"
 password = "pbkdf2-sha256:600000:..."   # a hash; the password itself is refused here
 ```
 
-Then `sudo systemctl restart deskstream-server`. With the Docker Compose files, run `docker exec -it deskstream-relay-1 deskstream-server password USER`, put the two values in `deploy/.env` as `LOGIN_USER` and `LOGIN_PASSWORD`, and run `docker compose ... up -d` again.
+Then, on the server, `sudo systemctl restart deskstream-server`. With the Docker Compose files, put the two values in `deploy/.env` as `LOGIN_USER` and `LOGIN_PASSWORD`, and run `docker compose ... up -d` again.
 
 - A browser stays logged in for 30 days, or until you click **Log out**. Changing the user or the password logs out all of them.
 - After 10 wrong tries, an address has to wait 15 minutes.

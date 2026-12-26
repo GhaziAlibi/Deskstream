@@ -1907,7 +1907,6 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
- "rpassword",
  "rustls",
  "rustls-acme",
  "serde",

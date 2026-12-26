@@ -25,6 +25,7 @@ deskstream [--config FILE] COMMAND
   viewers             list paired browsers
   unpair FINGERPRINT  remove one
   pin [--remove]      set a PIN that paired browsers must enter on every visit
+  password USER       print the login for the server's page, to put in the server's config
   invite              print a link that lets one guest watch, while sharing with guests is on
   kick FINGERPRINT    remove a guest
   servers             list the servers this machine is online at
@@ -86,6 +87,14 @@ fn main() -> Result<()> {
         }
         ["pin"] => pin::ask(&config::load(&path)?.dir),
         ["pin", "--remove"] => pin::remove(&config::load(&path)?.dir),
+        ["password", user] => {
+            let password = pin::prompt(&format!("New password for {user}, at least {} characters", wire::login::LENGTH.start()))?;
+            let text = toml::to_string(&wire::login::Account::new(user, &password)?)?;
+            // Apart from the part to copy, so that only that ends up in a file.
+            eprintln!("Put this at the end of server.toml on the server, in place of any [login] there, and restart it:\n");
+            print!("[login]\n{text}");
+            Ok(())
+        }
         ["invite"] => {
             let cfg = config::load(&path)?;
             let t = trust::Trust::new(&cfg.dir);

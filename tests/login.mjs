@@ -41,6 +41,7 @@ async function check(name, f) {
   catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.message}`); }
 }
 const server = (args, input) => execFileSync(bin('deskstream-server'), ['--config', relayToml, ...args], { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
+const client = (args, input) => execFileSync(bin('deskstream'), args, { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
 
 /** Terminates TLS and lets nobody through without its own cookie. */
 function startProxy() {
@@ -80,11 +81,11 @@ try {
   let login;
   writeFileSync(relayToml, `domain = "127.0.0.1"\n${base}`);
   await check('the password is hashed, and one in the open is refused', () => {
-    assert.throws(() => server(['password', USER], '1234567\n'), /8 to 256/);
-    login = server(['password', USER], `${PASSWORD}\n`);
+    assert.throws(() => client(['password', USER], '1234567\n'), /8 to 256/);
+    login = client(['password', USER], `${PASSWORD}\n`);
     assert(login.startsWith('[login]') && !login.includes(PASSWORD));
     writeFileSync(relayToml, `domain = "127.0.0.1"\n${base}[login]\nuser = "${USER}"\npassword = "${PASSWORD}"\n`);
-    assert.throws(() => server(['devices']), /deskstream-server password me/);
+    assert.throws(() => server(['devices']), /deskstream password me/);
   });
   writeFileSync(relayToml, `domain = "127.0.0.1"\n${base}${login}`);
   let relay = start('deskstream-server', ['--config', relayToml, 'run']);
@@ -269,7 +270,7 @@ try {
     const cookie = (await me.cookies()).map((c) => `${c.name}=${c.value}`).join('; ');
     relay.kill();
     await until('the relay to stop', () => relay.exitCode !== null || relay.signalCode);
-    writeFileSync(relayToml, `domain = "127.0.0.1"\n${base}${server(['password', USER], `${PASSWORD}\n`)}`);
+    writeFileSync(relayToml, `domain = "127.0.0.1"\n${base}${client(['password', USER], `${PASSWORD}\n`)}`);
     relay = start('deskstream-server', ['--config', relayToml, 'run']);
     await until('relay', () => relay.log.includes('relay ready'));
     assert(JSON.parse((await ask('GET', '/config.json', null, { Cookie: cookie })).text).locked);
