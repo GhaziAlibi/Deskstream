@@ -1,0 +1,250 @@
+# Deskstream
+
+Share a Windows or Linux screen at 120 fps through your own server, and watch it in any current browser. Two small programs, no WebRTC.
+
+```
+machine (capture, encode, encrypt) ──QUIC──▶ relay on your VPS ──QUIC──▶ browser (decrypt, decode, draw)
+```
+
+Everything runs on port 443: HTTP/3 (UDP) for media, HTTPS (TCP) for the page and as a fallback where UDP is blocked. The relay only ever holds ciphertext.
+
+## Use it
+
+**On the server** (Linux with systemd, and Rust to compile it; or [use Docker](#in-a-container)):
+
+```sh
+cargo build --release -p server
+./target/release/deskstream-server start
+```
+
+It asks for your password once, installs itself, and runs now and after every reboot. It uses port 8443, TCP and UDP, and never touches your firewall: open the port yourself where one is in the way. `deskstream-server stop` turns it off.
+
+**On each computer to share**, within 10 minutes:
+
+```sh
+deskstream join SERVER_IP
+```
+
+It prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. Next time, the same command starts sharing again, at any time.
+
+After those 10 minutes no new computer can join until you run `deskstream-server allow`, which does not interrupt anyone.
+
+### In a container
+
+Only the relay runs in Docker. `deskstream` itself needs the screen, so it is installed on the computer you share. On a home network or a VPN:
+
+```sh
+docker run -d --name deskstream --restart unless-stopped -p 8443:8443/tcp -p 8443:8443/udp -v deskstream:/var/lib/deskstream ghcr.io/ghazialibi/deskstream
+docker exec deskstream deskstream-server allow      # then join with the address of the Docker host
+```
+
+To build the image yourself: `docker build -t ghcr.io/ghazialibi/deskstream .`
+
+On a VPS, copy `deploy/.env.example` to `deploy/.env`, fill it in, and start one of the two setups [described below](#two-ways-to-host-it-on-a-vps). This needs Docker Compose 2.23.1 or later.
+
+```sh
+docker compose -f deploy/compose.direct.yaml up -d          # or deploy/compose.cloudflare.yaml
+docker exec deskstream-relay-1 deskstream-server allow
+```
+
+### Getting the `deskstream` command
+
+Download it from the [releases](https://github.com/GhaziAlibi/Deskstream/releases):
+
+| System | File | Also needs |
+|---|---|---|
+| Windows | `deskstream-windows-x86_64.zip` | |
+| Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus` |
+| Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0` |
+
+The Linux files fit only the FFmpeg version of that system. If yours says that `libavcodec.so` is missing, compile it.
+
+**Compile it** on Linux (Arch, CachyOS):
+
+```sh
+sudo pacman -S --needed base-devel ffmpeg pipewire opus      # and rust, if you do not use rustup
+cargo build --release -p client
+sudo install -m755 target/release/deskstream /usr/local/bin/
+```
+
+Windows, compiled on Linux with MinGW-w64 and CMake:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
+```
+
+**Start sharing at login:** `deploy/deskstream.service` on Linux, `deploy/windows-autostart.ps1` on Windows.
+
+## Two ways to host it on a VPS
+
+| | Direct | Behind Cloudflare |
+|---|---|---|
+| Browsers use | QUIC, or TCP where UDP is blocked | TCP only: more delay, and stutter on bad networks |
+| Open to the internet | port 443, TCP and UDP | nothing, or one UDP port |
+| Login before the page | no | yes, with Cloudflare Access |
+| Guests | open the link | also have to pass that login |
+| Who could alter the page | whoever runs the VPS | also Cloudflare |
+
+Set a PIN (below) with either one.
+
+### Direct
+
+With a real certificate the browser shows no warning. Point the domain at the server, put this in `/etc/deskstream/server.toml`, open port 443 for TCP and UDP, and run `deskstream-server start`:
+
+```toml
+domain = "stream.example.com"
+acme_email = "you@example.com"
+```
+
+Then use `deskstream join stream.example.com`.
+
+To put it behind a proxy of your own and keep the speed, pass TCP and UDP through unchanged: nginx `stream`, or Traefik TCP and UDP routers with TLS passthrough.
+
+### Behind Cloudflare
+
+This also works with any other HTTP proxy that carries WebSockets. HTTP proxies do not forward QUIC, so browsers use TCP, and computers connect to the relay past the proxy.
+
+1. Put [`deploy/server-cloudflare.toml`](deploy/server-cloudflare.toml) in `/etc/deskstream/server.toml` with your own name, and run `deskstream-server start`.
+2. In Cloudflare, create a tunnel and an Access application for that name. [`deploy/cloudflared.yml`](deploy/cloudflared.yml) shows the tunnel's settings.
+3. Let your computers reach UDP port 8443: through a VPN such as Tailscale or WireGuard, or by opening it in the firewall. TCP can stay closed.
+4. On each computer, `deskstream join ADDRESS`, with the address of the VPS in the VPN, or its public one. Links it prints have the public name.
+
+In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access".
+
+With `public_url` set, browsers get in only through the proxy. The relay refuses their connections over TCP from any address not in `trusted_proxies`, and over QUIC altogether. If the proxy runs in another container, add its network there and do not publish the TCP port, because Docker can make outside connections look as if they came from that network.
+
+## PIN
+
+A paired browser is enough to control the machine. To ask for a PIN as well, on every visit:
+
+```sh
+deskstream pin              # deskstream pin --remove to stop
+```
+
+The machine checks it, not the relay. After 10 wrong tries in a row, that browser is no longer paired. A page that loses its connection can return within 5 minutes without the PIN. Guests are not asked.
+
+## Config
+
+`~/.config/deskstream/client.toml`, or `%APPDATA%\deskstream\client.toml`:
+
+```toml
+server = "https://203.0.113.5:8443"
+
+[share]
+enabled = true
+allow_input = true      # mouse and keyboard
+clipboard = false       # text, both ways
+files = false           # send files to and get them from Downloads/Deskstream
+microphone = false      # let a viewer speak into a microphone on this machine
+microphone_device = "CABLE Input"  # Windows: the output of a virtual cable
+audio = true
+resolution = "native"   # or a limit such as "1440p", "1080p"
+display = "primary"     # or "0", "1", ...: the one to begin with. Viewers can switch
+fps = 120
+max_mbps = 40           # including error correction
+min_scale = 0.5         # lower the resolution this far before the frame rate suffers
+codecs = ["hevc", "h264"]
+encoder = "auto"        # Linux: nvenc, vaapi, vulkan, software
+gpu = ""                # Linux: "/dev/dri/renderD129" with more than one GPU
+zero_copy = false       # Linux, AMD/Intel: skip the copy through memory. Experimental
+```
+
+### Finding the best settings
+
+`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Stop `share` while it runs, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
+
+On the device you watch from, "Test this connection" on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
+
+### Several displays
+
+With more than one, the viewer has a menu to switch between them, which changes the picture for everyone watching. On Wayland, select every display you want to use if the permission dialog asks. Restart `deskstream share` after connecting another one.
+
+### Files
+
+With `files = true`, the sidebar has a **Files** tab. Drop files on the picture to upload them, or download what is in the machine's `Downloads/Deskstream` folder. Only that folder can be reached, not its subfolders or links in it, and nothing in it is ever replaced: a second `a.txt` becomes `a (1).txt`. Guests have no access.
+
+Downloads start slowly and give way to the video. Transfers end when you leave the viewer, and an unfinished one has to start again.
+
+### Recording
+
+**Record** in the viewer saves picture and sound as MP4. Size, frame rate and quality are set under **Recordings** in the sidebar, for each browser: 720p, 60 fps and high quality unless you change them. The browser encodes the recording itself, which takes some processor time on the device you watch from. When you stop, the file goes to your downloads. A copy stays in the browser, listed under **Recordings** in the sidebar and on the first page, until you delete it. If the browser is closed in the middle, what was recorded so far is in that list too, except for about the last second.
+
+The size **As received** saves the stream without encoding it again. A change of size or codec then starts a new file, for example when you switch displays or a slow network lowers the resolution. The machine also sends a full picture once a minute, so that players can jump, and small text blurs for a moment each time. Browsers that cannot encode H.264 always record this way.
+
+After a lost connection, recording goes on in a new file.
+
+### Microphone
+
+With `microphone = true`, the viewer has a **Microphone** button, and apps on the machine can choose "Deskstream microphone". It is there for as long as `deskstream share` runs, and silent unless somebody speaks. One viewer speaks at a time: whoever turns theirs on last. It goes off when the viewer leaves or loses the connection. Guests cannot speak, and your own voice is not in recordings.
+
+On Windows, apps only see microphones that a driver provides. Install a virtual cable such as VB-CABLE, and choose its "CABLE Output" as the microphone in the app. `microphone_device` is for cables with another name.
+
+### Letting guests watch
+
+In the sidebar, **Share** lets other people watch and gives you a link for one guest, which works once and for 5 minutes. Guests get picture and sound, and no control. **Members** lists them, with a Kick button for each. Sharing ends, and every guest with it, when you click **Stop sharing**, close the page or lose the connection.
+
+A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
+
+Other commands: `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
+
+`DESKSTREAM_DEBUG=1` logs frame counts and what viewers report. `DESKSTREAM_FFMPEG_LOG=1` shows FFmpeg's messages.
+
+## How it keeps the frame rate
+
+- The client sends a frame as soon as the screen changes, and repeats the last one when it does not.
+- Lost packets are rebuilt from 10–60% Reed-Solomon redundancy that follows the measured loss.
+- When packets start to queue, the bitrate drops, then the resolution. The frame rate is never an option.
+- It cannot exceed what the display runs at. Set the display to 120 Hz or more.
+- Safari draws at most 60 fps until "Prefer Page Rendering Updates near 60fps" is turned off in its feature flags.
+- The frame rate in the viewer's statistics counts frames drawn. The screen shows no more than its refresh rate.
+- Sound travels in 5 ms packets, each sent twice. The browser holds only as much as the network's unevenness calls for, and **Statistics** in the sidebar shows how much. Browsers stay silent until the page is clicked or a key is pressed.
+- With several viewers, everyone gets the stream the slowest one can take. Guests do not count.
+
+## Security
+
+- Machines join during the 10 minutes after `deskstream-server start` or `allow`, or with a one-time code from `deskstream-server enroll`; browsers pair with a one-time code or link. Each has its own Ed25519 key. The browser stores its key so that scripts cannot read it.
+- The viewer and the machine agree on keys with X25519, signed by both, then use AES-256-GCM. A pairing link carries the machine's public key, and with a code the machine proves its key to the browser, so the relay cannot pose as the machine.
+- The media key changes whenever somebody joins or leaves.
+- Guests are limited by the machine, not by the page: it ignores their input, voice, clipboard and commands, and refuses them files. Nothing can stop a guest from recording what they see.
+- With a PIN, a stolen browser or pairing code is not enough. The PIN is stored only as a salted hash, on the machine.
+- The machine checks every viewer itself. A compromised relay cannot let one in.
+- One limit: the browser gets its page from the relay, so a compromised relay could serve a page that leaks what you see and the PIN you type. Behind Cloudflare, the same goes for Cloudflare.
+
+## Tests
+
+```sh
+cargo test --release
+node tests/vectors.mjs                                  # JavaScript against Rust formats
+node tests/record.mjs                                   # recordings, checked with FFmpeg
+cargo build --release --bins --examples
+node tests/e2e.mjs                                      # relay, client and Chrome; needs playwright
+node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
+tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
+target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps
+```
+
+## Releasing
+
+Every change to `main` becomes a release: GitHub builds and tests everything, then publishes the image and the downloads. The last number of the version goes up by itself. For a larger step, set `version` in `Cargo.toml`, such as `0.2.0`, and build once so that `Cargo.lock` follows. Pull requests are built and tested the same way, without publishing.
+
+## Not there yet
+
+- A native viewer. The browser is the only one; `deskstream view NAME` opens it.
+- On Windows, UAC prompts and the lock screen are not visible, which would take a service running as SYSTEM.
+- On Linux, the login screen is not reachable, because Wayland gives access only inside a session.
+- AV1.
+
+## Layout
+
+```
+crates/wire      packets, error correction, encryption, messages
+crates/media     capture, encoding, sound, input; linux.c is the PipeWire and FFmpeg part
+crates/client    deskstream
+crates/server    deskstream-server
+web/             the viewer: plain JavaScript, no build step, compiled into the relay
+```
+
+## License
+
+[MIT](LICENSE)

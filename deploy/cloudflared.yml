@@ -1,0 +1,13 @@
+# /etc/cloudflared/config.yml for a tunnel to a relay on the same server.
+tunnel: TUNNEL_ID
+credentials-file: /etc/cloudflared/TUNNEL_ID.json
+ingress:
+  - hostname: stream.example.com
+    service: https://127.0.0.1:8443
+    originRequest:
+      noTLSVerify: true         # the relay made its own certificate, and this stays on one machine
+      access:                   # refuse what did not pass the login of Cloudflare Access
+        required: true
+        teamName: YOUR_TEAM
+        audTag: [AUD_TAG_OF_THE_ACCESS_APPLICATION]
+  - service: http_status:404

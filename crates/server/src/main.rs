@@ -1,0 +1,161 @@
+//! Relay: authenticates devices, forwards ciphertext between them, serves the viewer page.
+
+mod config;
+mod http;
+mod relay;
+#[cfg(target_os = "linux")]
+mod service;
+mod store;
+mod tls;
+
+use anyhow::{Context, Result, bail};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+const USAGE: &str = "\
+deskstream-server [--config FILE] COMMAND
+
+  start            run in the background, now and after every boot, and let machines join
+                   for the next 10 minutes
+  allow            only let machines join for 10 minutes, for a server started with `run`
+  stop             stop it and do not start it again
+  run              run in this terminal or in a container; needs no config file
+  enroll NAME      print a one-time code that registers a machine called NAME
+  devices          list registered machines
+  remove NAME      unregister a machine
+
+The default config file is /etc/deskstream/server.toml";
+
+fn main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut path = config::DEFAULT_PATH.to_string();
+    if let Some(i) = args.iter().position(|a| a == "--config") {
+        if i + 1 >= args.len() {
+            bail!("--config needs a file name");
+        }
+        path = args.remove(i + 1);
+        args.remove(i);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(args[..], [] | ["help" | "--help" | "-h"]) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    match args[..] {
+        ["start"] => return service::start(&path),
+        ["stop"] => return service::stop(),
+        _ => {}
+    }
+    let cfg = config::load(&path)?;
+    let store = store::Store::new(&cfg.state_dir)?;
+    match args[..] {
+        ["run"] => tokio::runtime::Runtime::new()?.block_on(run(cfg, store)),
+        ["allow"] => {
+            store.open_joining()?;
+            println!("Computers can join for the next 10 minutes: deskstream join SERVER_ADDRESS");
+            Ok(())
+        }
+        ["enroll", name] => {
+            let code = store.new_code(name)?;
+            let pin = std::fs::read_to_string(cfg.state_dir.join("server-key")).ok().filter(|_| cfg.self_signed);
+            let pin = pin.map(|p| format!(" --server-key {p}")).unwrap_or_default();
+            println!("On {name}, within 10 minutes, run:\n\n  deskstream enroll {} {code}{pin}\n", cfg.url());
+            Ok(())
+        }
+        ["devices"] => {
+            for (name, d) in store.all()? {
+                let key = wire::unb64_32(&d.key).context("corrupt device list")?;
+                println!("{name}\t{}\t{} paired viewer(s)", wire::e2e::fingerprint(&key), d.viewers.len());
+            }
+            Ok(())
+        }
+        ["remove", name] => {
+            if !store.remove(name)? {
+                bail!("no machine called {name}");
+            }
+            println!("Removed {name}. If it is connected, it is cut off within a few seconds.");
+            Ok(())
+        }
+        _ => bail!("unknown command\n\n{USAGE}"),
+    }
+}
+
+async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
+    let tls = tls::setup(&cfg).await?;
+    let mut addr: SocketAddr = cfg.listen.parse().context("listen must look like [::]:443 or 0.0.0.0:443")?;
+    if addr.ip() == std::net::Ipv6Addr::UNSPECIFIED && std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("this system has no IPv6; listening on IPv4 only");
+        addr.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+    }
+
+    let mut quic = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls.quic.clone())?,
+    ));
+    quic.transport_config(Arc::new(wire::cc::transport(cfg.max_mbps_per_session)));
+    let socket = std::net::UdpSocket::bind(addr).with_context(|| format!("cannot bind UDP {addr}"))?;
+    // A keyframe is a burst of hundreds of packets. The kernel caps this at net.core.rmem_max.
+    let sizes = socket2::SockRef::from(&socket);
+    let _ = sizes.set_recv_buffer_size(4 << 20);
+    let _ = sizes.set_send_buffer_size(4 << 20);
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(quic),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind TCP {addr}"))?;
+
+    let relay = relay::Relay::new(cfg, store);
+    eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url());
+    if let Some(url) = &relay.cfg.public_url {
+        eprintln!("browsers come through {url}, and only from a trusted proxy");
+    }
+    if let Some(pin) = &tls.pin {
+        eprintln!("self-signed certificate; clients need server_key = \"{pin}\"");
+    }
+
+    let r = relay.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            r.drop_removed();
+        }
+    });
+
+    let r = relay.clone();
+    let quic_ep = endpoint.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = quic_ep.accept().await {
+            let Some(guard) = r.admit(incoming.remote_address().ip(), relay::MAX_PENDING) else {
+                incoming.refuse();
+                continue;
+            };
+            let r = r.clone();
+            tokio::spawn(async move {
+                let _ = relay::webtransport(r, incoming, guard).await;
+            });
+        }
+    });
+
+    let web = tokio::spawn(http::serve(relay, listener, tls));
+    tokio::select! {
+        r = web => r??,
+        _ = shutdown() => eprintln!("stopping"),
+    }
+    endpoint.close(0u32.into(), b"relay stopping");
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signal handler");
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}

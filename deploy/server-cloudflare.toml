@@ -1,0 +1,6 @@
+# The relay behind Cloudflare, or another HTTP proxy. See "Behind Cloudflare" in the README.
+public_url = "https://stream.example.com"   # what people open; leads to the proxy
+self_signed = true                          # between the proxy and the relay; browsers never see it
+listen = "[::]:8443"
+client_ip_header = "cf-connecting-ip"       # default: x-forwarded-for
+# trusted_proxies = ["172.18.0.0/16"]       # default: this machine only. Set it for a proxy in another container

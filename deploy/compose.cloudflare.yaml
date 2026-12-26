@@ -1,0 +1,40 @@
+# The relay behind a Cloudflare tunnel. Needs DOMAIN and TUNNEL_TOKEN in deploy/.env.
+#   docker compose -f deploy/compose.cloudflare.yaml up -d
+# In the tunnel, send the domain to https://relay:8443, with "No TLS Verify" and "Protect with Access" on.
+name: deskstream
+services:
+  relay:
+    build: ..
+    image: ghcr.io/ghazialibi/deskstream:latest   # built from this folder if it cannot be pulled
+    restart: unless-stopped
+    # For computers. Browsers come through the tunnel, so TCP is not published.
+    ports: ["${BIND:-0.0.0.0}:${UDP_PORT:-8443}:8443/udp"]
+    configs: [{ source: relay, target: /etc/deskstream/server.toml }]
+    volumes: ["state:/var/lib/deskstream"]
+    networks: [tunnel]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in deploy/.env}
+    networks:
+      tunnel: { ipv4_address: 10.213.77.2 }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+configs:
+  relay:
+    content: |
+      public_url = "https://${DOMAIN:?set DOMAIN in deploy/.env}"
+      self_signed = true
+      listen = "[::]:8443"
+      client_ip_header = "cf-connecting-ip"
+      trusted_proxies = ["10.213.77.2"]   # only the tunnel, not the whole network
+networks:
+  tunnel:
+    ipam: { config: [{ subnet: 10.213.77.0/24 }] }
+volumes:
+  state:

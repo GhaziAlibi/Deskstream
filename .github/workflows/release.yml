@@ -1,0 +1,150 @@
+# Every change to main publishes a release: the relay's image, and the `deskstream` command for each
+# system. Pull requests, and runs started by hand, build and test the same and publish nothing.
+name: Release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+# One release at a time, so that no two take the same version. When several changes come quickly, the
+# newest waits and the release then holds all of them.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || format('trial-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # with all tags
+      - name: Next version
+        id: next
+        run: |
+          # The one in Cargo.toml, or the first free one after it: 0.1.0, 0.1.1, 0.1.2, ...
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no version like 1.2.3 in Cargo.toml"; exit 1; }
+          while git rev-parse -q --verify "refs/tags/v$version" >/dev/null; do
+            version="${version%.*}.$((${version##*.} + 1))"
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version" >> "$GITHUB_STEP_SUMMARY"
+
+  # FFmpeg's libraries change with every major version, so each Linux build fits its own system.
+  linux:
+    name: linux (${{ matrix.name }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - name: arch
+            container: archlinux:latest
+            install: pacman -Syu --noconfirm --needed base-devel git ffmpeg pipewire opus rust
+          - name: ubuntu-24.04
+            container: ubuntu:24.04
+            install: |
+              apt-get update
+              apt-get install -y curl ca-certificates git build-essential pkg-config libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libopus-dev
+              curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install what the build needs
+        run: ${{ matrix.install }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked -p client
+      - name: Pack
+        env:
+          NAME: deskstream-linux-${{ matrix.name }}-x86_64
+        run: |
+          ./target/release/deskstream help
+          mkdir -p "out/$NAME"
+          cp target/release/deskstream deploy/deskstream.service LICENSE "out/$NAME/"
+          tar -czf "out/$NAME.tar.gz" -C out "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.name }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install what the build needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake zip gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - run: cargo build --release --locked -p client --features bundled-opus --target x86_64-pc-windows-gnu
+      - name: Pack
+        run: |
+          mkdir -p out/deskstream-windows-x86_64
+          cp target/x86_64-pc-windows-gnu/release/deskstream.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
+          cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/*.zip
+          if-no-files-found: error
+
+  image:
+    needs: [version, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build
+        run: docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label org.opencontainers.image.licenses=MIT -t relay .
+      - name: Does it serve the page?
+        run: |
+          docker run -d --name relay --cap-drop ALL --security-opt no-new-privileges:true -p 8443:8443/tcp relay
+          curl -sSfk --retry 10 --retry-delay 1 --retry-all-errors https://127.0.0.1:8443/ | grep -q '<title>Deskstream</title>'
+          docker rm -f relay
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$VERSION" latest; do
+            docker tag relay "$image:$tag"
+            docker push "$image:$tag"
+          done
+
+  release:
+    needs: [version, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd files
+          sha256sum -- * > SHA256SUMS
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes -- *

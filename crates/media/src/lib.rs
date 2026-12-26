@@ -1,0 +1,61 @@
+//! Screen, sound and input for each operating system, behind one set of types.
+
+pub mod audio;
+pub mod mic;
+pub mod test_pattern;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(target_os = "linux")]
+pub use linux::{AudioCapture, Injector, Pipe, open, stopped_by_user};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_mf;
+#[cfg(windows)]
+pub use windows::{AudioCapture, Injector, Pipe, open, stopped_by_user};
+
+use std::path::PathBuf;
+pub use wire::packet::Codec;
+
+/// What to share, from the `[share]` section of the config.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The display to begin with: "primary" or a number, counted from 0. Or "test".
+    pub display: String,
+    pub fps: u32,
+    pub input: bool,
+    /// "auto", "nvenc", "vaapi", "vulkan", "software" on Linux. Windows always uses Media Foundation.
+    pub encoder: String,
+    /// Render node, for machines with more than one GPU.
+    pub gpu: String,
+    /// Import screen buffers on the GPU instead of copying through memory.
+    pub zero_copy: bool,
+    /// Holds the token that lets Wayland skip the permission dialog next time.
+    pub state_dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EncoderConfig {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+/// One of the displays that can be shown. Sizes are for telling them apart in a menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Display {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Encoders want even sizes.
+pub fn scaled(size: (u32, u32), scale: f32) -> (u32, u32) {
+    let f = |v: u32| ((v as f32 * scale / 2.0).round() as u32 * 2).max(64);
+    if scale >= 1.0 { (size.0 & !1, size.1 & !1) } else { (f(size.0), f(size.1)) }
+}

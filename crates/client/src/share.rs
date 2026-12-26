@@ -1,0 +1,1640 @@
+//! The sharing side: media thread, sender thread, and one task per viewer.
+
+use crate::{clipboard, clipboard::Clipboard, config::Config, files, net, pin, rate, rate::Rate, trust::{Role, Trust}};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use media::{EncoderConfig, Pipe};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        mpsc as std_mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc};
+use web_transport_quinn::{RecvStream, SendStream, Session};
+use wire::{
+    e2e::{self, Identity, Key},
+    fec, frame,
+    msg::*,
+    packet::{self, Codec, VideoHeader},
+};
+
+const TS_WRAP: u128 = 1 << 32;
+/// How often guests, all together, can make the machine send a keyframe.
+const GUEST_IDR: Duration = Duration::from_secs(2);
+/// Unused links for guests at one time. The relay holds 16 in all.
+const MAX_INVITES: usize = 8;
+/// Viewers send something every second. An owner silent for this long no longer shares.
+const SILENCE: Duration = Duration::from_secs(15);
+/// Connections for files, of all owners together.
+const MAX_FILE_LINKS: usize = 8;
+/// How long the machine waits for a PIN.
+const PIN_TIME: Duration = Duration::from_secs(180);
+/// How long after a visit the same page may come back without the PIN, for lost connections.
+const UNLOCKED: Duration = Duration::from_secs(300);
+
+struct ViewerState {
+    codecs: Vec<Codec>,
+    rate: Rate,
+    out: mpsc::Sender<ToViewer>,
+    dgram_key: Key,
+    last_ctr: u32,
+    key: [u8; 32],
+    max_height: Option<u32>,
+    max_mbps: Option<u32>,
+    role: Role,
+    heard: Instant,
+}
+
+impl ViewerState {
+    fn guest(&self) -> bool {
+        self.role == Role::Guest
+    }
+}
+
+type Viewers = HashMap<u32, ViewerState>;
+
+/// Current media key. Everyone watching holds the same one; it changes whenever somebody joins
+/// or leaves, so nobody can read what was sent before or after their visit.
+struct MediaKey {
+    epoch: u8,
+    raw: [u8; 32],
+    key: Key,
+}
+
+/// The displays of this machine.
+#[derive(Default)]
+struct Screens {
+    list: Vec<Display>,
+    /// The one to show. It may take a moment until it is.
+    want: usize,
+}
+
+/// A right PIN, for as long as the page that entered it stays connected and a little longer.
+struct Unlock {
+    key: [u8; 32],
+    /// The stored PIN it was checked against. Another PIN ends it.
+    pin: String,
+    /// Connections that use it now.
+    open: u32,
+    left: Instant,
+}
+
+/// One connection that uses an `Unlock`.
+struct Visit(Arc<Shared>, String);
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if let Some(u) = self.0.unlocked.lock().unwrap().get_mut(&self.1) {
+            u.open -= 1;
+            u.left = Instant::now();
+        }
+    }
+}
+
+struct Shared {
+    cfg: Config,
+    unlocked: Mutex<HashMap<String, Unlock>>,
+    start: Instant,
+    viewers: Mutex<Viewers>,
+    /// The owner's connection that shares with guests. Ends with it. Locked after `viewers`, and
+    /// held while guests' access is given or taken, so none can slip in as sharing stops.
+    sharing: Mutex<Option<u32>>,
+    trust: Trust,
+    /// What the encoder produces now. Locked after `viewers`.
+    codec: Mutex<Option<Codec>>,
+    guest_idr: Mutex<Option<Instant>>,
+    /// Locked after `viewers`.
+    screens: Mutex<Screens>,
+    /// The display in the picture that viewers get, which is what their input refers to.
+    shown: AtomicUsize,
+    /// To the relay, while connected.
+    cmd: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
+    /// Keys the relay has not been told to forget yet.
+    stale: Mutex<Vec<[u8; 32]>>,
+    wake: Condvar,
+    media_key: RwLock<Arc<MediaKey>>,
+    session: RwLock<Option<Session>>,
+    /// A keyframe is needed.
+    idr: AtomicBool,
+    /// Number of the newest keyframe sent, to ignore requests it already answers.
+    last_key: AtomicU32,
+    next_frame: AtomicU32,
+    audio_seq: AtomicU32,
+    /// Where files go and come from, if that is allowed.
+    folder: Option<Arc<files::Folder>>,
+    file_pace: Arc<files::Throttle>,
+    file_links: Semaphore,
+    /// A microphone for apps here, if that is allowed, and who speaks. Locked after `viewers`.
+    mic: Option<media::mic::Mic>,
+    speaker: Mutex<Option<u32>>,
+    input: mpsc::Sender<(u32, Input)>,
+    has_input: AtomicBool,
+    clip: Option<Clipboard>,
+    stopped: AtomicBool,
+    /// Set DESKSTREAM_DEBUG to log what viewers report.
+    debug: bool,
+}
+
+fn new_key(epoch: u8) -> Arc<MediaKey> {
+    let raw = wire::random();
+    Arc::new(MediaKey { epoch, raw, key: Key::new(&raw) })
+}
+
+impl Shared {
+    fn unlock(self: &Arc<Self>, key: [u8; 32], pin: &str) -> Visit {
+        let token = wire::b64(&wire::random::<32>());
+        self.unlocked.lock().unwrap().insert(token.clone(), Unlock { key, pin: pin.into(), open: 1, left: Instant::now() });
+        Visit(self.clone(), token)
+    }
+
+    /// Goes on with an earlier `unlock`, if it still holds for this browser and this PIN.
+    fn resume(self: &Arc<Self>, key: &[u8; 32], pin: &str, token: Option<String>) -> Option<Visit> {
+        let mut all = self.unlocked.lock().unwrap();
+        all.retain(|_, u| u.pin == pin && (u.open > 0 || u.left.elapsed() < UNLOCKED));
+        let token = token?;
+        all.get_mut(&token).filter(|u| u.key == *key)?.open += 1;
+        Some(Visit(self.clone(), token))
+    }
+
+    fn tell(&self, m: HostCmd) {
+        if let Some(c) = &*self.cmd.lock().unwrap() {
+            let _ = c.send(m);
+        }
+    }
+
+    /// The machine itself refuses these keys already. This only tidies up at the relay.
+    fn revoke(&self, key: [u8; 32]) {
+        match &*self.cmd.lock().unwrap() {
+            Some(c) => drop(c.send(HostCmd::Revoke { key: wire::b64(&key) })),
+            None => self.stale.lock().unwrap().push(key),
+        }
+    }
+
+    /// Ends visits of guests: no more media from this moment, and a last message saying why.
+    fn cut(&self, viewers: &mut Viewers, which: impl Fn(&ViewerState) -> bool, why: &str) {
+        let ids: Vec<u32> = viewers.iter().filter(|(_, v)| v.guest() && which(v)).map(|(i, _)| *i).collect();
+        for &viewer in &ids {
+            // With its `out` gone, the viewer's task sends what is queued and finishes.
+            if let Some(v) = viewers.remove(&viewer) {
+                let _ = v.out.try_send(ToViewer::Bye { text: why.into() });
+            }
+            // For one that does not read its last message.
+            if let Some(c) = self.cmd.lock().unwrap().clone() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = c.send(HostCmd::Drop { viewer });
+                });
+            }
+        }
+        if !ids.is_empty() {
+            self.rekey(viewers);
+        }
+    }
+
+    fn guests(&self, viewers: &Viewers) -> Vec<Guest> {
+        self.trust.guests().iter().map(|g| Guest {
+            fingerprint: e2e::fingerprint(&g.key()),
+            added: g.added,
+            watching: viewers.values().any(|v| v.key == g.key()),
+        }).collect()
+    }
+
+    /// Tells every owner who may watch.
+    fn announce(&self, viewers: &Viewers) {
+        let by = *self.sharing.lock().unwrap();
+        let guests = self.guests(viewers);
+        let links: Vec<String> = self.trust.offers().iter().filter(|o| o.role == Role::Guest).map(|o| e2e::pair_id(&o.secret)).collect();
+        for (id, v) in viewers.iter().filter(|(_, v)| !v.guest()) {
+            let _ = v.out.try_send(ToViewer::Sharing { on: by.is_some(), yours: by == Some(*id), guests: guests.clone(), links: links.clone() });
+        }
+    }
+
+    /// The message with the displays to choose from.
+    fn displays(&self) -> ToViewer {
+        let s = self.screens.lock().unwrap();
+        ToViewer::Displays { list: s.list.clone(), current: s.want }
+    }
+
+    fn announce_displays(&self, viewers: &Viewers) {
+        for v in viewers.values().filter(|v| !v.guest()) {
+            let _ = v.out.try_send(self.displays());
+        }
+    }
+
+    /// Notes what a newly opened capture offers, and keeps the choice made before if it still holds.
+    fn set_displays(&self, list: Vec<Display>, first: usize) {
+        let viewers = self.viewers.lock().unwrap();
+        self.shown.store(first, Relaxed);
+        {
+            let mut s = self.screens.lock().unwrap();
+            if s.list != list {
+                *s = Screens { list, want: first };
+            }
+        }
+        self.announce_displays(&viewers);
+    }
+
+    /// Shows display `id` to everyone, once the media thread gets to it.
+    fn choose_display(&self, viewers: &Viewers, id: usize) {
+        {
+            let mut s = self.screens.lock().unwrap();
+            if id < s.list.len() {
+                s.want = id;
+            }
+        }
+        // Also when nothing changed, so that the menu of whoever asked shows what is true.
+        self.announce_displays(viewers);
+    }
+
+    /// Stays with the display shown so far, as the one asked for did not work.
+    fn keep_display(&self, why: &str) {
+        let viewers = self.viewers.lock().unwrap();
+        let failed = {
+            let mut s = self.screens.lock().unwrap();
+            let shown = self.shown.load(Relaxed);
+            if s.want == shown {
+                return;
+            }
+            std::mem::replace(&mut s.want, shown) + 1
+        };
+        eprintln!("display {failed}: {why}");
+        for v in viewers.values().filter(|v| !v.guest()) {
+            let _ = v.out.try_send(ToViewer::Error { text: format!("Display {failed} cannot be shown: {why}") });
+        }
+        self.announce_displays(&viewers);
+    }
+
+    fn start_sharing(&self, viewers: &Viewers, id: u32) {
+        {
+            let mut s = self.sharing.lock().unwrap();
+            if s.is_none() && viewers.get(&id).is_some_and(|v| !v.guest()) {
+                self.end_guests();
+                *s = Some(id);
+                self.trust.set_sharing(true);
+                eprintln!("sharing with guests");
+            }
+        }
+        self.announce(viewers);
+    }
+
+    fn stop_sharing(&self, viewers: &mut Viewers) {
+        {
+            let mut s = self.sharing.lock().unwrap();
+            if s.take().is_none() {
+                return;
+            }
+            self.end_guests();
+            self.trust.set_sharing(false);
+        }
+        self.cut(viewers, |_| true, "The owner stopped sharing.");
+        self.announce(viewers);
+        eprintln!("no longer sharing with guests");
+    }
+
+    /// Forgets all guests and their links. Call with `sharing` locked.
+    fn end_guests(&self) {
+        match self.trust.end_guests() {
+            Ok((keys, links)) => {
+                keys.into_iter().for_each(|k| self.revoke(k));
+                links.into_iter().for_each(|id| self.tell(HostCmd::Offer { id, secs: 0, proof: None }));
+            }
+            Err(e) => eprintln!("cannot remove guests: {e:#}"),
+        }
+    }
+
+    fn invite(&self) -> Result<ToViewer> {
+        let s = self.sharing.lock().unwrap();
+        if s.is_none() {
+            bail!("Sharing is off.");
+        }
+        if self.trust.offers().iter().filter(|o| o.role == Role::Guest).count() >= MAX_INVITES {
+            bail!("There are {MAX_INVITES} unused links already. Use one of them, or wait until they expire.");
+        }
+        let secret = self.trust.invite()?;
+        let secs = crate::trust::OFFER_SECS;
+        self.tell(HostCmd::Offer { id: e2e::pair_id(&secret), secs, proof: None });
+        Ok(ToViewer::Invite { secret: wire::b64(&secret), secs })
+    }
+
+    fn kick(&self, viewers: &mut Viewers, fingerprint: &str) -> Result<()> {
+        if let Some(key) = self.trust.remove_guest(fingerprint)? {
+            self.revoke(key);
+            self.cut(viewers, |v| v.key == key, "The owner ended your access.");
+            eprintln!("guest {fingerprint} was removed");
+        }
+        self.announce(viewers);
+        Ok(())
+    }
+
+    /// Notes what is being encoded, and parts with guests who cannot play it.
+    fn set_codec(&self, codec: Codec) {
+        let mut viewers = self.viewers.lock().unwrap();
+        if self.codec.lock().unwrap().replace(codec) == Some(codec) {
+            return;
+        }
+        let gone: Vec<[u8; 32]> = viewers.values().filter(|v| v.guest() && !v.codecs.contains(&codec)).map(|v| v.key).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for key in &gone {
+            self.forget_guest(key);
+        }
+        self.cut(&mut viewers, |v| gone.contains(&v.key), &cannot_play(codec));
+        self.announce(&viewers);
+    }
+
+    fn forget_guest(&self, key: &[u8; 32]) {
+        match self.trust.remove_guest(&e2e::fingerprint(key)) {
+            Ok(Some(key)) => self.revoke(key),
+            Ok(None) => {}
+            Err(e) => eprintln!("cannot remove a guest: {e:#}"),
+        }
+    }
+
+    /// Adds a viewer, or says why a guest may not watch.
+    fn admit(&self, id: u32, v: ViewerState) -> std::result::Result<(), String> {
+        let mut viewers = self.viewers.lock().unwrap();
+        if v.guest() {
+            // Looked up again, as sharing may have stopped since the handshake.
+            if self.sharing.lock().unwrap().is_none() || self.trust.role(&v.key) != Some(Role::Guest) {
+                return Err("The owner stopped sharing.".into());
+            }
+            if let Some(c) = *self.codec.lock().unwrap()
+                && !v.codecs.contains(&c)
+            {
+                self.forget_guest(&v.key);
+                self.announce(&viewers);
+                return Err(cannot_play(c));
+            }
+        }
+        if !v.guest() {
+            let _ = v.out.try_send(self.displays());
+        }
+        viewers.insert(id, v);
+        self.rekey(&viewers);
+        if self.sharing.lock().unwrap().is_some() {
+            self.announce(&viewers);
+        }
+        self.wake.notify_all();
+        self.watch_clipboard(&viewers);
+        Ok(())
+    }
+
+    fn leave(&self, id: u32) {
+        let mut viewers = self.viewers.lock().unwrap();
+        if viewers.remove(&id).is_some() {
+            self.rekey(&viewers);
+        }
+        if *self.sharing.lock().unwrap() == Some(id) {
+            self.stop_sharing(&mut viewers);
+        } else if self.sharing.lock().unwrap().is_some() {
+            self.announce(&viewers);
+        }
+        self.speak(&viewers, id, false);
+        self.watch_clipboard(&viewers);
+    }
+
+    /// Gives the microphone to viewer `id`, or takes it back.
+    fn speak(&self, viewers: &Viewers, id: u32, on: bool) {
+        let Some(mic) = &self.mic else { return };
+        let mut speaker = self.speaker.lock().unwrap();
+        if on {
+            if *speaker == Some(id) || !viewers.get(&id).is_some_and(|v| !v.guest()) {
+                return;
+            }
+            mic.begin();
+            *speaker = Some(id);
+        } else {
+            if *speaker != Some(id) {
+                return;
+            }
+            mic.end();
+            *speaker = None;
+        }
+        eprintln!("the microphone is {}", if on { "on" } else { "off" });
+        for (i, v) in viewers.iter().filter(|(_, v)| !v.guest()) {
+            let _ = v.out.try_send(ToViewer::Mic { on, yours: on && *i == id });
+        }
+    }
+
+    /// The clipboard is for owners only.
+    fn watch_clipboard(&self, viewers: &Viewers) {
+        if let Some(c) = &self.clip {
+            c.watch(viewers.values().any(|v| !v.guest()));
+        }
+    }
+
+    /// Whether to answer a request for a keyframe, which costs everyone watching.
+    fn may_ask_idr(&self, role: Role) -> bool {
+        if role == Role::Owner {
+            return true;
+        }
+        let mut last = self.guest_idr.lock().unwrap();
+        let ok = last.is_none_or(|t| t.elapsed() >= GUEST_IDR);
+        if ok {
+            *last = Some(Instant::now());
+        }
+        ok
+    }
+
+    fn rekey(&self, viewers: &Viewers) {
+        let mut k = self.media_key.write().unwrap();
+        *k = new_key(k.epoch.wrapping_add(1));
+        for v in viewers.values() {
+            let _ = v.out.try_send(ToViewer::Key { epoch: k.epoch, key: wire::b64(&k.raw) });
+        }
+        self.idr.store(true, Relaxed);
+    }
+
+    /// Lowest rate and strongest FEC any owner needs, as everyone gets the same stream. Guests
+    /// take it as it is.
+    fn budget(&self) -> (f64, f64) {
+        let v = self.viewers.lock().unwrap();
+        let max = self.cfg.share.max_mbps as f64 * 1e6;
+        v.values().filter(|v| !v.guest()).fold((max, 10.0), |(t, p), v| {
+            let chosen = v.max_mbps.map_or(max, |m| m as f64 * 1e6);
+            (t.min(v.rate.target).min(chosen), f64::max(p, v.rate.parity))
+        })
+    }
+
+    /// Size to encode before any reduction for bandwidth: the screen, within the limits set in the
+    /// config and by every owner.
+    fn full_size(&self, screen: (u32, u32)) -> (u32, u32) {
+        let v = self.viewers.lock().unwrap();
+        let limits = v.values().filter(|v| !v.guest()).filter_map(|v| v.max_height).chain(self.cfg.share.max_height().ok().flatten());
+        match limits.min() {
+            Some(h) if h < screen.1 => media::scaled(screen, h as f32 / screen.1 as f32),
+            _ => screen,
+        }
+    }
+
+    /// Codecs every owner can play, best first.
+    fn codecs(&self) -> Vec<Codec> {
+        let v = self.viewers.lock().unwrap();
+        self.cfg.share.codecs.iter().copied().filter(|c| v.values().filter(|v| !v.guest()).all(|v| v.codecs.contains(c))).collect()
+    }
+
+    fn watched(&self) -> bool {
+        !self.viewers.lock().unwrap().is_empty()
+    }
+
+    fn millis(&self) -> u32 {
+        (self.start.elapsed().as_millis() % TS_WRAP) as u32
+    }
+}
+
+fn cannot_play(codec: Codec) -> String {
+    let name = match codec {
+        Codec::Hevc => "HEVC",
+        Codec::H264 => "H.264",
+    };
+    format!("This browser cannot play the shared video, which is {name}. Ask for a new link and open it in another browser.")
+}
+
+/// What a guest may not send. The page has no such controls for guests, but only this counts.
+fn owners_only(m: &ToHost) -> Option<&'static str> {
+    match m {
+        ToHost::Clip { .. } => Some("clipboard"),
+        ToHost::Share { .. } => Some("share"),
+        ToHost::Invite => Some("invite"),
+        ToHost::Kick { .. } => Some("kick"),
+        ToHost::Quality { .. } => Some("quality"),
+        ToHost::Display { .. } => Some("display"),
+        ToHost::Files { .. } => Some("files"),
+        ToHost::Mic { .. } => Some("microphone"),
+        ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Idr { .. } | ToHost::Ping { .. } => None,
+    }
+}
+
+/// Decides when each frame goes out: as soon as the screen changes, and at a steady rate when it
+/// does not, so the viewer always gets the configured frame rate.
+pub struct Pacer {
+    interval: Duration,
+    last_sent: Instant,
+    last_new: Instant,
+    /// Smoothed time between new pictures.
+    source: Duration,
+}
+
+impl Pacer {
+    pub fn new(fps: u32) -> Self {
+        let now = Instant::now();
+        let interval = Duration::from_secs(1) / fps;
+        Self { interval, last_sent: now, last_new: now, source: interval }
+    }
+
+    /// Returns when a frame is due; true when the picture is new.
+    pub fn next(&mut self, pipe: &mut Pipe) -> Result<bool> {
+        let mut fresh = false;
+        loop {
+            let now = Instant::now();
+            // A source that keeps up will deliver any moment: allow for jitter before repeating.
+            let keeping_up = self.source < self.interval * 5 / 4 && now - self.last_new < self.interval * 6;
+            let patience = if keeping_up && !fresh { self.interval * 3 / 2 } else { self.interval };
+            let due = self.last_sent + patience;
+            if now >= due {
+                // Stay on the beat instead of drifting by the processing time.
+                self.last_sent = if now - due < self.interval { due } else { now };
+                return Ok(fresh);
+            }
+            if pipe.wait(due - now)? {
+                let now = Instant::now();
+                let gap = (now - self.last_new).min(self.interval * 8);
+                self.source = (self.source * 7 + gap) / 8;
+                self.last_new = now;
+                fresh = true;
+                if now - self.last_sent >= self.interval * 7 / 10 {
+                    self.last_sent = now;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+struct Encoded {
+    key: bool,
+    codec: Codec,
+    w: u16,
+    h: u16,
+    data: Vec<u8>,
+    ts: u32,
+}
+
+fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encoded>) -> Result<()> {
+    let s = &sh.cfg.share;
+    let mut broken: HashSet<Codec> = HashSet::new();
+    loop {
+        // Nobody watching: capture nothing, use nothing.
+        pipe.close_encoder();
+        pipe.set_active(false);
+        *sh.codec.lock().unwrap() = None;
+        {
+            let mut v = sh.viewers.lock().unwrap();
+            while v.is_empty() {
+                if sh.stopped.load(Relaxed) {
+                    return Ok(());
+                }
+                v = sh.wake.wait_timeout(v, Duration::from_millis(500)).unwrap().0;
+            }
+        }
+        pipe.set_active(true);
+        let _audio = s.audio.then(|| start_audio(&sh)).flatten();
+        let mut pacer = Pacer::new(s.fps);
+        let mut cur: Option<EncoderConfig> = None;
+        let mut scale = 1.0f32;
+        let (mut opened, mut scaled_at) = (Instant::now(), Instant::now());
+        let mut waited = Instant::now();
+        let mut counted = (0u32, 0u32, Instant::now());
+
+        while sh.watched() {
+            if sh.stopped.load(Relaxed) {
+                return Ok(());
+            }
+            let to = sh.screens.lock().unwrap().want;
+            if to != pipe.display() {
+                pipe.switch(to)?;
+                cur = None;
+                waited = Instant::now();
+            }
+            let fresh = pacer.next(&mut pipe)?;
+            if sh.debug {
+                counted.0 += 1;
+                counted.1 += fresh as u32;
+                if counted.2.elapsed() > Duration::from_secs(1) {
+                    eprintln!("sent {} frames, {} new", counted.0, counted.1);
+                    counted = (0, 0, Instant::now());
+                }
+            }
+            if pipe.size().0 == 0 {
+                if waited.elapsed() > Duration::from_secs(5) {
+                    sh.keep_display("no picture comes from it. It may be off.");
+                    eprintln!("still waiting for the first picture of the screen");
+                    waited = Instant::now();
+                }
+                continue;
+            }
+            let (target, parity) = sh.budget();
+            let bitrate = rate::encoder_share(target, parity);
+            let full = sh.full_size(pipe.size());
+            if scaled_at.elapsed() > Duration::from_secs(3) {
+                let next = rate::scale(scale, s.min_scale, bitrate, full, s.fps);
+                if next != scale {
+                    scale = next;
+                    scaled_at = Instant::now();
+                }
+            }
+            let Some(codec) = sh.codecs().into_iter().find(|c| !broken.contains(c)) else {
+                bail!("viewers and this machine have no video codec in common");
+            };
+            let (width, height) = media::scaled(full, scale);
+            let want = EncoderConfig { codec, width, height, fps: s.fps, bitrate };
+
+            let reopen = match cur {
+                None => true,
+                Some(_) if !pipe.ready() => true,
+                Some(c) if (c.codec, c.width, c.height) != (codec, width, height) => true,
+                Some(c) => {
+                    let ratio = bitrate as f64 / c.bitrate as f64;
+                    if (0.97..1.03).contains(&ratio) {
+                        false
+                    } else if pipe.set_bitrate(bitrate) {
+                        cur = Some(want);
+                        false
+                    } else {
+                        // Reopening costs a keyframe, so only for changes worth one.
+                        ratio < 0.8 || (ratio > 1.25 && opened.elapsed() > Duration::from_secs(4))
+                    }
+                }
+            };
+            if reopen {
+                match pipe.open_encoder(want) {
+                    Ok(name) => {
+                        if cur.is_none_or(|c| c.codec != codec) {
+                            eprintln!("encoding {codec:?} {width}x{height} at {} fps with {name}", s.fps);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        broken.insert(codec);
+                        cur = None;
+                        continue;
+                    }
+                }
+                cur = Some(want);
+                sh.set_codec(codec);
+                opened = Instant::now();
+                sh.idr.store(true, Relaxed);
+                if sh.shown.swap(pipe.display(), Relaxed) != pipe.display() {
+                    eprintln!("showing display {}", pipe.display() + 1);
+                    // Makes the input task notice now instead of with the next event.
+                    let _ = sh.input.try_send((0, Input::ReleaseAll));
+                }
+            }
+            let ts = sh.millis();
+            let mut data = Vec::with_capacity(64 << 10);
+            data.extend(packet::frame_prefix(codec, width as u16, height as u16));
+            let force = sh.idr.swap(false, Relaxed);
+            match pipe.encode(force, &mut data)? {
+                Some(key) => {
+                    if tx.send(Encoded { key, codec, w: width as u16, h: height as u16, data, ts }).is_err() {
+                        return Ok(());
+                    }
+                }
+                None if force => sh.idr.store(true, Relaxed),
+                None => {}
+            }
+        }
+    }
+}
+
+/// Encrypts, adds FEC and paces packets out.
+fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
+    let interval = Duration::from_secs(1) / sh.cfg.share.fps;
+    let mut parity_buf = Vec::new();
+    while let Ok(f) = rx.recv() {
+        let Some(session) = sh.session.read().unwrap().clone() else { continue };
+        let (target, parity) = sh.budget();
+        let mk = sh.media_key.read().unwrap().clone();
+        let id = sh.next_frame.fetch_add(1, Relaxed);
+        if f.key {
+            sh.last_key.store(id, Relaxed);
+        }
+        debug_assert_eq!(f.data[..5], packet::frame_prefix(f.codec, f.w, f.h));
+        let mut body = f.data;
+        let mut head = VideoHeader {
+            key: f.key,
+            epoch: mk.epoch,
+            parity: parity.round() as u8,
+            frame: id,
+            len: (body.len() + e2e::TAG) as u32,
+            idx: 0,
+            ts: f.ts,
+        };
+        if head.len as usize > fec::MAX_FRAME {
+            sh.idr.store(true, Relaxed);
+            continue;
+        }
+        mk.key.seal(packet::VIDEO, id as u64, &head.aad(), &mut body, 0);
+        let l = fec::Layout::new(body.len(), head.parity);
+        parity_buf.clear();
+        fec::encode(&l, &body, &mut parity_buf);
+
+        // Spread the frame over part of its interval so router queues see a stream, not a burst.
+        let total = l.total();
+        let natural = Duration::from_secs_f64(total as f64 * (fec::SHARD * 8) as f64 / (target * 3.0));
+        let spread = natural.min(if f.key { interval * 5 / 2 } else { interval * 6 / 10 });
+        let begin = Instant::now();
+        for i in 0..total {
+            if i % 8 == 0 && i > 0 {
+                let at = begin + spread.mul_f64(i as f64 / total as f64);
+                let left = at.saturating_duration_since(Instant::now());
+                if left > Duration::from_micros(200) {
+                    std::thread::sleep(left);
+                }
+            }
+            head.idx = i as u16;
+            let shard = if i < l.data {
+                &body[i * fec::SHARD..i * fec::SHARD + l.shard_len(i)]
+            } else {
+                &parity_buf[(i - l.data) * fec::SHARD..][..fec::SHARD]
+            };
+            let mut pkt = Vec::with_capacity(packet::VIDEO_HEADER + shard.len());
+            head.write(&mut pkt);
+            pkt.extend_from_slice(shard);
+            let _ = session.send_datagram(Bytes::from(pkt));
+        }
+    }
+}
+
+fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
+    let mut enc = media::audio::Encoder::new(128_000)?;
+    let test = sh.cfg.share.display.starts_with("test");
+    let sh = sh.clone();
+    let mut previous: Option<Bytes> = None;
+    let send = move |pcm: &[f32]| {
+        let now = sh.millis();
+        enc.push(pcm, |opus, ago| {
+            let Some(session) = sh.session.read().unwrap().clone() else { return };
+            let mk = sh.media_key.read().unwrap().clone();
+            let seq = sh.audio_seq.fetch_add(1, Relaxed);
+            let mut p = Vec::with_capacity(opus.len() + 24);
+            // The low bits of when it began, on the clock that frames carry too.
+            let [.., hi, lo] = now.wrapping_sub(ago as u32 / 48).to_be_bytes();
+            p.extend([packet::AUDIO, hi, mk.epoch, lo]);
+            p.extend(seq.to_be_bytes());
+            let aad: [u8; 8] = p[..].try_into().unwrap();
+            p.extend_from_slice(opus);
+            mk.key.seal(packet::AUDIO, seq as u64, &aad, &mut p, 8);
+            let p = Bytes::from(p);
+            let _ = session.send_datagram(p.clone());
+            // Each packet goes twice, 5 ms apart: cheap, and it hides single losses.
+            if let Some(old) = previous.replace(p) {
+                let _ = session.send_datagram(old);
+            }
+        });
+    };
+    if test {
+        return Some(Box::new(media::test_pattern::Beeps::start(send)));
+    }
+    match media::AudioCapture::start(send) {
+        Ok(a) => Some(Box::new(a)),
+        Err(e) => {
+            eprintln!("no sound: {e:#}");
+            None
+        }
+    }
+}
+
+/// Applies input, and lets go of anything a viewer still held when it left.
+async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: mpsc::Receiver<(u32, Input)>) -> mpsc::Receiver<(u32, Input)> {
+    let mut held: HashMap<u32, HashSet<Held>> = HashMap::new();
+    let mut later = None;
+    let mut at = None;
+    loop {
+        let next = match later.take() {
+            Some(x) => Some(x),
+            None => tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.ok().flatten(),
+        };
+        if sh.stopped.load(Relaxed) {
+            return rx;
+        }
+        let shown = sh.shown.load(Relaxed);
+        if let Some(inj) = &mut inj
+            && at != Some(shown)
+        {
+            // A button pressed on one display must not come up on another.
+            for ev in held.drain().flat_map(|(_, h)| h).map(Held::release) {
+                if let Err(e) = inj.apply(ev).await {
+                    eprintln!("input failed: {e:#}");
+                }
+            }
+            inj.select(shown);
+            at = Some(shown);
+        }
+        let Some((id, mut ev)) = next else { continue };
+        // Of several positions in a row only the last matters.
+        while let Input::Move { .. } = ev {
+            match rx.try_recv() {
+                Ok((i, m @ Input::Move { .. })) if i == id => ev = m,
+                Ok(other) => {
+                    later = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let Some(inj) = &mut inj else { continue };
+        let mut events = vec![ev];
+        match ev {
+            Input::Button { button, down, .. } => note(held.entry(id).or_default(), Held::Button(button), down),
+            Input::Key { code, down, .. } => note(held.entry(id).or_default(), Held::Key(code), down),
+            Input::ReleaseAll => {
+                events = held.remove(&id).unwrap_or_default().into_iter().map(Held::release).collect();
+            }
+            _ => {}
+        }
+        for ev in events {
+            if let Err(e) = inj.apply(ev).await {
+                eprintln!("input failed: {e:#}");
+                break;
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Held {
+    Button(u8),
+    Key(u16),
+}
+
+impl Held {
+    fn release(self) -> Input {
+        match self {
+            Held::Button(button) => Input::Button { button, down: false, pos: None },
+            Held::Key(code) => Input::Key { code, down: false, repeat: false },
+        }
+    }
+}
+
+fn note(set: &mut HashSet<Held>, what: Held, down: bool) {
+    if down {
+        set.insert(what);
+    } else {
+        set.remove(&what);
+    }
+}
+
+pub async fn run(cfg: Config) -> Result<()> {
+    let id = Arc::new(cfg.identity()?);
+    let (input_tx, mut input_rx) = mpsc::channel(1024);
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
+    let folder = cfg.share.files.then(files::Folder::new).transpose()?.map(Arc::new);
+    if let Some(f) = &folder {
+        f.tidy();
+    }
+    let mic = if cfg.share.microphone {
+        media::mic::Mic::open(&cfg.share.microphone_device).inspect_err(|e| eprintln!("no microphone: {e:#}")).ok()
+    } else {
+        None
+    };
+    let trust = Trust::new(&cfg.dir);
+    // Left over if this program was cut short while it shared with guests.
+    let (left, _) = trust.end_guests()?;
+    trust.set_sharing(false);
+    let sh = Arc::new(Shared {
+        unlocked: Default::default(),
+        sharing: Mutex::new(None),
+        trust,
+        codec: Mutex::new(None),
+        guest_idr: Mutex::new(None),
+        screens: Default::default(),
+        shown: AtomicUsize::new(0),
+        cmd: Mutex::new(None),
+        stale: Mutex::new(left),
+        start: Instant::now(),
+        viewers: Default::default(),
+        wake: Condvar::new(),
+        media_key: RwLock::new(new_key(0)),
+        session: RwLock::new(None),
+        idr: AtomicBool::new(true),
+        last_key: AtomicU32::new(0),
+        next_frame: AtomicU32::new(1),
+        audio_seq: AtomicU32::new(0),
+        folder,
+        file_pace: Arc::new(files::Throttle::new()),
+        file_links: Semaphore::new(MAX_FILE_LINKS),
+        mic,
+        speaker: Mutex::new(None),
+        input: input_tx,
+        has_input: AtomicBool::new(false),
+        clip: cfg.share.clipboard.then(|| Clipboard::start(move |t| drop(clip_tx.send(t)))),
+        stopped: AtomicBool::new(false),
+        debug: std::env::var_os("DESKSTREAM_DEBUG").is_some(),
+        cfg,
+    });
+    let s = sh.clone();
+    tokio::spawn(async move {
+        while let Some(text) = clip_rx.recv().await {
+            for v in s.viewers.lock().unwrap().values().filter(|v| !v.guest()) {
+                let _ = v.out.try_send(ToViewer::Clip { text: text.clone() });
+            }
+        }
+    });
+
+    let s = sh.clone();
+    let relay = tokio::spawn(async move { relay_loop(s, id).await });
+    let media = async {
+        loop {
+            let (pipe, inj) = media::open(&sh.cfg.media()).await?;
+            sh.has_input.store(inj.is_some(), Relaxed);
+            sh.set_displays(pipe.displays().iter().map(|d| Display { width: d.width, height: d.height }).collect(), pipe.display());
+            sh.stopped.store(false, Relaxed);
+            let (tx, rx) = std_mpsc::sync_channel(3);
+            let s = sh.clone();
+            let sender = std::thread::Builder::new().name("ds-send".into()).spawn(move || sender_thread(s, rx))?;
+            let s = sh.clone();
+            let worker = tokio::task::spawn_blocking(move || media_thread(s, pipe, tx));
+            let input = tokio::spawn(input_task(sh.clone(), inj, input_rx));
+            let r = worker.await?;
+            sh.stopped.store(true, Relaxed);
+            input_rx = input.await?;
+            let _ = sender.join();
+            // Leaves time to notice a deliberate stop, see below.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Err(e) = r {
+                eprintln!("capture stopped: {e:#}. Starting it again.");
+                // Or a display that cannot be captured would end every new attempt too.
+                sh.keep_display("capturing it failed.");
+                for v in sh.viewers.lock().unwrap().values() {
+                    let _ = v.out.try_send(ToViewer::Error { text: format!("{e:#}") });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    };
+    let r = tokio::select! {
+        r = media => r,
+        r = relay => r.map_err(Into::into).flatten(),
+        _ = async {
+            // Starting again would undo a stop from the desktop, as the saved permission needs no
+            // dialog. So that ends the program.
+            while !media::stopped_by_user() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            eprintln!("sharing was stopped from the desktop");
+        } => {
+            sh.stop_sharing(&mut sh.viewers.lock().unwrap());
+            std::process::exit(0)
+        }
+        _ = stop_signal() => {
+            sh.stop_sharing(&mut sh.viewers.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(s) = sh.session.read().unwrap().as_ref() {
+                s.close(0, b"sharing stopped");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The media thread may sit in a system call; nothing it holds needs a clean exit.
+            std::process::exit(0)
+        }
+    };
+    sh.stop_sharing(&mut sh.viewers.lock().unwrap());
+    r
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signal handler");
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn relay_loop(sh: Arc<Shared>, id: Arc<Identity>) -> Result<()> {
+    let mut wait = 1;
+    loop {
+        let began = Instant::now();
+        let e = match serve(&sh, &id).await {
+            Ok(()) => anyhow::anyhow!("connection closed"),
+            Err(e) => e,
+        };
+        *sh.session.write().unwrap() = None;
+        *sh.cmd.lock().unwrap() = None;
+        {
+            let mut v = sh.viewers.lock().unwrap();
+            sh.stop_sharing(&mut v);
+            v.clear();
+        }
+        if began.elapsed() > Duration::from_secs(30) {
+            wait = 1;
+        }
+        eprintln!("{e:#}; trying again in {wait} s");
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(30);
+    }
+}
+
+async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
+    let cfg = &sh.cfg;
+    let mut c = net::connect(&cfg.server, cfg.server_key.as_deref(), cfg.share.max_mbps).await?;
+    let AuthResult { name, url, .. } = c.auth(id, "host", None).await?;
+    let name = name.context("the relay sent no name")?;
+    crate::config::write_private(&cfg.dir.join("name"), name.as_bytes())?;
+    crate::config::save_page(&cfg.dir, url.as_deref())?;
+    eprintln!("sharing as {name} through {}", cfg.server);
+    let need = packet::VIDEO_HEADER + fec::SHARD;
+    if c.session.max_datagram_size() < need {
+        bail!("this network carries only {} byte packets, {need} are needed", c.session.max_datagram_size());
+    }
+    *sh.session.write().unwrap() = Some(c.session.clone());
+
+    let (cmd, mut cmds) = mpsc::unbounded_channel::<HostCmd>();
+    *sh.cmd.lock().unwrap() = Some(cmd.clone());
+    let stale = std::mem::take(&mut *sh.stale.lock().unwrap());
+    stale.into_iter().for_each(|k| sh.revoke(k));
+    let mut w = c.w;
+    let commands = async {
+        while let Some(m) = cmds.recv().await {
+            frame::write_json(&mut w, &m).await?;
+        }
+        anyhow::Ok(())
+    };
+    let trust = &sh.trust;
+    let id_key = id.public();
+    let housekeeping = async {
+        let mut told: HashSet<String> = HashSet::new();
+        let mut listed = vec![];
+        loop {
+            for o in trust.offers() {
+                let id = e2e::pair_id(&o.secret);
+                if told.insert(id.clone()) {
+                    let proof = (o.role == Role::Owner).then(|| e2e::host_proof(&o.secret, &name, &id_key));
+                    let _ = cmd.send(HostCmd::Offer { id, secs: o.left, proof });
+                }
+            }
+            {
+                let mut v = sh.viewers.lock().unwrap();
+                let by = *sh.sharing.lock().unwrap();
+                if by.is_some_and(|id| v.get(&id).is_none_or(|v| v.heard.elapsed() > SILENCE)) {
+                    sh.stop_sharing(&mut v);
+                }
+                // Someone may have been removed with `kick`.
+                let gone: Vec<[u8; 32]> = v.values().filter(|v| v.guest() && trust.role(&v.key).is_none()).map(|v| v.key).collect();
+                gone.iter().for_each(|k| sh.revoke(*k));
+                sh.cut(&mut v, |v| gone.contains(&v.key), "The owner ended your access.");
+                let now = sh.guests(&v);
+                if now != listed {
+                    sh.announce(&v);
+                    listed = now;
+                }
+            }
+            // Or with `unpair`.
+            let gone: Vec<(u32, [u8; 32])> = sh.viewers.lock().unwrap().iter()
+                .filter(|(_, v)| trust.role(&v.key).is_none()).map(|(i, v)| (*i, v.key)).collect();
+            for (viewer, key) in gone {
+                let _ = cmd.send(HostCmd::Revoke { key: wire::b64(&key) });
+                let _ = cmd.send(HostCmd::Drop { viewer });
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let datagrams = async {
+        while let Ok(d) = c.session.read_datagram().await {
+            on_datagram(sh, &d);
+        }
+    };
+    let accept = async {
+        while let Ok((w, r)) = c.session.accept_bi().await {
+            let (sh, id, cmd) = (sh.clone(), id.clone(), cmd.clone());
+            tokio::spawn(async move {
+                if let Err(e) = viewer(sh, id, cmd, w, r).await {
+                    eprintln!("viewer: {e:#}");
+                }
+            });
+        }
+    };
+    tokio::select! {
+        r = commands => r?,
+        _ = housekeeping => {}
+        _ = datagrams => {}
+        _ = accept => {}
+    }
+    Err(c.session.closed().await.into())
+}
+
+fn on_datagram(sh: &Shared, d: &[u8]) {
+    if d.len() < 9 || d[4] != packet::INPUT {
+        return;
+    }
+    let id = u32::from_be_bytes(d[..4].try_into().unwrap());
+    let ctr = u32::from_be_bytes(d[5..9].try_into().unwrap());
+    let mut viewers = sh.viewers.lock().unwrap();
+    let Some(v) = viewers.get_mut(&id) else { return };
+    // Only ever forward: old positions are useless and replays are refused.
+    if ctr <= v.last_ctr {
+        return;
+    }
+    let mut body = d[9..].to_vec();
+    let Ok(m) = v.dgram_key.open(packet::INPUT, ctr as u64, &[packet::INPUT], &mut body) else { return };
+    v.last_ctr = ctr;
+    v.heard = Instant::now();
+    if let Some(f) = Feedback::parse(m) {
+        v.rate.feedback(f, Instant::now());
+        if !v.guest() && f.expected > 0 {
+            sh.file_pace.feedback(f.delay_ms, 1.0 - (f.received as f64 / f.expected as f64).min(1.0), Instant::now());
+        }
+        if sh.debug {
+            eprintln!("viewer {id}: {f:?} -> {:.1} Mbps, {:.0}% FEC", v.rate.target / 1e6, v.rate.parity);
+        }
+    } else if let Some(ev @ (Input::Move { .. } | Input::Relative { .. })) = Input::parse(m) {
+        if v.guest() {
+            return;
+        }
+        let _ = sh.input.try_send((id, ev));
+    } else if let Some(voice) = Voice::parse(m) {
+        // Only the one who asked, and guests cannot ask.
+        let mine = *sh.speaker.lock().unwrap() == Some(id);
+        drop(viewers);
+        if let (true, Some(mic)) = (mine, &sh.mic) {
+            mic.packet(voice.seq, voice.before, voice.now);
+        }
+    }
+}
+
+pub async fn send_sealed(w: &mut SendStream, key: &Key, n: &mut u64, mut body: Vec<u8>) -> Result<()> {
+    key.seal(0, *n, &[], &mut body, 0);
+    *n += 1;
+    frame::write(w, &body).await
+}
+
+/// One viewer, from handshake to goodbye.
+async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<HostCmd>, mut w: SendStream, mut r: RecvStream) -> Result<()> {
+    let vid = frame::read_json::<ViewerOpen>(&mut r).await?.viewer;
+    let trust = &sh.trust;
+    let (keys, who, role) = tokio::time::timeout(Duration::from_secs(10), async {
+        let hello: e2e::Hello = frame::read_json(&mut r).await?;
+        let (pending, reply) = e2e::host_reply(&id, &hello)?;
+        frame::write_json(&mut w, &reply).await?;
+        let fin: e2e::Finish = frame::read_json(&mut r).await?;
+        let who = pending.viewer;
+        let (secrets, roles): (Vec<Vec<u8>>, Vec<Role>) = trust.offers().into_iter().map(|o| (o.secret, o.role)).unzip();
+        let mut role = trust.role(&who);
+        // A guest who comes with a link may become an owner by it.
+        let known = role == Some(Role::Owner) || role == Some(Role::Guest) && fin.mac.is_none();
+        let (keys, used) = pending.finish(&fin, known, &secrets)?;
+        if let Some(i) = used {
+            {
+                let sharing = sh.sharing.lock().unwrap();
+                if roles[i] == Role::Guest && sharing.is_none() {
+                    bail!("a guest came while sharing with guests is off");
+                }
+                if !trust.redeem(&secrets[i]) {
+                    bail!("this pairing code was already used");
+                }
+                trust.add(&who, roles[i])?;
+            }
+            role = Some(roles[i]);
+            let _ = cmd.send(HostCmd::Offer { id: e2e::pair_id(&secrets[i]), secs: 0, proof: None });
+            let _ = cmd.send(HostCmd::Grant { key: wire::b64(&who) });
+            eprintln!("{} {}", if roles[i] == Role::Guest { "let in guest" } else { "paired with" }, e2e::fingerprint(&who));
+        }
+        anyhow::Ok((keys, who, role.context("no role")?))
+    })
+    .await??;
+
+    let (mut nr, mut nw) = (0u64, 0u64);
+    let mut read = async |r: &mut RecvStream| -> Result<Vec<u8>> {
+        let mut b = frame::read(r).await?;
+        let len = keys.v2h.open(0, nr, &[], &mut b)?.len();
+        nr += 1;
+        b.truncate(len);
+        Ok(b)
+    };
+    let guest = role == Role::Guest;
+    // Guests have no PIN: what they may do is little, and only while an owner shares.
+    let lock = pin::stored(&sh.cfg.dir).filter(|_| !guest);
+    let (codecs, unlock) = match serde_json::from_slice(&read(&mut r).await?)? {
+        ToHost::Hello { codecs, unlock } => (codecs, unlock),
+        ToHost::Files { unlock } => {
+            let visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
+            let locked = lock.is_some() && visit.is_none();
+            return file_link(sh, who, guest, locked, keys, nr, w, r).await;
+        }
+        _ => bail!("expected a hello"),
+    };
+    // Held until the visit ends.
+    let mut visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
+    if let Some(lock) = lock.filter(|_| visit.is_none()) {
+        let until = tokio::time::Instant::now() + PIN_TIME;
+        let mut wrong = false;
+        while visit.is_none() {
+            let ask = ToViewer::Pin { left: trust.tries_left(&who)?, wrong };
+            send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&ask)?).await?;
+            let given = loop {
+                let m = tokio::time::timeout_at(until, read(&mut r)).await.context("nobody entered the PIN")??;
+                // Whatever else the page sends has to wait until it is let in.
+                if m.first() == Some(&b'{') && let ToHost::Pin { pin } = serde_json::from_slice(&m)? {
+                    break pin;
+                }
+            };
+            let counted = trust.take_try(&who)?;
+            let stored = lock.clone();
+            if counted && tokio::task::spawn_blocking(move || pin::matches(&stored, &given)).await? {
+                trust.reset_tries(&who)?;
+                let v = sh.unlock(who, &lock);
+                let m = ToViewer::Unlocked { token: v.1.clone() };
+                send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&m)?).await?;
+                visit = Some(v);
+                continue;
+            }
+            wrong = true;
+            eprintln!("wrong PIN from {}", e2e::fingerprint(&who));
+            if trust.tries_left(&who)? == 0 {
+                trust.remove(&e2e::fingerprint(&who))?;
+                sh.revoke(who);
+                eprintln!("{} is no longer paired, after too many wrong PINs", e2e::fingerprint(&who));
+                let bye = ToViewer::Bye { text: "The PIN was wrong too often, so this browser is no longer paired. Run \"deskstream pair\" on the machine to pair it again.".into() };
+                let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&bye)?)).await;
+                goodbye(&mut w, &mut r).await;
+                return Ok(());
+            }
+        }
+        // It may have been unpaired while the PIN was typed.
+        if trust.role(&who) != Some(role) {
+            bail!("no longer paired");
+        }
+    }
+    if !guest && !codecs.iter().any(|c| sh.cfg.share.codecs.contains(c)) {
+        let e = ToViewer::Error { text: "This browser cannot play any of the video codecs this machine offers.".into() };
+        send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&e)?).await?;
+        bail!("no codec in common");
+    }
+    let s = &sh.cfg.share;
+    let info = ToViewer::Info {
+        name: std::fs::read_to_string(sh.cfg.dir.join("name")).unwrap_or_default(),
+        input: !guest && sh.has_input.load(Relaxed),
+        clipboard: !guest && s.clipboard,
+        audio: s.audio,
+        fps: s.fps,
+        share: !guest,
+        guest,
+        files: !guest && sh.folder.is_some(),
+        record: !guest,
+        mic: !guest && sh.mic.is_some(),
+    };
+
+    let (out, mut outbox) = mpsc::channel(64);
+    out.try_send(info).context("no room for the first message")?;
+    let admitted = sh.admit(vid, ViewerState {
+        codecs,
+        rate: Rate::new(s.max_mbps as f64 * 1e6, Instant::now()),
+        out,
+        dgram_key: keys.v2h_dgram,
+        last_ctr: 0,
+        key: who,
+        max_height: None,
+        max_mbps: None,
+        role,
+        heard: Instant::now(),
+    });
+    if let Err(text) = admitted {
+        let bye = serde_json::to_vec(&ToViewer::Bye { text })?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(&mut w, &keys.h2v, &mut nw, bye)).await;
+        goodbye(&mut w, &mut r).await;
+        return Ok(());
+    }
+    let _ = cmd.send(HostCmd::Active { viewer: vid });
+    eprintln!("{} {} is watching", if guest { "guest" } else { "viewer" }, e2e::fingerprint(&who));
+
+    let writer = async {
+        while let Some(m) = outbox.recv().await {
+            send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&m)?).await?;
+        }
+        anyhow::Ok(())
+    };
+    let reader = async {
+        let mut refused: HashSet<&'static str> = HashSet::new();
+        // Logged once per visit and kind.
+        let mut refuse = |what| {
+            if refused.insert(what) {
+                eprintln!("refused {what} from guest {}", e2e::fingerprint(&who));
+            }
+        };
+        loop {
+            let m = read(&mut r).await?;
+            if let Some(v) = sh.viewers.lock().unwrap().get_mut(&vid) {
+                v.heard = Instant::now();
+            }
+            if m.first() != Some(&b'{') {
+                if guest {
+                    refuse("input");
+                    continue;
+                }
+                if let Some(ev) = Input::parse(&m) {
+                    let _ = sh.input.send((vid, ev)).await;
+                }
+                continue;
+            }
+            let m = serde_json::from_slice(&m)?;
+            if guest && let Some(what) = owners_only(&m) {
+                refuse(what);
+                continue;
+            }
+            match m {
+                ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Files { .. } => {}
+                ToHost::Quality { max_height, max_mbps } => {
+                    if let Some(v) = sh.viewers.lock().unwrap().get_mut(&vid) {
+                        v.max_height = max_height.map(|h| h.max(144));
+                        v.max_mbps = max_mbps.map(|m| m.max(1));
+                    }
+                }
+                ToHost::Idr { after } => {
+                    if after >= sh.last_key.load(Relaxed) && sh.may_ask_idr(role) {
+                        sh.idr.store(true, Relaxed);
+                    }
+                }
+                ToHost::Clip { text } => {
+                    if let Some(c) = &sh.clip
+                        && text.len() <= clipboard::MAX
+                    {
+                        c.set(text);
+                    }
+                }
+                ToHost::Share { on } => {
+                    let mut v = sh.viewers.lock().unwrap();
+                    if on { sh.start_sharing(&v, vid) } else { sh.stop_sharing(&mut v) }
+                }
+                ToHost::Invite => {
+                    // Locked throughout, so that no list without this link follows it.
+                    let v = sh.viewers.lock().unwrap();
+                    let m = sh.invite().unwrap_or_else(|e| ToViewer::Error { text: format!("{e:#}") });
+                    if let Some(v) = v.get(&vid) {
+                        let _ = v.out.try_send(m);
+                    }
+                }
+                ToHost::Display { id } => sh.choose_display(&sh.viewers.lock().unwrap(), id),
+                ToHost::Mic { on } => sh.speak(&sh.viewers.lock().unwrap(), vid, on),
+                ToHost::Kick { guest } => sh.kick(&mut sh.viewers.lock().unwrap(), &guest)?,
+                ToHost::Ping { id } => {
+                    if let Some(v) = sh.viewers.lock().unwrap().get(&vid) {
+                        let _ = v.out.try_send(ToViewer::Pong { id });
+                    }
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    };
+    let (ended, res) = tokio::select! { r = writer => (r.is_ok(), r), r = reader => (false, r) };
+
+    let _ = sh.input.send((vid, Input::ReleaseAll)).await;
+    sh.leave(vid);
+    if ended {
+        goodbye(&mut w, &mut r).await;
+    }
+    eprintln!("viewer {} left", e2e::fingerprint(&who));
+    // A closed stream is how every visit ends.
+    if res.as_ref().is_err_and(|e| e.is::<serde_json::Error>()) { res } else { Ok(()) }
+}
+
+/// A connection for files. It never becomes active at the relay, so no media is sent to it.
+async fn file_link(sh: Arc<Shared>, who: [u8; 32], guest: bool, locked: bool, keys: e2e::SessionKeys, nr: u64, mut w: SendStream, mut r: RecvStream) -> Result<()> {
+    let slot = sh.file_links.try_acquire();
+    let refusal = match (&sh.folder, &slot) {
+        _ if guest => Some("Guests can only watch.".to_string()),
+        _ if locked => Some("This machine wants its PIN first. Open it again.".into()),
+        (None, _) => Some("File transfer is off on this machine.".into()),
+        (_, Err(_)) => Some("Too many file connections are open.".into()),
+        (Some(f), _) => f.make().err().map(|e| format!("{e:#}")),
+    };
+    if guest {
+        eprintln!("refused files from guest {}", e2e::fingerprint(&who));
+    }
+    if let Some(text) = refusal {
+        let bye = serde_json::to_vec(&FileTell::Bye { text })?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(&mut w, &keys.h2v, &mut 0, bye)).await;
+        goodbye(&mut w, &mut r).await;
+        return Ok(());
+    }
+    let folder = sh.folder.clone().context("no folder")?;
+    let allowed = || sh.trust.role(&who) == Some(Role::Owner);
+    let res = files::serve(folder, sh.file_pace.clone(), allowed, keys, nr, &mut w, &mut r).await;
+    // As with viewers, a closed stream is the usual end.
+    match res {
+        Err(e) if e.is::<std::io::Error>() => Ok(()),
+        r => r.context("files"),
+    }
+}
+
+/// Lets the last message arrive: closing at once could overtake it at the relay.
+async fn goodbye(w: &mut SendStream, r: &mut RecvStream) {
+    let _ = w.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async { while frame::read(r).await.is_ok() {} }).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> (Shared, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ds-share-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("client.toml");
+        std::fs::write(&file, crate::config::template("https://127.0.0.1", None)).unwrap();
+        let cfg = crate::config::load(&file).unwrap();
+        let sh = Shared {
+            unlocked: Default::default(),
+            sharing: Mutex::new(None),
+            trust: Trust::new(&cfg.dir),
+            codec: Mutex::new(None),
+            guest_idr: Mutex::new(None),
+            screens: Default::default(),
+            shown: AtomicUsize::new(0),
+            cmd: Mutex::new(None),
+            stale: Mutex::new(vec![]),
+            start: Instant::now(),
+            viewers: Default::default(),
+            wake: Condvar::new(),
+            media_key: RwLock::new(new_key(0)),
+            session: RwLock::new(None),
+            idr: AtomicBool::new(false),
+            last_key: AtomicU32::new(0),
+            next_frame: AtomicU32::new(1),
+            audio_seq: AtomicU32::new(0),
+            folder: None,
+            file_pace: Arc::new(files::Throttle::new()),
+            file_links: Semaphore::new(1),
+            mic: None,
+            speaker: Mutex::new(None),
+            input: mpsc::channel(8).0,
+            has_input: AtomicBool::new(true),
+            clip: None,
+            stopped: AtomicBool::new(false),
+            debug: false,
+            cfg,
+        };
+        (sh, dir)
+    }
+
+    #[test]
+    fn a_right_pin_holds_for_one_browser_and_one_pin() {
+        let (sh, dir) = shared();
+        let sh = Arc::new(sh);
+        let v = sh.unlock([1; 32], "a");
+        let token = Some(v.1.clone());
+        assert!(sh.resume(&[1; 32], "a", token.clone()).is_some(), "while connected");
+        assert!(sh.resume(&[2; 32], "a", token.clone()).is_none(), "another browser");
+        assert!(sh.resume(&[1; 32], "a", None).is_none() && sh.resume(&[1; 32], "a", Some("x".into())).is_none());
+        drop(v);
+        assert!(sh.resume(&[1; 32], "a", token.clone()).is_some(), "soon after");
+        sh.unlocked.lock().unwrap().values_mut().for_each(|u| u.left = Instant::now().checked_sub(UNLOCKED).unwrap());
+        assert!(sh.resume(&[1; 32], "a", token).is_none(), "later");
+        let v = sh.unlock([1; 32], "a");
+        assert!(sh.resume(&[1; 32], "b", Some(v.1.clone())).is_none(), "the PIN was changed");
+        drop(v);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_choice_of_display_holds_only_while_it_makes_sense() {
+        let (sh, dir) = shared();
+        let d = |width| Display { width, height: 1080 };
+        let want = || sh.screens.lock().unwrap().want;
+        let (owner, mut o) = someone(1, Role::Owner, BOTH);
+        sh.set_displays(vec![d(1920), d(1280)], 0);
+        sh.admit(1, owner).unwrap();
+        let told = |rx: &mut mpsc::Receiver<ToViewer>| {
+            let mut last = None;
+            while let Ok(m) = rx.try_recv() {
+                if let ToViewer::Displays { list, current } = m { last = Some((list.len(), current)); }
+            }
+            last
+        };
+        assert_eq!(told(&mut o), Some((2, 0)));
+        sh.choose_display(&sh.viewers.lock().unwrap(), 2);
+        assert_eq!((told(&mut o), want()), (Some((2, 0)), 0));
+        sh.choose_display(&sh.viewers.lock().unwrap(), 1);
+        assert_eq!((told(&mut o), want()), (Some((2, 1)), 1));
+        // It never came to be shown.
+        sh.keep_display("off");
+        assert_eq!((told(&mut o), want()), (Some((2, 0)), 0));
+
+        sh.choose_display(&sh.viewers.lock().unwrap(), 1);
+        sh.set_displays(vec![d(1920), d(1280)], 0);
+        assert_eq!(want(), 1, "capture started again");
+        sh.set_displays(vec![d(1920)], 0);
+        assert_eq!((told(&mut o), want()), (Some((1, 0)), 0));
+
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        sh.trust.add(&[2; 32], Role::Guest).unwrap();
+        let (g, mut rx) = someone(2, Role::Guest, BOTH);
+        sh.admit(2, g).unwrap();
+        sh.choose_display(&sh.viewers.lock().unwrap(), 0);
+        assert_eq!(told(&mut rx), None, "guests have no menu");
+        assert_eq!(owners_only(&ToHost::Display { id: 0 }), Some("display"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn someone(n: u8, role: Role, codecs: &[Codec]) -> (ViewerState, mpsc::Receiver<ToViewer>) {
+        let (out, rx) = mpsc::channel(64);
+        let v = ViewerState {
+            codecs: codecs.to_vec(),
+            rate: Rate::new(40e6, Instant::now()),
+            out,
+            dgram_key: Key::new(&[n; 32]),
+            last_ctr: 0,
+            key: [n; 32],
+            max_height: None,
+            max_mbps: None,
+            role,
+            heard: Instant::now(),
+        };
+        (v, rx)
+    }
+
+    fn bye(rx: &mut mpsc::Receiver<ToViewer>) -> Option<String> {
+        while let Ok(m) = rx.try_recv() {
+            if let ToViewer::Bye { text } = m {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    const BOTH: &[Codec] = &[Codec::Hevc, Codec::H264];
+
+    #[test]
+    fn guests_come_and_go_with_sharing() {
+        let (sh, dir) = shared();
+        let (owner, _o) = someone(1, Role::Owner, BOTH);
+        sh.trust.add(&[1; 32], Role::Owner).unwrap();
+        sh.admit(1, owner).unwrap();
+        assert!(sh.invite().is_err());
+        sh.trust.add(&[2; 32], Role::Guest).unwrap();
+        assert!(sh.admit(2, someone(2, Role::Guest, BOTH).0).is_err(), "sharing is off");
+
+        // Starting forgets whoever is left from before.
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        assert!(sh.trust.guests().is_empty() && sh.trust.sharing());
+        for _ in 0..MAX_INVITES {
+            sh.invite().unwrap();
+        }
+        assert!(sh.invite().is_err());
+
+        let mut guests = vec![];
+        for n in [2, 3] {
+            sh.trust.add(&[n; 32], Role::Guest).unwrap();
+            let (g, rx) = someone(n, Role::Guest, BOTH);
+            sh.admit(n as u32, g).unwrap();
+            guests.push(rx);
+        }
+        let epoch = sh.media_key.read().unwrap().epoch;
+        sh.kick(&mut sh.viewers.lock().unwrap(), &e2e::fingerprint(&[2; 32])).unwrap();
+        assert!(bye(&mut guests[0]).is_some() && bye(&mut guests[1]).is_none());
+        assert_ne!(sh.media_key.read().unwrap().epoch, epoch);
+        assert!(sh.admit(4, someone(2, Role::Guest, BOTH).0).is_err(), "kicked");
+        sh.kick(&mut sh.viewers.lock().unwrap(), &e2e::fingerprint(&[1; 32])).unwrap();
+        assert!(sh.viewers.lock().unwrap().contains_key(&1), "owners cannot be kicked");
+
+        // The owner's browser closes.
+        sh.leave(1);
+        assert!(bye(&mut guests[1]).is_some() && sh.viewers.lock().unwrap().is_empty());
+        assert!(sh.trust.guests().is_empty() && sh.trust.offers().is_empty() && !sh.trust.sharing());
+        assert_eq!(sh.trust.role(&[1; 32]), Some(Role::Owner));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn guests_do_not_change_the_stream() {
+        let (sh, dir) = shared();
+        sh.admit(1, someone(1, Role::Owner, BOTH).0).unwrap();
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        let before = (sh.budget(), sh.full_size((1920, 1080)), sh.codecs());
+        sh.trust.add(&[2; 32], Role::Guest).unwrap();
+        let (mut g, mut rx) = someone(2, Role::Guest, &[Codec::H264]);
+        (g.max_height, g.max_mbps, g.rate.target, g.rate.parity) = (Some(144), Some(1), 1e6, 60.0);
+        sh.admit(2, g).unwrap();
+        assert_eq!((sh.budget(), sh.full_size((1920, 1080)), sh.codecs()), before);
+
+        sh.set_codec(Codec::H264);
+        assert!(bye(&mut rx).is_none());
+        sh.set_codec(Codec::Hevc);
+        assert!(bye(&mut rx).unwrap().contains("HEVC") && sh.trust.guests().is_empty());
+        sh.trust.add(&[3; 32], Role::Guest).unwrap();
+        assert!(sh.admit(3, someone(3, Role::Guest, &[Codec::H264]).0).unwrap_err().contains("HEVC"));
+        assert!(sh.trust.guests().is_empty());
+
+        assert!(sh.may_ask_idr(Role::Guest) && !sh.may_ask_idr(Role::Guest) && sh.may_ask_idr(Role::Owner));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn guest_datagrams_move_nothing() {
+        let (mut sh, dir) = shared();
+        let (tx, mut rx) = mpsc::channel(8);
+        sh.input = tx;
+        sh.trust.add(&[2; 32], Role::Guest).unwrap();
+        sh.admit(1, someone(1, Role::Owner, BOTH).0).unwrap();
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        sh.trust.add(&[2; 32], Role::Guest).unwrap();
+        sh.admit(2, someone(2, Role::Guest, BOTH).0).unwrap();
+        for (id, arrives) in [(2u32, false), (1, true)] {
+            let mut body = vec![1, 0, 1, 0, 1];
+            Key::new(&[id as u8; 32]).seal(packet::INPUT, 1, &[packet::INPUT], &mut body, 0);
+            let d = [&id.to_be_bytes()[..], &[packet::INPUT], &1u32.to_be_bytes(), &body].concat();
+            on_datagram(&sh, &d);
+            assert_eq!(rx.try_recv().is_ok(), arrives, "viewer {id}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

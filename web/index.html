@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Deskstream</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#f3f4f2, #15181a); --fg: light-dark(#1b2023, #e6e9e8); --dim: light-dark(#5a6468, #98a3a6); --line: light-dark(#cfd4d2, #30373a); --card: light-dark(#fff, #1d2224); --accent: light-dark(#0b6b5d, #4fc3ae); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px; padding: .5rem .9rem; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  main { max-width: 34rem; margin: 0 auto; padding: 12vh 1.25rem 3rem; }
+  h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; }
+  p { margin: 0 0 1rem; }
+  code { font: .9em ui-monospace, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: .1em .35em; }
+  ul { list-style: none; margin: 0 0 2rem; padding: 0; display: grid; gap: .6rem; }
+  li { display: flex; gap: .6rem; align-items: stretch; }
+  .machine { flex: 1; min-width: 0; display: flex; justify-content: space-between; align-items: center; gap: 1rem; background: var(--card); padding: .9rem 1rem; text-align: left; }
+  .machine strong { overflow-wrap: anywhere; }
+  .machine span { color: var(--dim); white-space: nowrap; }
+  .machine span[data-on="1"] { color: var(--accent); }
+  #pair, #unlock-form { margin: 0 0 2rem; }
+  #pair label, #unlock-form label { display: block; margin: 0 0 .35rem; }
+  #pair div, #unlock-form div { display: flex; gap: .6rem; }
+  #pin { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
+  #code { flex: 1; min-width: 0; font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
+  #code-error, #pin-error { margin: .5rem 0 0; }
+  #code-error:empty, #pin-error:empty { display: none; }
+  #test { margin: 0 0 2rem; }
+  #test-result { white-space: pre-line; margin: .75rem 0; }
+  #test-result:empty { display: none; }
+  button:disabled { opacity: .55; cursor: default; }
+  .quiet, .small { color: var(--dim); font-size: .875rem; }
+  #viewer { position: fixed; inset: 0; display: flex; overflow: hidden; color-scheme: dark; }
+  #stage { position: relative; flex: 1; min-width: 0; background: #000; display: grid; place-items: center; overflow: hidden; }
+  #screen { display: block; touch-action: none; cursor: default; }
+  #bar { position: absolute; z-index: 1; top: 0; left: 0; right: 0; width: max-content; margin: 0 auto; transform: translateY(-110%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem; max-width: 100%; padding: .35rem .5rem; background: #15181aee; color: #e6e9e8; border-radius: 0 0 8px 8px; transition: transform .15s; }
+  #bar[data-on="1"], #bar:focus-within, #bar:hover { transform: none; }
+  #bar button { border-color: transparent; padding: .3rem .65rem; font-size: .875rem; }
+  #bar select { font: inherit; font-size: .875rem; color: inherit; background: #15181a; border: 1px solid #ffffff2e; border-radius: 6px; padding: .3rem .4rem; }
+  #bar button:hover { background: #ffffff1a; }
+  #name { font-weight: 600; padding: 0 .6rem; }
+  #watch-only { color: #98a3a6; font-size: .875rem; padding-right: .5rem; }
+  #stats { position: absolute; left: .75rem; bottom: .75rem; margin: 0; padding: .5rem .7rem; background: #15181ad9; color: #e6e9e8; border-radius: 6px; font: .8rem/1.45 ui-monospace, monospace; font-variant-numeric: tabular-nums; pointer-events: none; white-space: pre-wrap; }
+  #sound-hint { position: absolute; bottom: 1rem; right: 1rem; padding: .4rem .7rem; background: #000a; color: #fff; border-radius: 6px; pointer-events: none; }
+  #notice { position: absolute; bottom: 1rem; left: 50%; transform: translateX(-50%); max-width: calc(100% - 2rem); padding: .6rem .9rem; background: #7a2d1c; color: #fff; border-radius: 6px; }
+  #share-badge { position: absolute; top: .75rem; right: .75rem; display: flex; align-items: center; gap: .5rem; padding: .3rem .75rem; font-size: .8125rem; background: #15181ae6; color: #e6e9e8; border-color: #ffffff2e; border-radius: 99px; }
+  #share-badge::before, .live::before { content: ""; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: #e5604a; }
+  #badges { position: absolute; top: .75rem; left: .75rem; display: flex; gap: .5rem; pointer-events: none; }
+  #badges div { padding: .3rem .7rem; font-size: .875rem; background: #7a2d1c; color: #fff; border-radius: 6px; font-variant-numeric: tabular-nums; }
+  #drop { position: absolute; inset: .75rem; display: grid; place-items: center; background: #15181ad9; color: #e6e9e8; border: 2px dashed #4fc3ae; border-radius: 8px; pointer-events: none; }
+  .icon { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+  #side { flex: none; display: flex; background: var(--bg); color: var(--fg); border-left: 1px solid var(--line); font-size: .875rem; }
+  #rail { order: 1; width: 4.75rem; display: flex; flex-direction: column; gap: .25rem; padding: .5rem .375rem; }
+  #tabs { display: contents; }
+  #rail button { position: relative; display: grid; justify-items: center; gap: .2rem; width: 100%; padding: .55rem 0; border: 0; border-radius: 8px; color: var(--dim); font-size: .6875rem; line-height: 1.2; }
+  #rail button:hover { background: var(--card); color: var(--fg); }
+  #rail [aria-selected="true"], #rail [aria-selected="true"]:hover { background: var(--card); color: var(--accent); }
+  #side-toggle { margin-bottom: .25rem; }
+  #side[data-open="1"] #side-toggle .icon { transform: rotate(180deg); }
+  .count { position: absolute; top: .3rem; left: calc(50% + .35rem); min-width: 1.05rem; padding: 0 .25rem; border-radius: 99px; background: var(--accent); color: #10201d; font-size: .6875rem; font-weight: 600; line-height: 1.05rem; text-align: center; }
+  .count:empty { display: none; }
+  #pages { width: 20rem; border-right: 1px solid var(--line); min-height: 0; }
+  #side:not([data-open="1"]) #pages { display: none; }
+  .page { height: 100%; display: flex; flex-direction: column; }
+  .page > header { display: flex; align-items: center; justify-content: space-between; min-height: 3.25rem; padding: .5rem .75rem .5rem 1rem; border-bottom: 1px solid var(--line); }
+  .page h2 { font-size: 1rem; margin: 0; }
+  .page h3 { font-size: .8125rem; font-weight: 600; color: var(--dim); margin: 1.25rem 0 .4rem; }
+  .page h3:first-child { margin-top: 0; }
+  .page p { margin: 0; color: var(--dim); text-wrap: pretty; }
+  .body { flex: 1; min-height: 0; overflow: auto; padding: 1rem; scrollbar-width: thin; }
+  .page button { padding: .45rem .8rem; }
+  .page .primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10201d); font-weight: 600; }
+  .page .primary:hover { filter: brightness(1.1); }
+  .wide { width: 100%; display: flex; align-items: center; justify-content: center; gap: .5rem; }
+  .danger:hover, .danger[data-sure] { border-color: #e5604a !important; color: light-dark(#a8321d, #ff9d8a); }
+  .live { display: flex; align-items: center; gap: .5rem; font-weight: 600; }
+  .card { margin: 1rem 0; padding: .85rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  .card label { display: block; font-weight: 600; margin: 0 0 .5rem; }
+  .card div { display: flex; gap: .5rem; }
+  .card progress { margin: .75rem 0 .4rem; }
+  .fields { display: grid; grid-template-columns: 1fr auto; gap: .5rem 1rem; align-items: center; }
+  .fields label { margin: 0; font-weight: 400; }
+  .fields select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .5rem; min-width: 9rem; }
+  .fields select:disabled { opacity: .55; }
+  .fields p { grid-column: 1 / -1; font-size: .75rem; }
+  #figures dl { display: grid; grid-template-columns: 1fr auto; margin: 0; }
+  #figures dt, #figures dd { margin: 0; padding: .4rem 0; border-bottom: 1px solid var(--line); }
+  #figures dt { color: var(--dim); }
+  #figures dd { text-align: right; font-variant-numeric: tabular-nums; }
+  #link { flex: 1; min-width: 0; font: .75rem ui-monospace, monospace; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .4rem .5rem; text-overflow: ellipsis; }
+  progress { appearance: none; display: block; width: 100%; height: .25rem; border: 0; border-radius: 99px; overflow: hidden; background: var(--line); }
+  progress::-webkit-progress-bar { background: var(--line); }
+  progress::-webkit-progress-value { background: var(--accent); border-radius: 99px; }
+  progress::-moz-progress-bar { background: var(--accent); }
+  .stack { display: grid; gap: .5rem; }
+  .none { display: grid; justify-items: center; gap: .6rem; padding: 2.5rem .5rem; text-align: center; }
+  .none .icon { width: 2rem; height: 2rem; color: var(--dim); }
+  .none strong { font-size: .9375rem; }
+
+  .rows { margin: 0 -.5rem; gap: .125rem; }
+  .rows li { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr) auto; gap: .2rem .7rem; align-items: center; padding: .45rem .5rem; border-radius: 8px; }
+  .rows li:hover { background: var(--card); }
+  .rows .text { min-width: 0; }
+  .rows .text > span, .rows small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rows small, .recordings .text > span { white-space: normal !important; overflow-wrap: anywhere; }
+  .rows small { color: var(--dim); font-size: .75rem; font-variant-numeric: tabular-nums; }
+  .rows .print { font-family: ui-monospace, monospace; font-size: .6875rem; }
+  .rows progress { grid-column: 2 / -1; }
+  .tile { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; border-radius: 8px; background: color-mix(in srgb, var(--hue, var(--dim)) 18%, transparent); color: var(--hue, var(--dim)); font-size: .625rem; font-weight: 700; }
+  .tile.round { position: relative; border-radius: 50%; font-size: .8125rem; }
+  .tile[data-on]::after { content: ""; position: absolute; right: -.1rem; bottom: -.1rem; width: .7rem; height: .7rem; border-radius: 50%; border: 2px solid var(--bg); background: var(--dim); }
+  .tile[data-on="1"]::after { background: #3fb950; }
+  .acts { display: flex; gap: .125rem; }
+  .act { display: grid; place-items: center; min-width: 2.25rem; height: 2.25rem; padding: 0 !important; border-color: transparent; color: var(--dim); }
+  .act:hover { color: var(--fg); }
+  .act[data-sure] { padding: 0 .5rem !important; }
+  #transfers:empty, #transfers-title:has(+ #transfers:empty) { display: none; }
+  #transfers + h3 { margin-top: 1.25rem; }
+  #folder { font-size: .75rem; margin: .6rem 0 1.25rem; overflow-wrap: anywhere; }
+  #saved { margin: 0 0 2rem; }
+  #saved h2 { font-size: 1rem; margin: 0 0 .6rem; }
+  #rec-note:not(:empty) { margin-bottom: 1rem; }
+  #bar #side-open { display: none; }
+  :fullscreen #bar #side-open { display: block; }
+  :fullscreen #side:not([data-open="1"]) { display: none; }
+  @media (max-width: 760px) {
+    #bar #side-open { display: block; }
+    #side { position: absolute; z-index: 2; inset: 0 0 0 auto; max-width: 100%; }
+    #side:not([data-open="1"]) { display: none; }
+    #pages { width: min(20rem, 100vw - 4.75rem); }
+  }
+  @media (prefers-reduced-motion: reduce) { #bar { transition: none; } }
+</style>
+</head>
+<body>
+<main id="home" hidden>
+  <h1>Your machines</h1>
+  <p id="empty" hidden>None yet. On the machine you want to see, run <code>deskstream pair</code> and type the code it prints below.</p>
+  <ul id="machines"></ul>
+  <form id="pair">
+    <label for="code">Pairing code</label>
+    <div>
+      <input id="code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="XXXX-XXXX" maxlength="16" aria-describedby="code-error">
+      <button>Connect</button>
+    </div>
+    <p id="code-error" role="alert"></p>
+  </form>
+  <section id="saved" aria-labelledby="saved-title" hidden>
+    <h2 id="saved-title">Recordings in this browser</h2>
+    <ul class="recordings rows"></ul>
+  </section>
+  <section id="test" hidden>
+    <button id="test-run">Test this connection</button>
+    <p id="test-result" role="status"></p>
+    <button id="test-use" hidden>Use these settings</button>
+  </section>
+  <p class="small">This browser’s fingerprint: <code id="fp"></code></p>
+</main>
+<main id="unlock" hidden>
+  <h1 id="unlock-title"></h1>
+  <form id="unlock-form">
+    <label for="pin">PIN of this machine</label>
+    <div>
+      <input id="pin" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" maxlength="64" aria-describedby="pin-error">
+      <button id="pin-send">Unlock</button>
+    </div>
+    <p id="pin-error" role="alert"></p>
+  </form>
+  <button id="unlock-back">All machines</button>
+</main>
+<main id="status">
+  <h1 id="status-title" role="status">Loading</h1>
+  <p id="status-detail"></p>
+  <button id="retry" hidden>Try again</button>
+  <button id="back" hidden>All machines</button>
+</main>
+<svg width="0" height="0" style="position: absolute" aria-hidden="true">
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16M8 15l3.5-4 3 2.5L20 7"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 16V5M7 10l5-5 5 5M5 20h14"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-again" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1.5 6M20 5v6h-6"/></symbol>
+</svg>
+<div id="viewer" hidden>
+  <div id="stage">
+    <canvas id="screen"></canvas>
+    <div id="bar">
+      <span id="name"></span>
+      <span id="watch-only" hidden>watching only</span>
+      <select id="display" aria-label="Display" title="Changes the picture for everyone watching" hidden></select>
+      <select id="height" aria-label="Resolution limit">
+        <option value="0">Full resolution</option><option value="1440">Up to 1440p</option><option value="1080">Up to 1080p</option><option value="720">Up to 720p</option>
+      </select>
+      <select id="mbps" aria-label="Bitrate limit">
+        <option value="0">Automatic bitrate</option><option value="60">Up to 60 Mbps</option><option value="40">Up to 40 Mbps</option><option value="20">Up to 20 Mbps</option><option value="10">Up to 10 Mbps</option><option value="5">Up to 5 Mbps</option>
+      </select>
+      <button id="full">Full screen</button>
+      <button id="lock" title="For games: the mouse sends movement instead of position. Escape releases it.">Capture mouse</button>
+      <button id="info">Statistics</button>
+      <button id="mic" aria-pressed="false" hidden>Microphone</button>
+      <button id="record" hidden>Record</button>
+      <button id="side-open" aria-expanded="false" aria-controls="side" hidden>Sidebar</button>
+      <button id="leave">Disconnect</button>
+    </div>
+    <button id="share-badge" title="Show who is watching" hidden></button>
+    <div id="badges"><div id="rec-badge" hidden></div><div id="mic-badge" role="status" hidden>Your microphone is on</div></div>
+    <div id="drop" hidden>Drop files to upload them</div>
+    <pre id="stats" hidden></pre>
+    <div id="notice" role="alert" hidden></div>
+    <div id="sound-hint" role="status" hidden>Click for sound</div>
+  </div>
+  <aside id="side" aria-label="Sidebar" hidden>
+    <div id="rail">
+      <button id="side-toggle" aria-expanded="false" aria-controls="pages"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><span>Open</span></button>
+      <div id="tabs" role="tablist" aria-orientation="vertical" aria-label="Sidebar">
+        <button id="tab-share" role="tab" aria-controls="share-panel"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>Share</button>
+        <button id="tab-members" role="tab" aria-controls="members-panel"><svg class="icon" aria-hidden="true"><use href="#i-people"/></svg>Members<span id="members-count" class="count"></span></button>
+        <button id="tab-files" role="tab" aria-controls="files-panel"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Files<span id="files-count" class="count"></span></button>
+        <button id="tab-rec" role="tab" aria-controls="rec-panel"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg>Recordings</button>
+        <button id="tab-stats" role="tab" aria-controls="stats-panel"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg>Statistics</button>
+      </div>
+    </div>
+    <div id="pages">
+      <section id="share-panel" class="page" role="tabpanel" aria-labelledby="tab-share" hidden>
+        <header><h2>Share link</h2></header>
+        <div class="body">
+          <div id="share-off" class="none">
+            <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>
+            <strong>Let someone watch</strong>
+            <p>They see and hear this machine, but cannot control it. Each link lets in one person.</p>
+            <button id="share" class="primary">Start sharing</button>
+          </div>
+          <div id="share-on" hidden>
+            <p id="share-title" class="live"></p>
+            <p id="share-by"></p>
+            <div id="invite" class="card" hidden>
+              <label for="link">Invite link</label>
+              <div><input id="link" readonly><button id="copy" class="primary">Copy</button></div>
+              <progress id="invite-bar" aria-hidden="true"></progress>
+              <p id="invite-left"></p>
+            </div>
+            <p id="no-invite" class="card">There is no open link. Create one for each person who should watch.</p>
+            <div class="stack"><button id="invite-new" class="wide">New invite link</button><button id="share-stop" class="wide danger">Stop sharing</button></div>
+          </div>
+        </div>
+      </section>
+      <section id="members-panel" class="page" role="tabpanel" aria-labelledby="tab-members" hidden>
+        <header><h2>Members</h2></header>
+        <div class="body">
+          <ul class="rows"><li><span class="tile round" data-on="1" style="--hue: var(--accent)">Y</span><div class="text"><span>You</span><small>Owner</small></div></li></ul>
+          <h3>Guests</h3>
+          <ul id="guests" class="rows"></ul>
+          <div id="no-guests" class="none"><svg class="icon" aria-hidden="true"><use href="#i-people"/></svg><p id="no-guests-text"></p><button id="to-share">Go to share link</button></div>
+        </div>
+      </section>
+      <section id="files-panel" class="page" role="tabpanel" aria-labelledby="tab-files" hidden>
+        <header><h2>Files</h2><button id="files-reload" class="act" aria-label="Refresh the list" title="Refresh"><svg class="icon" aria-hidden="true"><use href="#i-again"/></svg></button></header>
+        <div class="body">
+          <button id="upload" class="wide primary"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg>Upload files</button>
+          <p id="folder"></p>
+          <h3 id="transfers-title">Transfers</h3>
+          <ul id="transfers" class="rows"></ul>
+          <h3>In the folder</h3>
+          <ul id="files" class="rows"></ul>
+          <div id="no-files" class="none"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><p id="no-files-text">Loading</p></div>
+          <input id="pick" type="file" multiple hidden>
+        </div>
+      </section>
+      <section id="rec-panel" class="page" role="tabpanel" aria-labelledby="tab-rec" hidden>
+        <header><h2>Recordings</h2></header>
+        <div class="body">
+          <button id="rec-start" class="wide primary">Record</button>
+          <div class="card fields">
+            <label for="rec-size">Size</label>
+            <select id="rec-size"><option value="720">720p</option><option value="1080">1080p</option><option value="480">480p</option><option value="0">As received</option></select>
+            <label for="rec-fps">Frame rate</label>
+            <select id="rec-fps"><option value="60">60 fps</option><option value="30">30 fps</option></select>
+            <label for="rec-quality">Quality</label>
+            <select id="rec-quality"><option value="high">High</option><option value="medium">Medium</option><option value="low">Low, small files</option></select>
+            <p id="rec-hint" hidden>Keeps the size and frame rate of the stream. Text can blur for a moment once a minute.</p>
+          </div>
+          <p id="rec-note" role="status"></p>
+          <ul class="recordings rows"></ul>
+          <div id="no-recs" class="none"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg><p>Nothing recorded yet.</p></div>
+        </div>
+      </section>
+      <section id="stats-panel" class="page" role="tabpanel" aria-labelledby="tab-stats" hidden>
+        <header><h2>Statistics</h2></header>
+        <div id="figures" class="body"></div>
+      </section>
+    </div>
+  </aside>
+</div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

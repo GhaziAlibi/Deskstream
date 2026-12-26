@@ -1,0 +1,950 @@
+import * as store from './keys.js';
+import { choose, decoding } from './probe.js';
+import { cleanCode, fingerprint, pairId, publicKey, unb64 } from './wire.js';
+
+const $ = (id) => document.getElementById(id);
+const worker = new Worker('worker.js', { type: 'module' });
+const send = (t, d = {}, transfer = []) => worker.postMessage({ t, ...d }, transfer);
+const params = new URLSearchParams(location.search);
+let base, view = null;
+
+// Limits this browser asks for: { height, mbps }, 0 meaning none. Applies to every machine.
+const quality = {
+  get() { try { return JSON.parse(localStorage.quality ?? '{}'); } catch { return {}; } },
+  set(q) { try { localStorage.quality = JSON.stringify(q); } catch {} this.show(); },
+  show() {
+    const q = this.get();
+    for (const [id, v, unit] of [['height', q.height ?? 0, 'p'], ['mbps', q.mbps ?? 0, ' Mbps']]) {
+      const s = $(id);
+      // A tested value may not be one of the usual ones.
+      if (![...s.options].some((o) => +o.value === v)) s.add(new Option(`Up to ${v}${unit}`, v));
+      s.value = v;
+    }
+  },
+};
+
+// The machine this tab visits as a guest. Kept apart from paired machines, as the access is short
+// and a paired machine may have the same name.
+const visit = {
+  get(name) { try { const m = JSON.parse(sessionStorage.visit ?? 'null'); return m?.name === name ? m : null; } catch { return null; } },
+  set(m) { try { m ? sessionStorage.visit = JSON.stringify(m) : sessionStorage.removeItem('visit'); } catch {} },
+};
+
+// What stands for the PIN of a machine when this page connects again. Gone when the page is closed.
+const unlocked = new Map();
+
+// ---------------------------------------------------------------- pages
+
+function show(page) { for (const id of ['home', 'status', 'unlock', 'viewer']) $(id).hidden = id !== page; }
+function status(title, detail = '', retry = null) {
+  $('status-title').textContent = title;
+  $('status-detail').textContent = detail;
+  $('retry').hidden = !retry;
+  $('back').hidden = !retry;
+  $('retry').onclick = retry;
+  show('status');
+}
+const home = () => { history.replaceState(null, '', location.pathname + location.search); start(); };
+$('back').onclick = home;
+
+async function start() {
+  const [kind, value] = location.hash.slice(1).split('=');
+  if (!base) {
+    if (!self.isSecureContext || !crypto.subtle) return status('Open this page over HTTPS.');
+    status('Loading');
+    try {
+      const cfg = await (await fetch('config.json')).json();
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp') };
+    } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
+  }
+  if (kind === 'pair') {
+    // Take the secret out of the address bar and history at once.
+    history.replaceState(null, '', location.pathname + location.search);
+    const [name, hostKey, secret] = value.split('.');
+    if (!secret) return status('This pairing link is incomplete.', 'Copy the whole link and try again.', home);
+    return open({ name, hostKey }, secret);
+  }
+  if (kind === 'view') {
+    const name = decodeURIComponent(value);
+    const m = visit.get(name) ?? await store.machine(name);
+    return m ? open(m) : status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
+  }
+  await showHome();
+}
+
+async function showHome() {
+  const all = await store.machines();
+  $('fp').textContent = await fingerprint(await publicKey(base.identity));
+  $('empty').hidden = all.length > 0;
+  const rows = all.map((m) => {
+    const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');
+    const name = document.createElement('strong'), state = document.createElement('span');
+    name.textContent = m.name;
+    state.textContent = 'checking';
+    go.className = 'machine';
+    go.append(name, state);
+    go.onclick = () => { location.hash = `view=${encodeURIComponent(m.name)}`; };
+    forget.className = 'quiet';
+    forget.textContent = 'Forget';
+    forget.setAttribute('aria-label', `Forget ${m.name}`);
+    forget.onclick = async () => {
+      if (forget.dataset.sure) { await store.forgetMachine(m.name); showHome(); }
+      else { forget.dataset.sure = 1; forget.textContent = 'Forget it?'; }
+    };
+    li.append(go, forget);
+    li.state = state;
+    li.name = m.name;
+    return li;
+  });
+  $('machines').replaceChildren(...rows);
+  $('test').hidden = !all.length;
+  recording.list();
+  show('home');
+  if (all.length) send('list', base);
+}
+
+$('pair').onsubmit = (e) => {
+  e.preventDefault();
+  const code = cleanCode($('code').value);
+  const ok = code.length === 8;
+  $('code-error').textContent = ok ? '' : 'A code has 8 letters and digits.';
+  $('code').setAttribute('aria-invalid', !ok);
+  if (!ok) return $('code').focus();
+  $('code').value = '';
+  status('Checking the code');
+  send('find', { ...base, code });
+};
+function onFound({ machine, secret, error }) {
+  if (error) { status('This code did not work', error, home); $('back').hidden = true; } else open(machine, secret);
+}
+
+/** Refresh rate, from the time between frames. */
+const refresh = () => new Promise((ok) => {
+  const at = [];
+  const f = (t) => {
+    at.push(t);
+    if (at.length < 40) return requestAnimationFrame(f);
+    const gaps = at.slice(1).map((x, i) => x - at[i]).sort((a, b) => a - b);
+    ok(Math.round(1000 / gaps[gaps.length >> 1]));
+  };
+  requestAnimationFrame(f);
+});
+
+$('test-run').onclick = () => {
+  $('test-run').disabled = true;
+  $('test-use').hidden = true;
+  $('test-result').textContent = 'Starting';
+  send('test', base);
+};
+async function onTested({ link, error }) {
+  $('test-run').disabled = false;
+  if (error) { $('test-result').textContent = error; return; }
+  const [able, hz] = [await decoding(), await refresh()];
+  const pick = choose(link, able);
+  const most = Math.max(able.h264, able.hevc);
+  $('test-result').textContent = [
+    `Download: ${link.mbps} Mbps${link.atLimit ? (link.mbps === link.cap ? ', the limit set on the relay' : ' or more') : ''}, ${link.loss.toFixed(1)}% loss, over ${link.via}.`,
+    most ? `This browser reports smooth decoding up to ${most}p at 120 fps.` : 'This browser does not report smooth decoding at 120 fps, so frames may be skipped.',
+    `This screen refreshes at about ${hz} Hz${hz < 110 ? `, so it shows ${hz} frames a second at most` : ''}.`,
+    `Best for this connection: ${pick.height}p with up to ${pick.mbps} Mbps.`,
+  ].join('\n');
+  $('test-use').hidden = false;
+  $('test-use').textContent = 'Use these settings';
+  $('test-use').onclick = () => { quality.set(pick); $('test-use').textContent = 'Saved for this browser'; };
+}
+
+function onList({ hosts, error }) {
+  for (const li of $('machines').children) {
+    const h = hosts?.find((x) => x.name === li.name);
+    li.state.textContent = error ? 'relay unreachable' : h?.online ? 'online' : 'offline';
+    li.state.dataset.on = h?.online ? 1 : '';
+  }
+}
+
+addEventListener('hashchange', () => { if (location.hash.length > 1) start(); });
+
+// ---------------------------------------------------------------- viewing
+
+function open(m, secret) {
+  status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`);
+  // A canvas can be handed to a worker only once, so every visit gets a new one.
+  const canvas = document.createElement('canvas');
+  canvas.id = 'screen';
+  $('screen').replaceWith(canvas);
+  sharing.reset();
+  $('display').hidden = true;
+  side.offer([]);
+  $('record').hidden = true;
+  $('mic').hidden = true;
+  lastStats = null;
+  if (files.of !== m.name) files.reset();
+  view = { m, secret, canvas, w: 16, h: 9, held: new Set(), chain: Promise.resolve(), input: false };
+  const off = canvas.transferControlToOffscreen();
+  const { port1, port2 } = new MessageChannel();
+  view.port = port2;
+  send('open', { ...base, ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
+  bind(canvas);
+}
+
+async function startSound() {
+  if (!view || view.audio) return;
+  const v = view;
+  const ctx = v.audio = new AudioContext({ sampleRate: 48000, latencyHint: 0 });
+  // Browsers keep a page silent until it is clicked or a key is pressed.
+  const hint = () => { if (view === v) $('sound-hint').hidden = ctx.state !== 'suspended'; };
+  ctx.onstatechange = hint;
+  setTimeout(hint, 500);
+  await ctx.audioWorklet.addModule('sound.js');
+  const node = new AudioWorkletNode(ctx, 'sound', { outputChannelCount: [2] });
+  node.port.onmessage = (e) => { v.heard = e.data; };
+  node.port.postMessage({ port: v.port }, [v.port]);
+  node.connect(ctx.destination);
+  await ctx.resume();
+}
+
+/** Remembers a machine that has just accepted a code or link. False when the visit is over meanwhile. */
+async function paired(guest) {
+  if (!view.secret) return true;
+  const v = view, m = { name: v.m.name, hostKey: v.m.hostKey };
+  v.secret = null;
+  if (guest) visit.set(m); else { visit.set(null); await store.saveMachine(m); }
+  if (view !== v) return false;
+  history.replaceState(null, '', `#view=${encodeURIComponent(m.name)}`);
+  return true;
+}
+
+function askPin({ left, wrong }) {
+  $('unlock-title').textContent = `Unlock ${view.m.name}`;
+  $('pin').value = '';
+  $('pin').setAttribute('aria-invalid', wrong);
+  $('pin-send').disabled = false;
+  $('pin-error').textContent = wrong ? `This PIN is wrong. ${left === 1 ? 'After one more wrong try' : `After ${left} more wrong tries`}, this browser is no longer paired.` : '';
+  show('unlock');
+  $('pin').focus();
+}
+$('unlock-form').onsubmit = (e) => {
+  e.preventDefault();
+  if (!view || !$('pin').value) return $('pin').focus();
+  $('pin-send').disabled = true;
+  send('pin', { pin: $('pin').value });
+  $('pin').value = '';
+};
+$('unlock-back').onclick = () => { view.leaving = true; send('close'); };
+
+worker.onmessage = async ({ data: d }) => {
+  if (d.t === 'list') return onList(d);
+  if (d.t === 'found') return onFound(d);
+  if (d.t === 'testing') { $('test-result').textContent = `Trying ${d.mbps} Mbps`; return; }
+  if (d.t === 'tested') return onTested(d);
+  if (d.t === 'recording') return recording.hear(d);
+  if (!view) return;
+  if (d.t === 'pin') {
+    if (!await paired(false)) return;
+    askPin(d);
+  } else if (d.t === 'unlocked') {
+    unlocked.set(view.m.name, d.token);
+    // Its connection for files began with an earlier one.
+    files.reset();
+  } else if (d.t === 'info') {
+    if (!await paired(d.guest)) return;
+    Object.assign(view, { info: d, input: d.input });
+    $('name').textContent = d.name || view.m.name;
+    $('watch-only').hidden = d.input;
+    $('lock').hidden = !d.input;
+    // Limits set by a guest would do nothing.
+    $('height').hidden = $('mbps').hidden = !!d.guest;
+    if (!d.files) files.reset();
+    $('record').hidden = !d.record;
+    $('mic').hidden = !d.mic;
+    side.offer([...(d.share ? ['share', 'members'] : []), ...(d.files ? ['files'] : []), ...(d.record ? ['rec'] : []), ...(d.guest ? [] : ['stats'])]);
+    if (view.muted) notice('The connection was lost, so your microphone is off.');
+    if (view.rerecord && d.record) recording.start();
+    document.title = d.name || view.m.name;
+    show('viewer');
+    fit();
+    wake();
+    if (view.unshared) notice('The connection was lost, so sharing with guests has stopped.');
+    if (d.audio) startSound().catch((e) => console.warn(e));
+  } else if (d.t === 'size') { view.w = d.w; view.h = d.h; fit(); }
+  else if (d.t === 'stats') onStats(d.s);
+  else if (d.t === 'clip') {
+    view.clip = d.text;
+    navigator.clipboard?.writeText(d.text).catch(() => {});
+  } else if (d.t === 'notice') notice(d.text);
+  else if (d.t === 'displays') displays(d);
+  else if (d.t === 'sharing') sharing.show(d);
+  else if (d.t === 'mic') mic.hear(d);
+  else if (d.t === 'invite') sharing.invite(d);
+  else if (d.t === 'bye') { view.bye = d.text; send('close'); }
+  else if (d.t === 'end') ended(d.error);
+};
+worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
+
+let noticeTimer;
+function notice(text) {
+  $('notice').textContent = text;
+  $('notice').hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => $('notice').hidden = true, 6000);
+}
+
+function ended(error) {
+  const { m, info, tries = 0, leaving, bye } = view;
+  const unshared = sharing.state?.on && sharing.state.yours, rerecord = recording.on, muted = mic.on;
+  mic.off();
+  sharing.reset();
+  view.audio?.close();
+  $('sound-hint').hidden = true;
+  if (document.pointerLockElement) document.exitPointerLock();
+  view = null;
+  if (leaving) { files.reset(); return home(); }
+  if (bye) {
+    files.reset();
+    visit.set(null);
+    history.replaceState(null, '', location.pathname + location.search);
+    document.title = 'Deskstream';
+    return status('You can no longer watch', bye);
+  }
+  // Came up once, then dropped: the machine or the network is probably on its way back.
+  if (info && tries < 1) {
+    status(`Reconnecting to ${m.name}`, error);
+    return setTimeout(() => { open(m); view.unshared = unshared; Object.assign(view, { rerecord, muted }); }, 1500);
+  }
+  files.reset();
+  status(`Cannot show ${m.name}`, error, () => open(m));
+}
+
+for (const t of ['pointerdown', 'keydown']) addEventListener(t, () => { if (view?.audio?.state === 'suspended') view.audio.resume(); }, true);
+
+/** The same numbers as over the picture, in the sidebar. */
+function figures(s) {
+  const n = (x, d = 0) => x.toFixed(d), { sound } = s;
+  const groups = {
+    Picture: { 'Frames per second': n(s.fps), Size: s.size.replace('x', ' × '), Codec: { h264: 'H.264', hevc: 'HEVC' }[s.codec] ?? s.codec, 'Decoding time': `${n(s.decode, 1)} ms`, 'Frames repaired': s.repaired, 'Frames lost': s.lost },
+    Connection: { Via: s.via, 'Data rate': `${n(s.mbps, 1)} Mbps`, 'Round trip': `${n(s.rtt)} ms`, Queue: `${n(s.delay)} ms` },
+    ...(sound ? { Sound: { Buffer: `${sound.held} ms`, Output: `${n(sound.output)} ms`, 'Packets lost': s.soundLost ?? 0, Gaps: sound.dry } } : {}),
+  };
+  const box = $('figures'), shape = Object.keys(groups).join();
+  // Only the values change, so that text can be selected and nothing flickers.
+  if (box.dataset.shape !== shape) {
+    box.dataset.shape = shape;
+    box.replaceChildren(...Object.entries(groups).flatMap(([title, rows]) => [el('h3', '', title), el('dl', '', ...Object.keys(rows).flatMap((k) => [el('dt', '', k), el('dd')]))]));
+  }
+  const cells = box.querySelectorAll('dd');
+  Object.values(groups).flatMap(Object.values).forEach((v, i) => { const t = String(v); if (cells[i].textContent !== t) cells[i].textContent = t; });
+}
+
+let lastStats = null;
+function onStats(s) {
+  const a = view?.audio, heard = view?.heard;
+  if (heard) s.sound = { ...heard, output: ((a.baseLatency ?? 0) + (a.outputLatency ?? 0)) * 1000 };
+  lastStats = window.__stats = s;
+  if (side.visible('stats')) figures(s);
+  if ($('stats').hidden) return;
+  const n = (x, d = 0) => x.toFixed(d);
+  $('stats').textContent = [
+    `${n(s.fps)} fps   ${s.size} ${s.codec}`,
+    `${n(s.mbps, 1)} Mbps over ${s.via}`,
+    `round trip ${n(s.rtt)} ms, queue ${n(s.delay)} ms, decode ${n(s.decode, 1)} ms`,
+    `${s.repaired} frames repaired, ${s.lost} lost`,
+    ...(s.sound ? [`sound: ${s.sound.held} ms buffer, ${n(s.sound.output)} ms output, ${s.soundLost ?? 0} packets lost, ${s.sound.dry} gaps`] : []),
+  ].join('\n');
+}
+
+function fit() {
+  if (!view) return;
+  const { clientWidth: w, clientHeight: h } = $('stage'), k = Math.min(w / view.w, h / view.h);
+  view.canvas.style.width = `${Math.round(view.w * k)}px`;
+  view.canvas.style.height = `${Math.round(view.h * k)}px`;
+}
+// Also when the sidebar takes or gives back its room.
+new ResizeObserver(fit).observe($('stage'));
+
+// Controls show while the pointer is near the top, and for a moment after connecting.
+let hideAt = 0;
+function wake(ms = 3000) {
+  hideAt = performance.now() + ms;
+  $('bar').dataset.on = 1;
+  setTimeout(() => { if (performance.now() >= hideAt - 20 && !$('bar').matches(':focus-within, :hover')) $('bar').dataset.on = ''; }, ms);
+}
+// On the whole window, as the picture may leave a border at the top.
+$('stage').addEventListener('pointermove', (e) => { if (e.clientY < 48 && !document.pointerLockElement) wake(1500); });
+$('full').onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  await $('viewer').requestFullscreen({ navigationUI: 'hide' });
+  // Lets Alt+Tab, Escape and the like reach the other machine, where the browser allows it.
+  navigator.keyboard?.lock?.().catch(() => {});
+};
+$('lock').onclick = () => view.canvas.requestPointerLock({ unadjustedMovement: true })?.catch?.(() => view.canvas.requestPointerLock());
+$('info').onclick = () => { $('stats').hidden = !$('stats').hidden; if (lastStats) onStats(lastStats); };
+for (const id of ['height', 'mbps']) $(id).onchange = () => {
+  quality.set({ height: +$('height').value, mbps: +$('mbps').value });
+  send('quality', { quality: quality.get() });
+  $(id).blur();
+};
+function displays({ list, current }) {
+  $('display').replaceChildren(...list.map((d, i) => new Option(`Display ${i + 1}${d.width ? ` (${d.width} × ${d.height})` : ''}`, i)));
+  $('display').value = current;
+  $('display').hidden = list.length < 2;
+}
+$('display').onchange = () => { send('display', { id: +$('display').value }); $('display').blur(); };
+quality.show();
+$('leave').onclick = () => { view.leaving = true; send('close'); };
+for (const b of $('bar').querySelectorAll('button')) b.addEventListener('click', () => b.blur());
+
+// ---------------------------------------------------------------- sidebar
+
+const icon = (name) => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), u = document.createElementNS(s.namespaceURI, 'use');
+  s.setAttribute('class', 'icon');
+  s.setAttribute('aria-hidden', 'true');
+  u.setAttribute('href', `#i-${name}`);
+  s.append(u);
+  return s;
+};
+const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids); return e; };
+/** A button that shows only an icon. */
+const act = (name, label, go) => {
+  const b = el('button', 'act', icon(name));
+  b.setAttribute('aria-label', label);
+  b.title = label.split(' ')[0];
+  b.onclick = go;
+  return b;
+};
+/** One row of a list: a tile, a title with small print below, and buttons. */
+const row = (tile, title, small, ...acts) => {
+  const name = el('span', '', title);
+  name.title = title;
+  return el('li', '', tile, el('div', 'text', name, ...small), el('div', 'acts', ...acts));
+};
+const KINDS = [['#4fa3e0', 'png jpg jpeg gif webp svg avif heic bmp'], ['#b18cf0', 'mp4 mkv webm mov avi mp3 wav flac ogg opus m4a'], ['#e0a04f', 'zip gz xz zst tar 7z rar iso'], ['#e5775f', 'pdf doc docx odt xls xlsx ods ppt pptx odp']];
+const fileTile = (name) => {
+  const ext = name.match(/[^.]\.([a-z0-9]{1,8})$/i)?.[1].toLowerCase() ?? '';
+  const t = el('span', 'tile', ext && ext.length < 5 ? ext.toUpperCase() : 'FILE');
+  const hue = KINDS.find(([, all]) => all.split(' ').includes(ext))?.[0];
+  if (hue) t.style.setProperty('--hue', hue);
+  t.setAttribute('aria-hidden', 'true');
+  return t;
+};
+const when = (ms) => {
+  const d = new Date(ms), today = d.toDateString() === new Date().toDateString();
+  // Kept on one line.
+  return (today ? `today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : d.toLocaleDateString([], { dateStyle: 'medium' })).replace(/\s/g, '\u00a0');
+};
+
+const side = {
+  tabs: { share: 'share-panel', members: 'members-panel', files: 'files-panel', rec: 'rec-panel', stats: 'stats-panel' },
+  offered: [],
+  open: false,
+  tab: 'share',
+  load() {
+    try { const s = JSON.parse(localStorage.sidebar); if (s.tab in this.tabs) this.tab = s.tab; this.open = !!s.open; } catch {}
+  },
+  /** Which tabs this visit has. */
+  offer(tabs) {
+    this.offered = tabs;
+    $('side').hidden = $('side-open').hidden = !tabs.length;
+    for (const k in this.tabs) $(`tab-${k}`).hidden = !tabs.includes(k);
+    if (tabs.length) this.draw();
+  },
+  visible(tab) { return this.open && this.current === tab && !$('side').hidden; },
+  get current() { return this.offered.includes(this.tab) ? this.tab : this.offered[0]; },
+  show(tab) { if (this.offered.includes(tab)) { this.tab = tab; this.set(true); } },
+  set(open) {
+    this.open = open;
+    // Otherwise keys would go on being typed into what is no longer there.
+    if (!open && $('side').contains(document.activeElement)) document.activeElement.blur();
+    try { localStorage.sidebar = JSON.stringify({ open, tab: this.tab }); } catch {}
+    this.draw();
+  },
+  draw() {
+    const { open, current } = this;
+    $('side').dataset.open = open ? 1 : '';
+    $('side-open').setAttribute('aria-expanded', open);
+    $('side-toggle').setAttribute('aria-expanded', open);
+    $('side-toggle').lastElementChild.textContent = open ? 'Collapse' : 'Open';
+    for (const k in this.tabs) {
+      const on = k === current;
+      $(this.tabs[k]).hidden = !on;
+      $(`tab-${k}`).setAttribute('aria-selected', open && on);
+      $(`tab-${k}`).tabIndex = on ? 0 : -1;
+    }
+    if (open && current === 'files') files.tell('list');
+    if (open && current === 'rec') recording.list();
+    if (open && current === 'stats' && lastStats) figures(lastStats);
+  },
+};
+side.load();
+for (const k in side.tabs) $(`tab-${k}`).onclick = () => { if (side.visible(k)) side.set(false); else side.show(k); };
+$('tabs').onkeydown = (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  const all = side.offered, k = all[(all.indexOf(side.current) + step + all.length) % all.length];
+  side.show(k);
+  $(`tab-${k}`).focus();
+};
+for (const id of ['side-toggle', 'side-open']) $(id).onclick = () => side.set(!side.open);
+
+// ---------------------------------------------------------------- sharing with guests
+
+const sharing = {
+  state: null,   // last 'sharing' message
+  numbers: new Map(),
+  reset() {
+    this.state = null;
+    this.numbers.clear();
+    this.link(null);
+    this.draw([]);
+  },
+  draw(rows) {
+    const { state: s } = this, watching = s?.guests?.filter((g) => g.watching).length ?? 0;
+    $('share-badge').hidden = $('share-on').hidden = !s?.on;
+    $('share-off').hidden = !!s?.on;
+    $('members-count').textContent = watching || '';
+    $('guests').replaceChildren(...rows);
+    $('no-guests').hidden = rows.length > 0;
+    $('no-guests-text').textContent = s?.on ? 'Nobody has joined yet. Send someone the invite link.' : 'Nobody else can watch now.';
+  },
+  show(s) {
+    const was = this.state?.on;
+    this.state = s;
+    if (!s.on) {
+      this.numbers.clear();
+      this.link(null);
+      this.draw([]);
+      if (was) notice('Sharing has stopped.');
+      return;
+    }
+    if (this.secret) {
+      const secret = this.secret;
+      pairId(unb64(secret)).then((id) => { if (this.secret === secret && !s.links.includes(id)) this.link(null); });
+    }
+    const watching = s.guests.filter((g) => g.watching).length;
+    $('share-badge').textContent = `${s.yours ? 'You are sharing' : 'Shared with guests'}: ${watching} watching`;
+    $('share-title').textContent = s.yours ? 'You are sharing' : 'Shared with guests';
+    $('share-by').textContent = s.yours ? 'Guests can watch but not control. Sharing stops when you close this page.' : 'Another of your browsers started sharing. It stops when that one leaves.';
+    const rows = s.guests.map((g) => {
+      if (!this.numbers.has(g.fingerprint)) this.numbers.set(g.fingerprint, Math.max(0, ...this.numbers.values()) + 1);
+      const n = this.numbers.get(g.fingerprint), name = `Guest ${n}`, tile = el('span', 'tile round', String(n));
+      tile.dataset.on = g.watching ? 1 : 0;
+      const kick = el('button', 'danger', 'Kick');
+      kick.setAttribute('aria-label', `Kick ${name}`);
+      kick.onclick = () => { kick.disabled = true; send('kick', { guest: g.fingerprint }); };
+      const print = el('small', 'print', g.fingerprint);
+      print.title = 'Fingerprint of their browser';
+      return row(tile, name, [el('small', '', `${g.watching ? 'Watching' : 'Not connected'}, joined ${when(g.added * 1000)}`), print], kick);
+    });
+    this.draw(rows);
+  },
+  invite({ secret, secs }) {
+    if (!view || !this.state?.on) return;
+    const { name, hostKey } = view.m;
+    this.link(`${location.origin}/#pair=${name}.${hostKey}.${secret}`, secs);
+    this.secret = secret;
+  },
+  link(url, secs) {
+    clearInterval(this.timer);
+    this.secret = null;
+    $('invite').hidden = !url;
+    $('no-invite').hidden = !!url;
+    $('link').value = url ?? '';
+    $('copy').textContent = 'Copy';
+    if (!url) return;
+    const end = performance.now() + secs * 1000;
+    const tick = () => {
+      const left = Math.ceil((end - performance.now()) / 1000);
+      if (left <= 0) return this.link(null);
+      $('invite-bar').max = secs;
+      $('invite-bar').value = left;
+      $('invite-left').textContent = `For one person. Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} if unused.`;
+    };
+    this.timer = setInterval(tick, 1000);
+    tick();
+  },
+};
+$('share').onclick = () => { send('share', { on: true }); send('invite'); };
+$('share-badge').onclick = () => { if (side.visible('members')) side.set(false); else side.show('members'); $('share-badge').blur(); };
+$('to-share').onclick = () => side.show('share');
+$('share-stop').onclick = () => send('share', { on: false });
+$('invite-new').onclick = () => send('invite');
+$('link').onfocus = () => $('link').select();
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('link').value); $('copy').textContent = 'Copied'; } catch { $('link').focus(); }
+};
+
+// ---------------------------------------------------------------- files
+
+const size = (n) => {
+  const i = n < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(n) / 3));
+  return `${(n / 1000 ** i).toFixed(i && n / 1000 ** i < 10 ? 1 : 0)} ${['B', 'kB', 'MB', 'GB', 'TB'][i]}`;
+};
+
+const files = {
+  worker: null,
+  of: null,          // the machine it is connected to
+  rows: new Map(),   // id -> what the panel shows of a transfer
+  last: 0,
+  reset() {
+    this.worker?.terminate();
+    this.worker = this.of = null;
+    this.rows.clear();
+    $('transfers').replaceChildren();
+    $('files').replaceChildren();
+    $('folder').textContent = '';
+    $('drop').hidden = true;
+    $('no-files-text').textContent = 'Loading';
+    $('no-files').hidden = false;
+    this.count();
+  },
+  tell(op, d = {}) {
+    if (!this.worker) {
+      // Apart from the picture's worker, so that neither waits for the other.
+      const w = this.worker = new Worker('worker.js', { type: 'module' });
+      w.onmessage = ({ data }) => { if (this.worker === w) this.hear(data); };
+      this.of = view.m.name;
+      w.postMessage({ t: 'files', op: 'open', machine: { ...base, name: view.m.name, hostKey: view.m.hostKey, unlock: unlocked.get(view.m.name) } });
+    }
+    this.worker.postMessage({ t: 'files', op, ...d });
+  },
+  busy() { return [...this.rows.values()].some((r) => r.active); },
+  count() { $('files-count').textContent = [...this.rows.values()].filter((r) => r.active).length || ''; },
+  row(name, what) {
+    const id = ++this.last;
+    const bar = el('progress'), more = el('small', '', 'Waiting');
+    more.setAttribute('role', 'status');
+    const stop = act('close', `Cancel ${name}`, () => { if (r.active) this.tell('cancel', { id }); else { li.remove(); this.rows.delete(id); } });
+    const li = row(fileTile(name), name, [more], stop), r = { li, bar, more, stop, what, name, active: true, since: null };
+    li.append(bar);
+    this.rows.set(id, r);
+    $('transfers').prepend(li);
+    this.count();
+    return id;
+  },
+  upload(list) {
+    if (!list.length) return;
+    side.show('files');
+    for (const file of list) this.tell('put', { id: this.row(file.name, 'Uploading'), file });
+  },
+  async download({ name, size }) {
+    let handle;
+    // Straight to disk where the browser can, for what may not fit in its own storage.
+    if (size > 1e9 && self.showSaveFilePicker) {
+      try { handle = await showSaveFilePicker({ suggestedName: name }); } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    this.tell('get', { id: this.row(name, 'Downloading'), name, handle });
+  },
+  hear(d) {
+    if (d.op === 'list') return this.list(d);
+    if (d.op === 'problem') { $('no-files-text').textContent = d.text; $('no-files').hidden = false; $('files').replaceChildren(); return; }
+    const r = this.rows.get(d.id);
+    if (!r) return;
+    if (d.op === 'progress') {
+      r.since ??= [performance.now(), d.got];
+      const secs = (performance.now() - r.since[0]) / 1000;
+      r.bar.max = d.size || 1;
+      r.bar.value = d.got;
+      r.more.textContent = `${r.what}, ${size(d.got)} of ${size(d.size)}${secs > 1 ? `, ${size((d.got - r.since[1]) / secs).replace(' ', '\u00a0')}/s` : ''}`;
+      return;
+    }
+    r.active = false;
+    r.bar.remove();
+    this.count();
+    r.stop.title = 'Clear';
+    r.stop.setAttribute('aria-label', `Clear ${r.name}`);
+    if (d.op === 'failed') { r.more.textContent = d.text; return; }
+    if (d.blob) save(d.blob, r.name);
+    r.more.textContent = r.what === 'Downloading' ? 'Downloaded' : d.name === r.name ? 'Uploaded' : `Uploaded as ${d.name}`;
+    if (r.what === 'Uploading' && side.visible('files')) this.tell('list');
+  },
+  list({ folder, list }) {
+    $('folder').textContent = `Kept in ${folder} on ${view?.m.name ?? this.of}`;
+    $('files').replaceChildren(...list.map((f) => row(fileTile(f.name), f.name, [el('small', '', `${size(f.size)}, ${when(f.modified * 1000)}`)],
+      act('down', `Download ${f.name}`, () => this.download(f)))));
+    $('no-files-text').textContent = 'No files yet. Upload some, or drop them on the picture.';
+    $('no-files').hidden = list.length > 0;
+  },
+};
+$('files-reload').onclick = () => files.tell('list');
+$('upload').onclick = () => $('pick').click();
+$('pick').onchange = () => { files.upload([...$('pick').files]); $('pick').value = ''; };
+const carriesFiles = (e) => e.dataTransfer?.types.includes('Files');
+// Everywhere, as the browser would otherwise leave the page to show a dropped file.
+addEventListener('dragover', (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  const ok = !$('viewer').hidden && view?.info?.files;
+  e.dataTransfer.dropEffect = ok ? 'copy' : 'none';
+  $('drop').hidden = !ok;
+});
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('drop').hidden = true; });
+addEventListener('drop', (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  $('drop').hidden = true;
+  if ($('viewer').hidden || !view?.info?.files) return;
+  const items = [...e.dataTransfer.items].filter((i) => i.kind === 'file');
+  const plain = items.filter((i) => !i.webkitGetAsEntry?.()?.isDirectory);
+  if (plain.length < items.length) notice('Folders cannot be uploaded. Pack them into an archive first.');
+  files.upload(plain.map((i) => i.getAsFile()).filter(Boolean));
+});
+addEventListener('beforeunload', (e) => { if (files.busy() || recording.on) e.preventDefault(); });
+
+// ---------------------------------------------------------------- microphone
+
+const mic = {
+  on: false,
+  async start() {
+    const v = view;
+    this.on = true;
+    this.show();
+    let stream, ctx;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+      await ctx.audioWorklet.addModule('mic.js');
+      // Turned off again, or left, while the browser was asking.
+      if (!this.on || view !== v) { stream.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
+      const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 }), { port1, port2 } = new MessageChannel();
+      node.port.postMessage({ port: port1 }, [port1]);
+      ctx.createMediaStreamSource(stream).connect(node);
+      this.used = { stream, ctx, node };
+      // Unplugged, or permission taken back.
+      stream.getAudioTracks()[0].onended = () => { if (this.used?.stream === stream) this.stop('The microphone is gone.'); };
+      send('mic', { on: true, port: port2 }, [port2]);
+      await ctx.resume();
+    } catch (e) {
+      stream?.getTracks().forEach((t) => t.stop());
+      if (!this.used) ctx?.close();
+      if (view !== v || !this.on) return;
+      this.stop({ NotAllowedError: 'This browser does not allow the microphone. Change it in the settings of this page.', NotFoundError: 'There is no microphone.' }[e.name] ?? `The microphone cannot be used. ${e.message}`);
+    }
+  },
+  /** Stops listening here. */
+  off() {
+    this.on = false;
+    this.used?.stream.getTracks().forEach((t) => t.stop());
+    this.used?.ctx.close();
+    this.used = null;
+    this.show();
+  },
+  stop(why) {
+    if (this.used) send('mic', { on: false });
+    this.off();
+    if (why) notice(why);
+  },
+  hear(d) {
+    if (d.failed) this.stop(d.failed);
+    // Only one speaks at a time, and the last one to ask does.
+    else if (d.on && !d.yours && this.used) { this.stop(); notice('Another of your browsers uses its microphone now.'); }
+  },
+  show() {
+    $('mic').textContent = this.on ? 'Turn microphone off' : 'Microphone';
+    $('mic').setAttribute('aria-pressed', this.on);
+    $('mic-badge').hidden = !this.on;
+  },
+};
+$('mic').onclick = () => { if (mic.on) mic.stop(); else mic.start(); };
+
+// ---------------------------------------------------------------- recording
+
+const save = (blob, name) => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+};
+
+const recording = {
+  on: false,
+  // size: the height to encode at, or 0 to keep the video as it comes
+  settings: { size: 720, fps: 60, quality: 'high' },
+  load() {
+    try { Object.assign(this.settings, JSON.parse(localStorage.recording ?? '{}')); } catch {}
+    this.show();
+  },
+  show() {
+    for (const k in this.settings) {
+      const s = $(`rec-${k}`);
+      s.value = this.settings[k];
+      // Not one of the choices any more.
+      if (s.selectedIndex < 0) { s.selectedIndex = 0; this.settings[k] = k === 'quality' ? s.value : +s.value; }
+      s.disabled = this.on || (k !== 'size' && !this.settings.size);
+    }
+    $('rec-hint').hidden = this.settings.size > 0;
+    $('record').textContent = $('rec-start').textContent = this.on ? 'Stop recording' : 'Record';
+    $('rec-start').classList.toggle('primary', !this.on);
+  },
+  memory: new Map(),  // name -> Blob, where the browser has no storage for them
+  start() {
+    this.on = true;
+    this.since = null;
+    this.now = new Set();
+    this.show();
+    $('rec-note').textContent = '';
+    send('record', { on: true, name: view.m.name, ...this.settings });
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this.tick(), 500);
+    this.tick();
+  },
+  tick() {
+    const s = this.since === null ? null : Math.floor((performance.now() - this.since) / 1000);
+    $('rec-badge').textContent = s === null ? 'Starting to record' : `Recording ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    $('rec-badge').hidden = false;
+  },
+  hear(d) {
+    if (d.op === 'as it comes') notice('This browser cannot encode video, so the recording keeps the size and quality of the stream.');
+    else if (d.op === 'started') { this.since = performance.now(); this.tick(); }
+    else if (d.op === 'file') {
+      if (d.blob) this.memory.set(d.name, d.blob);
+      this.now.add(d.name);
+    } else if (d.op === 'stopped') this.stopped(d.error);
+  },
+  async stopped(error) {
+    this.on = false;
+    clearInterval(this.timer);
+    $('rec-badge').hidden = true;
+    this.show();
+    const made = this.now;
+    this.now = new Set();
+    if (error) notice(`Recording has stopped. ${error}`);
+    else if (!made.size) notice('Nothing was recorded.');
+    if (made.size) {
+      // Browsers allow one download without asking. The list has the rest.
+      if (made.size === 1) for (const f of await this.all()) if (made.has(f.name)) save(f.file, f.name);
+      $('rec-note').textContent = `${made.size === 1 ? 'The recording was sent to your downloads.' : `This recording has ${made.size} files, as the picture changed its size. Save each one.`} Recordings also stay in this browser until you delete them.`;
+      if (view && !$('viewer').hidden) side.show('rec');
+    }
+    await this.list();
+  },
+  async folder() { return (await navigator.storage.getDirectory()).getDirectoryHandle('recordings'); },
+  /** Also finds what an earlier visit left, for example when the browser was cut short. */
+  async all() {
+    const out = [...this.memory].map(([name, file]) => ({ name, file }));
+    try { for await (const [name, h] of (await this.folder()).entries()) out.push({ name, file: await h.getFile() }); } catch {}
+    const key = (f) => f.name.replace(/\.mp4$/, ''); // so that "part 2" comes after the first
+    return out.filter((f) => f.file.size).sort((a, b) => key(b).localeCompare(key(a), undefined, { numeric: true }));
+  },
+  async list() {
+    const all = await this.all();
+    for (const ul of document.querySelectorAll('.recordings')) ul.replaceChildren(...all.map(({ name, file }) => {
+      const tile = el('span', 'tile', icon('film'));
+      tile.style.setProperty('--hue', '#b18cf0');
+      const del = act('bin', `Delete ${name}`, async () => {
+        if (!del.dataset.sure) { del.dataset.sure = 1; del.textContent = 'Delete?'; return; }
+        try { if (!this.memory.delete(name)) await (await this.folder()).removeEntry(name); } catch { del.textContent = 'In use'; return; }
+        this.list();
+      });
+      del.classList.add('danger');
+      return row(tile, name.replace(/\.mp4$/, ''), [el('small', '', `${size(file.size)}, MP4`)], act('down', `Save ${name}`, () => save(file, name)), del);
+    }));
+    $('saved').hidden = !all.length;
+    $('no-recs').hidden = all.length > 0;
+  },
+};
+$('record').onclick = $('rec-start').onclick = () => { if (recording.on) send('record', { on: false }); else recording.start(); };
+for (const k in recording.settings) $(`rec-${k}`).onchange = (e) => {
+  recording.settings[k] = k === 'quality' ? e.target.value : +e.target.value;
+  try { localStorage.recording = JSON.stringify(recording.settings); } catch {}
+  recording.show();
+};
+recording.load();
+
+// ---------------------------------------------------------------- input
+
+// KeyboardEvent.code -> Linux evdev key code. Physical positions, so any layout works.
+const KEYS = {};
+const seq = (first, names) => names.split(' ').forEach((n, i) => { KEYS[n] = first + i; });
+seq(1, 'Escape Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Enter ControlLeft KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote Backquote ShiftLeft Backslash KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash ShiftRight NumpadMultiply AltLeft Space CapsLock F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 NumLock ScrollLock Numpad7 Numpad8 Numpad9 NumpadSubtract Numpad4 Numpad5 Numpad6 NumpadAdd Numpad1 Numpad2 Numpad3 Numpad0 NumpadDecimal');
+seq(86, 'IntlBackslash F11 F12 IntlRo');
+seq(96, 'NumpadEnter ControlRight NumpadDivide PrintScreen AltRight');
+seq(102, 'Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete');
+seq(113, 'AudioVolumeMute AudioVolumeDown AudioVolumeUp');
+Object.assign(KEYS, { KanaMode: 93, Convert: 92, NonConvert: 94, NumpadEqual: 117, Pause: 119, NumpadComma: 121, IntlYen: 124, MetaLeft: 125, MetaRight: 126, ContextMenu: 127, OSLeft: 125, OSRight: 126 });
+
+const bytes = (type, ...vals) => {
+  const b = new Uint8Array(1 + vals.length * 2), v = new DataView(b.buffer);
+  b[0] = type;
+  vals.forEach((x, i) => v.setInt16(1 + i * 2, x));
+  return b;
+};
+const emit = (b, fast = false) => { if (view?.input) send('input', { b, fast }); };
+const releaseAll = () => { if (view?.held.size) { view.held.clear(); emit(Uint8Array.of(6)); } };
+
+function position(e) {
+  const r = view.canvas.getBoundingClientRect();
+  const f = (v, from, size) => Math.round(Math.min(1, Math.max(0, (v - from) / size)) * 65535);
+  return [f(e.clientX, r.left, r.width), f(e.clientY, r.top, r.height)];
+}
+const u16 = (x) => (x > 32767 ? x - 65536 : x);
+
+function bind(c) {
+  const locked = () => document.pointerLockElement === c;
+  const relative = (e) => { if (locked()) emit(bytes(2, Math.round(e.movementX), Math.round(e.movementY)), true); };
+  if ('onpointerrawupdate' in c) c.addEventListener('pointerrawupdate', relative);
+  c.addEventListener('pointermove', (e) => {
+    if (locked()) { if (!('onpointerrawupdate' in c)) relative(e); return; }
+    emit(bytes(1, ...position(e).map(u16)), true);
+  });
+  const button = (e, down) => {
+    e.preventDefault();
+    const pos = locked() ? [] : position(e);
+    const b = new Uint8Array(3 + pos.length * 2), v = new DataView(b.buffer);
+    b[0] = 3; b[1] = e.button; b[2] = down;
+    pos.forEach((p, i) => v.setUint16(3 + i * 2, p));
+    view.held[down ? 'add' : 'delete'](`b${e.button}`);
+    emit(b);
+  };
+  c.addEventListener('pointerdown', (e) => { document.activeElement?.blur(); c.setPointerCapture(e.pointerId); button(e, 1); });
+  c.addEventListener('pointerup', (e) => button(e, 0));
+  c.addEventListener('pointercancel', releaseAll);
+  c.addEventListener('contextmenu', (e) => e.preventDefault());
+  c.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    // wheelDelta counts 120 per notch, whatever pixel distance the browser made of it.
+    const px = e.deltaMode ? 40 : 1.2;
+    const clamp = (x) => Math.max(-32000, Math.min(32000, Math.round(x)));
+    emit(bytes(4, clamp(-(e.wheelDeltaX ?? -e.deltaX * px)), clamp(-(e.wheelDeltaY ?? -e.deltaY * px))));
+  }, { passive: false });
+}
+
+function key(e, down) {
+  if (!view?.input || $('viewer').hidden || e.target.closest?.('select, #side')) return;
+  const code = KEYS[e.code];
+  if (!code) return;
+  e.preventDefault();
+  const v = view;
+  const go = () => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint16(1, code);
+    b[0] = 5;
+    b[3] = down ? (e.repeat ? 2 : 1) : 0;
+    v.held[down ? 'add' : 'delete'](code);
+    emit(b);
+    // macOS never reports the release of keys that were held together with Command.
+    if (!down && e.code.startsWith('Meta')) releaseAll();
+  };
+  const paste = down && !e.repeat && e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && v.info?.clipboard;
+  if (!paste && !v.busy) return go();
+  // Hand over the clipboard first; later keys wait their turn behind it.
+  v.busy = (v.busy ?? 0) + 1;
+  v.chain = v.chain.then(async () => {
+    if (paste) {
+      const t = await navigator.clipboard?.readText().catch(() => null);
+      if (t && t !== v.clip && t.length < 200000) {
+        v.clip = t;
+        send('clip', { text: t });
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
+    go();
+    v.busy--;
+  });
+}
+addEventListener('keydown', (e) => key(e, true));
+addEventListener('keyup', (e) => key(e, false));
+addEventListener('blur', releaseAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+
+start();

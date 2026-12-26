@@ -1,0 +1,26 @@
+# Builds
+/target/
+/bin/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+device.key
+client.toml
+/server.toml
+
+# Tests
+node_modules/
+
+# Editors, systems and tools
+.idea/
+.vscode/
+.claude/
+graphify-out/
+.DS_Store
+Thumbs.db
+*.swp
+*.log

@@ -1,0 +1,14 @@
+# systemd user unit: ~/.config/systemd/user/deskstream.service
+[Unit]
+Description=Share this screen with Deskstream
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/deskstream share
+# Stopping from the desktop exits cleanly and stays stopped.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
