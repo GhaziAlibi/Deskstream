@@ -12,7 +12,7 @@ pub struct Challenge {
 
 #[derive(Serialize, Deserialize)]
 pub struct Auth {
-    /// "host", "viewer", "find", "list", "test", "join" or "enroll"
+    /// "host", "stream", "viewer", "find", "list", "test", "join" or "enroll"
     pub role: String,
     pub key: String,
     pub sig: String,
@@ -21,6 +21,7 @@ pub struct Auth {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
+    /// enroll: the code. stream: the token from `HostTell::Open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// From a browser that has logged in to the relay's page, if that has a login.
@@ -76,6 +77,15 @@ pub enum HostCmd {
     /// The viewer passed the host's own checks: start sending it media.
     Active { viewer: u32 },
     Drop { viewer: u32 },
+}
+
+/// Relay to host, after authentication, when it came over a WebSocket.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum HostTell {
+    /// Somebody wants to watch: connect once more, as "stream" with this token. That connection
+    /// takes the place of the stream that the relay opens over QUIC.
+    Open { token: String },
 }
 
 /// Relay to host: first message on the stream opened for each viewer.

@@ -12,11 +12,11 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, oneshot},
     time::timeout,
 };
 use web_transport_quinn::Session;
-use wire::{e2e, frame, msg::*, probe};
+use wire::{e2e, frame, msg::*, probe, ws};
 
 /// Unauthenticated connections allowed per address at once.
 pub const MAX_PENDING: u32 = 32;
@@ -38,13 +38,25 @@ pub struct Relay {
     pending: Mutex<HashMap<IpAddr, u32>>,
     /// Keys with a network test under way; one each.
     testing: Mutex<HashSet<String>>,
+    /// Streams that machines on a WebSocket were asked for: by token, with the machine's key.
+    asked: Mutex<HashMap<String, (String, oneshot::Sender<Side>)>>,
     next_viewer: AtomicU32,
+}
+
+/// A stream between the relay and a machine, for one viewer.
+struct Side {
+    r: Box<dyn AsyncRead + Unpin + Send>,
+    w: Box<dyn AsyncWrite + Unpin + Send>,
+    /// Dropped when it is over, for the connection that carries it.
+    _over: Option<oneshot::Sender<()>>,
 }
 
 struct Host {
     name: String,
     key: String,
-    session: Session,
+    link: Link,
+    /// To the machine, for those on a WebSocket.
+    tell: mpsc::Sender<HostTell>,
     viewers: RwLock<HashMap<u32, Arc<Viewer>>>,
     offers: Mutex<HashMap<String, Offer>>,
 }
@@ -60,10 +72,11 @@ struct Viewer {
     close: Notify,
 }
 
-/// Where datagrams for a viewer go.
+/// Where datagrams for a viewer or a machine go.
+#[derive(Clone)]
 pub enum Link {
     Quic(Session),
-    Ws(mpsc::Sender<Bytes>),
+    Ws(ws::Out),
 }
 
 pub enum Dgrams {
@@ -75,7 +88,13 @@ impl Link {
     fn send(&self, d: Bytes) {
         match self {
             Self::Quic(s) => drop(s.send_datagram(d)),
-            Self::Ws(tx) => drop(tx.try_send(d)),
+            Self::Ws(out) => out.datagram(d),
+        }
+    }
+    fn close(&self, code: u32, why: &'static str) {
+        match self {
+            Self::Quic(s) => s.close(code, why.as_bytes()),
+            Self::Ws(out) => out.close(why),
         }
     }
 }
@@ -89,11 +108,22 @@ impl Dgrams {
     }
 }
 
+/// The way somebody came in.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Door {
+    Quic,
+    /// The WebSocket for browsers. A proxy may ask for a login there.
+    Page,
+    /// The WebSocket for computers, where no proxy does.
+    Computers,
+}
+
 pub struct Peer<R, W> {
     pub r: R,
     pub w: W,
     pub link: Link,
     pub dgrams: Dgrams,
+    pub door: Door,
 }
 
 /// Held while a connection has not proved who it is.
@@ -122,6 +152,7 @@ impl Relay {
             hosts: Default::default(),
             pending: Default::default(),
             testing: Default::default(),
+            asked: Default::default(),
             next_viewer: AtomicU32::new(1),
         }))
     }
@@ -141,7 +172,7 @@ impl Relay {
         let Ok(devices) = self.store.all() else { return };
         for h in self.hosts.lock().unwrap().values() {
             if devices.get(&h.name).is_none_or(|d| d.key != h.key) {
-                h.session.close(3, b"this machine was removed from the relay");
+                h.link.close(3, "this machine was removed from the relay");
             }
         }
     }
@@ -154,7 +185,7 @@ pub async fn webtransport(relay: Arc<Relay>, incoming: quinn::Incoming, guard: G
         anyhow::Ok((session, stream))
     })
     .await??;
-    let peer_ = Peer { r, w, link: Link::Quic(session.clone()), dgrams: Dgrams::Quic(session.clone()) };
+    let peer_ = Peer { r, w, link: Link::Quic(session.clone()), dgrams: Dgrams::Quic(session.clone()), door: Door::Quic };
     let res = peer(relay, peer_, guard).await;
     // Give the last message on the stream time to arrive before the connection goes away.
     let _ = timeout(Duration::from_secs(1), session.closed()).await;
@@ -191,10 +222,14 @@ where
     }
 
     // What a proxy checks, such as a login, must not depend on the way somebody takes.
-    if let Some(url) = &relay.cfg.public_url
-        && matches!(p.link, Link::Quic(_))
-        && matches!(a.role.as_str(), "viewer" | "find" | "list")
-    {
+    let past_the_proxy = p.door == Door::Computers || p.door == Door::Quic && relay.cfg.public_url.is_some();
+    let browser = match a.role.as_str() {
+        "viewer" | "find" | "list" => true,
+        "test" => relay.store.host_named_by_key(&key_text).is_none(),
+        _ => false,
+    };
+    if past_the_proxy && browser {
+        let url = relay.cfg.public_url.clone().unwrap_or("the page".into());
         frame::write_json(&mut p.w, &refuse(format!("Browsers connect through {url}."))).await?;
         p.w.shutdown().await?;
         return Ok(());
@@ -276,8 +311,28 @@ where
             relay.testing.lock().unwrap().remove(&key_text);
             r??;
         }
+        "host" | "stream" if p.door == Door::Page => bail!("machines connect at {}", ws::COMPUTERS),
+        "stream" => {
+            let token = a.code.unwrap_or_default();
+            // Only by the machine that was asked, and once.
+            let to = {
+                let mut asked = relay.asked.lock().unwrap();
+                let wanted = asked.get(&token).is_some_and(|(key, _)| *key == key_text);
+                wanted.then(|| asked.remove(&token)).flatten()
+            };
+            let Some((_, to)) = to else {
+                frame::write_json(&mut p.w, &refuse("nobody waits for this stream")).await?;
+                p.w.shutdown().await?;
+                return Ok(());
+            };
+            frame::write_json(&mut p.w, &AuthResult { ok: true, ..Default::default() }).await?;
+            drop(guard);
+            let (over, done) = oneshot::channel();
+            if to.send(Side { r: Box::new(p.r), w: Box::new(p.w), _over: Some(over) }).is_ok() {
+                let _ = done.await;
+            }
+        }
         "host" => {
-            let Link::Quic(session) = p.link else { bail!("hosts connect over QUIC") };
             let Some(name) = relay.store.host_named_by_key(&key_text) else {
                 frame::write_json(&mut p.w, &refuse("this machine is not enrolled")).await?;
                 p.w.shutdown().await?;
@@ -286,7 +341,7 @@ where
             drop(guard);
             let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), ..Default::default() };
             frame::write_json(&mut p.w, &ok).await?;
-            host(relay, name, key_text, session, p.r).await?;
+            host(relay, name, key_text, p).await?;
         }
         "viewer" => {
             let wanted = a.host.unwrap_or_default();
@@ -408,22 +463,49 @@ impl Bucket {
     }
 }
 
-async fn host(relay: Arc<Relay>, name: String, key: String, session: Session, mut r: impl AsyncRead + Unpin) -> Result<()> {
+impl Relay {
+    /// A new stream to a machine.
+    async fn open(&self, h: &Host) -> Result<Side> {
+        if let Link::Quic(s) = &h.link {
+            let (w, r) = timeout(AUTH_TIME, s.open_bi()).await??;
+            return Ok(Side { r: Box::new(r), w: Box::new(w), _over: None });
+        }
+        let token = wire::b64(&wire::random::<16>());
+        let (tx, rx) = oneshot::channel();
+        self.asked.lock().unwrap().insert(token.clone(), (h.key.clone(), tx));
+        let side = async {
+            h.tell.send(HostTell::Open { token: token.clone() }).await?;
+            anyhow::Ok(rx.await?)
+        };
+        let side = timeout(AUTH_TIME, side).await;
+        self.asked.lock().unwrap().remove(&token);
+        side?
+    }
+}
+
+async fn host<R, W>(relay: Arc<Relay>, name: String, key: String, p: Peer<R, W>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Peer { mut r, mut w, link, mut dgrams, .. } = p;
+    let (tell, mut told) = mpsc::channel(16);
     let h = Arc::new(Host {
         name: name.clone(),
         key,
-        session: session.clone(),
+        link,
+        tell,
         viewers: Default::default(),
         offers: Default::default(),
     });
     if let Some(old) = relay.hosts.lock().unwrap().insert(name.clone(), h.clone()) {
-        old.session.close(2, b"the same machine connected again");
+        old.link.close(2, "the same machine connected again");
     }
     eprintln!("{name}: online");
 
     let media = async {
         let mut bucket = Bucket::new(relay.cfg.max_mbps_per_session);
-        while let Ok(d) = session.read_datagram().await {
+        while let Some(d) = dgrams.recv().await {
             if !bucket.take(d.len()) {
                 continue;
             }
@@ -468,7 +550,13 @@ async fn host(relay: Arc<Relay>, name: String, key: String, session: Session, mu
         #[allow(unreachable_code)]
         anyhow::Ok(())
     };
-    let res = tokio::select! { _ = media => Ok(()), r = commands => r };
+    let tells = async {
+        while let Some(m) = told.recv().await {
+            frame::write_json(&mut w, &m).await?;
+        }
+        anyhow::Ok(())
+    };
+    let res = tokio::select! { _ = media => Ok(()), r = commands => r, r = tells => r };
 
     {
         let mut hosts = relay.hosts.lock().unwrap();
@@ -490,7 +578,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let id = relay.next_viewer.fetch_add(1, Relaxed);
-    let (mut hw, mut hr) = timeout(AUTH_TIME, h.session.open_bi()).await??;
+    let Side { r: mut hr, w: mut hw, _over } = relay.open(&h).await?;
     frame::write_json(&mut hw, &ViewerOpen { viewer: id }).await?;
     let v = Arc::new(Viewer { active: AtomicBool::new(false), link: p.link, close: Notify::new() });
     h.viewers.write().unwrap().insert(id, v.clone());
@@ -505,7 +593,7 @@ where
                 let mut b = BytesMut::with_capacity(d.len() + 4);
                 b.put_u32(id);
                 b.put(d);
-                let _ = h.session.send_datagram(b.freeze());
+                h.link.send(b.freeze());
             }
         }
     };
@@ -516,7 +604,7 @@ where
         _ = v.close.notified() => {}
     }
     h.viewers.write().unwrap().remove(&id);
-    let _ = hw.finish();
+    let _ = hw.shutdown().await;
     let _ = p.w.shutdown().await;
     eprintln!("{}: viewer {id} left", h.name);
     Ok(())

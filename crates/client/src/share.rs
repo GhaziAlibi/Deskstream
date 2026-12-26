@@ -13,8 +13,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
-use web_transport_quinn::{RecvStream, SendStream, Session};
+use tokio::{io::AsyncWriteExt, sync::{Semaphore, mpsc}};
+use net::{RecvStream, SendStream, Session};
 use wire::{
     e2e::{self, Identity, Key},
     fec, frame,
@@ -813,7 +813,7 @@ fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
             let mut pkt = Vec::with_capacity(packet::VIDEO_HEADER + shard.len());
             head.write(&mut pkt);
             pkt.extend_from_slice(shard);
-            let _ = session.send_datagram(Bytes::from(pkt));
+            session.send_datagram(Bytes::from(pkt));
         }
     }
 }
@@ -838,10 +838,10 @@ fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
             p.extend_from_slice(opus);
             mk.key.seal(packet::AUDIO, seq as u64, &aad, &mut p, 8);
             let p = Bytes::from(p);
-            let _ = session.send_datagram(p.clone());
+            session.send_datagram(p.clone());
             // Each packet goes twice, 5 ms apart: cheap, and it hides single losses.
             if let Some(old) = previous.replace(p) {
-                let _ = session.send_datagram(old);
+                session.send_datagram(old);
             }
         });
     };
@@ -1056,7 +1056,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
             for l in &sh.links {
                 if let Some(s) = l.session.read().unwrap().as_ref() {
-                    s.close(0, b"sharing stopped");
+                    s.close("sharing stopped");
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1101,7 +1101,7 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
         if began.elapsed() > Duration::from_secs(30) {
             wait = 1;
         }
-        let which = if sh.links.len() > 1 { format!("{}: ", l.server.url) } else { String::new() };
+        let which = if sh.links.len() > 1 { format!("{}: ", l.server.page()) } else { String::new() };
         eprintln!("{which}{e:#}; trying again in {wait} s");
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(30);
@@ -1114,7 +1114,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
     let AuthResult { name, url, .. } = c.auth(id, "host", None).await?;
     let name = name.context("the relay sent no name")?;
     l.server.save(&name, url.as_deref())?;
-    eprintln!("sharing as {name} through {}", l.server.url);
+    eprintln!("sharing as {name} through {}", l.server.page());
     let need = packet::VIDEO_HEADER + fec::SHARD;
     if c.session.max_datagram_size() < need {
         bail!("this network carries only {} byte packets, {need} are needed", c.session.max_datagram_size());
@@ -1125,6 +1125,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
     *l.cmd.lock().unwrap() = Some(cmd.clone());
     let stale = std::mem::take(&mut *l.stale.lock().unwrap());
     stale.into_iter().for_each(|k| l.revoke(k));
+    let mut incoming = c.session.incoming(c.r, id.clone());
     let mut w = c.w;
     let commands = async {
         while let Some(m) = cmds.recv().await {
@@ -1176,12 +1177,12 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
         }
     };
     let datagrams = async {
-        while let Ok(d) = c.session.read_datagram().await {
+        while let Some(d) = c.session.read_datagram().await {
             on_datagram(sh, link, &d);
         }
     };
     let accept = async {
-        while let Ok((w, r)) = c.session.accept_bi().await {
+        while let Some((w, r)) = incoming.recv().await {
             let (sh, id, cmd) = (sh.clone(), id.clone(), cmd.clone());
             tokio::spawn(async move {
                 if let Err(e) = viewer(sh, link, id, cmd, w, r).await {
@@ -1196,7 +1197,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
         _ = datagrams => {}
         _ = accept => {}
     }
-    Err(c.session.closed().await.into())
+    Err(c.session.closed().await)
 }
 
 fn on_datagram(sh: &Shared, link: usize, d: &[u8]) {
@@ -1520,7 +1521,7 @@ async fn refuse(why: Refusal, key: &Key, n: &mut u64, w: &mut SendStream, r: &mu
 
 /// Lets the last message arrive: closing at once could overtake it at the relay.
 async fn goodbye(w: &mut SendStream, r: &mut RecvStream) {
-    let _ = w.finish();
+    let _ = w.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), async { while frame::read(r).await.is_ok() {} }).await;
 }
 

@@ -396,8 +396,11 @@ class Viewer {
       }
     }
     if (this.needKey && this.newest && now - this.asked > 250) {
+      // Still none: it was lost as well, or sent before the relay let this viewer have any. The
+      // newest frame may be one, and still arriving.
+      const after = this.asked ? Math.max(this.next, this.newest - 1) : this.next;
       this.asked = now;
-      this.send({ t: 'idr', after: Math.max(this.next, 0) });
+      this.send({ t: 'idr', after });
     }
     // Late packets of a finished frame would otherwise keep a stale entry alive.
     if (this.parts.size > 60) for (const f of this.parts.keys()) if (f < this.newest - 40) this.parts.delete(f);

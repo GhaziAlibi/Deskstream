@@ -26,8 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub self_signed: bool,
     /// Address of the page when browsers come through an HTTP proxy, such as Cloudflare. Then they
-    /// can get in only through that proxy, so that its login cannot be bypassed. Computers still
-    /// connect to `listen` directly, over QUIC.
+    /// can get in only through that proxy, so that its login cannot be bypassed. Computers come
+    /// through it as well, at `wire::ws::COMPUTERS`, or connect to `listen` directly over QUIC.
     pub public_url: Option<String>,
     /// Where that proxy connects from: addresses, or networks such as "172.18.0.0/16".
     #[serde(default = "trusted_proxies")]

@@ -55,7 +55,8 @@ impl Server {
         Self::first(&dir.join("servers").join(name), url, key, &key_file())
     }
 
-    /// Where to keep things for a relay that may not be in the config yet.
+    /// Where to keep things for a relay that may not be in the config yet. One that is there under
+    /// another address, and has this one for its page, is the same: see `readdress`.
     pub fn place(dir: &Path, cfg: Option<&Config>, url: &str) -> Self {
         match cfg {
             None => Self::first(dir, url, None, &key_file()),
@@ -90,7 +91,14 @@ impl Server {
         }
     }
 
-    /// Where browsers find the page. The same as `url` unless the relay is behind a proxy.
+    /// Whether people know it by a name, and not only by an IP address.
+    pub fn named(&self) -> bool {
+        let page = self.page();
+        !self.is(&page) || page.parse::<url::Url>().is_ok_and(|u| matches!(u.host(), Some(url::Host::Domain(_))))
+    }
+
+    /// Where browsers find the page, which is also what people are shown. The same as `url` unless
+    /// this machine goes past the proxy that the relay is behind.
     pub fn page(&self) -> String {
         std::fs::read_to_string(self.dir.join("page")).ok().filter(|u| is_page(u))
             .unwrap_or_else(|| self.url.trim_end_matches('/').into())
@@ -210,13 +218,52 @@ pub fn add_server(text: &str, url: &str, key: Option<&str>) -> String {
     format!("{}\n\n[[also]]\nserver = {url:?}\n{key}", text.trim_end())
 }
 
+/// Changes the address of a relay, and keeps the key and name this machine has there, so that the
+/// browsers paired with it still are.
+pub fn readdress(path: &Path, old: &Server, url: &str, key: Option<&str>) -> Result<()> {
+    let cfg = load(path)?;
+    let at = cfg.servers().iter().position(|s| s.is(&old.url)).with_context(|| format!("{} is not in {}", old.url, path.display()))?;
+    let text = std::fs::read_to_string(path)?;
+    let (mut block, mut keep) = (0, vec![]);
+    let mut inside = at == 0;
+    for l in text.lines() {
+        if l.trim_start().starts_with('[') {
+            let also = l.split('#').next().unwrap().split_whitespace().collect::<String>() == "[[also]]";
+            block += also as usize;
+            inside = also && block == at;
+        }
+        match l.split('=').next().map(str::trim) {
+            Some("server") if inside => {
+                keep.push(format!("server = {url:?}"));
+                keep.extend(key.map(|k| format!("server_key = {k:?}")));
+            }
+            Some("server_key") if inside => {}
+            _ => keep.push(l.to_string()),
+        }
+    }
+    let new = keep.join("\n") + "\n";
+    // The file may be written in a way this does not understand.
+    let list = |c: Config| c.servers().iter().map(|s| (plain(&s.url), s.key.clone())).collect::<Vec<_>>();
+    let mut want = list(cfg.clone());
+    want[at] = (plain(url), key.map(Into::into));
+    if toml::from_str::<Config>(&new).map(list).unwrap_or_default() != want {
+        bail!("cannot edit {}; change {} to {url} by hand", path.display(), old.url);
+    }
+    if at > 0 {
+        old.move_to(&Server::further(&cfg.dir, url, None))?;
+    }
+    std::fs::write(path, new)?;
+    Ok(())
+}
+
 /// Takes one relay out of the config. When it was the first, the next one moves up.
 pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
     let cfg = load(path)?;
     let gone = cfg.find(url).with_context(|| format!("{url} is not in {}; see `deskstream servers`", path.display()))?;
+    let url = &gone.url;
     let all = cfg.servers();
     if all.len() == 1 {
-        bail!("{} is the only server here; join another one first", gone.url);
+        bail!("{} is the only server here; join another one first", gone.page());
     }
     let first = all[0].is(url);
     // The block to delete: that of the relay itself, or of the one that moves up.
@@ -308,8 +355,10 @@ impl Config {
         let more = self.also.iter().map(|a| Server::further(&self.dir, &a.server, a.server_key.clone()));
         std::iter::once(first).chain(more).collect()
     }
+    /// By the address this machine uses, or else by that of the page.
     pub fn find(&self, url: &str) -> Option<Server> {
-        self.servers().into_iter().find(|s| s.is(url))
+        let all = self.servers();
+        all.iter().find(|s| s.is(url)).or_else(|| all.iter().find(|s| plain(&s.page()) == plain(url))).cloned()
     }
     pub fn media(&self) -> media::Options {
         let s = &self.share;
@@ -437,6 +486,35 @@ mod tests {
 
         std::fs::write(&path, add_server(&template(a, None), &format!("{a}/"), None)).unwrap();
         assert!(load(&path).is_err(), "the same one twice");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_server_moves_to_its_public_address() {
+        let dir = folder();
+        let path = dir.join("client.toml");
+        let (a, b, page) = ("https://10.0.0.1:8443", "https://1.2.3.4:8443", "https://b.example");
+        for (first, second) in [(a, b), (b, a)] {
+            let text = template(first, Some("k1")).replace("fps = 120", "fps = 90   # mine");
+            std::fs::write(&path, add_server(&text, second, Some("k2"))).unwrap();
+            let cfg = load(&path).unwrap();
+            let old = cfg.find(b).unwrap();
+            let key = old.identity(true).unwrap().public();
+            assert!(!old.named() && cfg.find(page).is_none());
+            old.save("pc", Some(page)).unwrap();
+            assert!(old.named() && old.page() == page && cfg.find("https://B.example/").unwrap().is(b));
+            assert!(!cfg.find(a).unwrap().named());
+
+            readdress(&path, &old, page, None).unwrap();
+            let cfg = load(&path).unwrap();
+            let new = cfg.find(page).unwrap();
+            assert!(new.is(page) && new.key.is_none() && new.named() && cfg.servers().len() == 2);
+            assert_eq!((new.identity(false).unwrap().public(), new.name().as_deref()), (key, Some("pc")));
+            assert!(cfg.find(a).unwrap().key.is_some() && cfg.find(b).is_none());
+            assert!(cfg.share.fps == 90 && std::fs::read_to_string(&path).unwrap().contains("# mine"));
+            let _ = std::fs::remove_dir_all(dir.join("servers"));
+            let _ = std::fs::remove_file(dir.join("page"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

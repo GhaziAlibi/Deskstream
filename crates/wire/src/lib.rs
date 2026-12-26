@@ -10,6 +10,7 @@ pub mod login;
 pub mod msg;
 pub mod packet;
 pub mod probe;
+pub mod ws;
 
 /// Used when no port is given with a self-signed relay. Needs no special rights to open.
 pub const DEFAULT_PORT: u16 = 8443;

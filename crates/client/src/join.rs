@@ -38,12 +38,14 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     let dir = path.parent().context("bad config path")?;
     std::fs::create_dir_all(dir)?;
     let old = path.exists().then(|| config::load(path)).transpose()?;
-    let place = Server::place(dir, old.as_ref(), &server);
+    let mut place = Server::place(dir, old.as_ref(), &server);
+    // Joined by its IP address before, and now by the public one.
+    let moved = !place.is(&server);
     let new = old.as_ref().is_none_or(|c| c.find(&server).is_none());
     let id = place.identity(true)?;
 
     // The key seen the first time is the only one accepted from then on.
-    let known = place.key.clone();
+    let known = place.key.clone().filter(|_| !moved);
     let (mut c, pin) = match known {
         Some(k) => (net::connect(&server, Some(&k), 10).await?, Some(k)),
         None if own => net::connect_first(&server).await.map(|(c, k)| (c, Some(k)))?,
@@ -51,8 +53,13 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     };
     let r: AuthResult = c.auth(&id, "join", None).await?;
     let name = r.name.context("the server sent no name")?;
-    c.session.close(0, b"done");
+    c.session.close("done");
     place.save(&name, r.url.as_deref())?;
+
+    if moved {
+        config::readdress(path, &place, &server, pin.as_deref())?;
+        place = config::load(path)?.find(&server).context("the server is not in the config")?;
+    }
 
     let text = match &old {
         // Joining means sharing. Everything else stays as it was set, other servers included.
@@ -72,7 +79,7 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
 
     let control = if cfg.share.allow_input { "viewers can use the mouse and keyboard" } else { "viewers can only watch" };
     println!("Joined as {name}. Sharing this screen; {control}.\n");
-    let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&server)).map(|s| s.url).collect();
+    let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&server)).map(|s| s.page()).collect();
     if !others.is_empty() {
         println!("Also online at {}. While somebody watches through one server, the others say it is busy.\n", others.join(", "));
     }

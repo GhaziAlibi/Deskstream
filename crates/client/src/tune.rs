@@ -29,12 +29,22 @@ async fn network(cfg: &Config) -> Result<Network> {
     let meter = Arc::new(Mutex::new(probe::Meter::default()));
     let (m, s) = (meter.clone(), c.session.clone());
     let listen = tokio::spawn(async move {
-        while let Ok(d) = s.read_datagram().await {
+        while let Some(d) = s.read_datagram().await {
             m.lock().unwrap().packet(&d, now());
         }
     });
     // Before the test fills any queues.
-    let rtt_ms = c.session.rtt().as_secs_f64() * 1000.0;
+    let mut rtt = c.session.rtt();
+    if rtt.is_none() {
+        for _ in 0..3 {
+            let asked = Instant::now();
+            // No such step, so the answer comes at once.
+            frame::write_json(&mut c.w, &probe::Ask::Up { step: u8::MAX }).await?;
+            frame::read_json::<probe::Got>(&mut c.r).await?;
+            rtt = Some(rtt.unwrap_or(Duration::MAX).min(asked.elapsed()));
+        }
+    }
+    let rtt_ms = rtt.unwrap_or_default().as_secs_f64() * 1000.0;
     let settle = Duration::from_millis(250) + Duration::from_secs_f64(rtt_ms / 1000.0);
     let mut step = 0u8;
 
@@ -48,7 +58,7 @@ async fn network(cfg: &Config) -> Result<Network> {
             loop {
                 let t = begin.elapsed().as_secs_f64() * 1000.0;
                 for _ in sent..probe::due(mbps, t.min(probe::STEP_MS as f64)) {
-                    let _ = s.send_datagram(probe::packet(step, now()).into());
+                    s.send_datagram(probe::packet(step, now()).into());
                     sent += 1;
                 }
                 if t >= probe::STEP_MS as f64 {
@@ -73,7 +83,7 @@ async fn network(cfg: &Config) -> Result<Network> {
         down.add(mbps, sent.packets, got);
     }
     listen.abort();
-    c.session.close(0, b"done");
+    c.session.close("done");
     Ok(Network { up: up.link(), down: down.link(), rtt_ms, cap })
 }
 

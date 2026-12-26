@@ -2,23 +2,21 @@
 
 use crate::{
     login::{self, Outcome},
-    relay::{self, Guard, Link, MAX_PENDING, MAX_PROXY, Peer, Relay},
+    relay::{self, Door, Guard, Link, MAX_PENDING, MAX_PROXY, Peer, Relay},
     tls::Tls,
 };
 use anyhow::{Result, bail};
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
     time::timeout,
 };
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, handshake::derive_accept_key, protocol::{Role, WebSocketConfig}},
+    tungstenite::{handshake::derive_accept_key, protocol::Role},
 };
+use wire::ws;
 
 const FILES: &[(&str, &str, &str)] = &[
     ("/", "text/html; charset=utf-8", include_str!("../../../web/index.html")),
@@ -119,19 +117,26 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             respond(&mut s, "405 Method Not Allowed", "text/plain", b"").await?;
             return Ok(());
         }
-        if path == "/ws" {
+        if path == "/ws" || path == ws::COMPUTERS {
+            let door = if path == "/ws" { Door::Page } else { Door::Computers };
             let Some(key) = header("sec-websocket-key") else {
                 respond(&mut s, "400 Bad Request", "text/plain", b"").await?;
                 return Ok(());
             };
+            let good = match (door, &relay.cfg.public_url) {
+                // Another site must not use the login this browser has at the proxy.
+                (Door::Page, Some(url)) => header("origin").is_some_and(|o| o.eq_ignore_ascii_case(url)),
+                (Door::Page, None) => true,
+                // Browsers always send one. The proxy asks for no login here.
+                _ => header("origin").is_none(),
+            };
+            if !good {
+                respond(&mut s, "403 Forbidden", "text/plain", b"wrong origin").await?;
+                return Ok(());
+            }
             let guard = match &relay.cfg.public_url {
                 None => guard,
-                Some(url) => {
-                    // Another site must not use the login this browser has at the proxy.
-                    if !header("origin").is_some_and(|o| o.eq_ignore_ascii_case(url)) {
-                        respond(&mut s, "403 Forbidden", "text/plain", b"wrong origin").await?;
-                        return Ok(());
-                    }
+                Some(_) => {
                     match client_ip(header(&relay.cfg.client_ip_header)) {
                         None => guard,
                         Some(ip) => match relay.admit(ip, MAX_PENDING) {
@@ -150,7 +155,7 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             );
             s.write_all(r.as_bytes()).await?;
             s.flush().await?;
-            return websocket(relay, s, buf, guard).await;
+            return websocket(relay, s, buf, door, guard).await;
         }
         if path == "/config.json" {
             // HTTP proxies do not carry QUIC, so browsers need not try it.
@@ -226,61 +231,13 @@ async fn reply(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: 
     Ok(())
 }
 
-/// Carries both kinds of traffic over one WebSocket. The first byte of each message says which:
-/// 0 = bytes of the reliable stream, 1 = a datagram.
-async fn websocket<S>(relay: Arc<Relay>, s: S, leftover: Vec<u8>, guard: Guard) -> Result<()>
+async fn websocket<S>(relay: Arc<Relay>, s: S, leftover: Vec<u8>, door: Door, guard: Guard) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let cfg = WebSocketConfig::default().max_message_size(Some(1 << 20)).write_buffer_size(0);
-    let ws = WebSocketStream::from_partially_read(s, leftover, Role::Server, Some(cfg)).await;
-    let (mut out, mut inp) = ws.split();
-    let (near, far) = tokio::io::duplex(64 << 10);
-    let (mut far_r, mut far_w) = tokio::io::split(far);
-    // Small on purpose. When TCP falls behind, dropping frames beats showing old ones.
-    let (media_tx, mut media_rx) = mpsc::channel::<Bytes>(400);
-    let (dgram_tx, dgram_rx) = mpsc::channel::<Bytes>(256);
-
-    let reader = tokio::spawn(async move {
-        while let Some(Ok(m)) = inp.next().await {
-            if let Message::Binary(b) = m {
-                match b.first() {
-                    Some(0) if far_w.write_all(&b[1..]).await.is_err() => break,
-                    Some(1) => drop(dgram_tx.try_send(b.slice(1..))),
-                    _ => {}
-                }
-            }
-        }
-        let _ = far_w.shutdown().await;
-    });
-    let writer = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 << 10];
-        loop {
-            let ok = tokio::select! {
-                biased;
-                n = far_r.read(&mut buf[1..]) => match n {
-                    Ok(n) if n > 0 => {
-                        buf[0] = 0;
-                        out.send(Message::binary(buf[..n + 1].to_vec())).await.is_ok()
-                    }
-                    _ => false,
-                },
-                Some(d) = media_rx.recv() => {
-                    let m = [&[1u8], &d[..]].concat();
-                    out.send(Message::binary(m)).await.is_ok()
-                }
-            };
-            if !ok {
-                break;
-            }
-        }
-        let _ = timeout(Duration::from_secs(1), out.close()).await;
-    });
-
-    let (r, w) = tokio::io::split(near);
-    let result = relay::peer(relay, Peer { r, w, link: Link::Ws(media_tx), dgrams: relay::Dgrams::Ws(dgram_rx) }, guard).await;
-    let _ = timeout(Duration::from_secs(2), writer).await;
-    reader.abort();
+    let e = ws::run(WebSocketStream::from_partially_read(s, leftover, Role::Server, Some(ws::config())).await);
+    let result = relay::peer(relay, Peer { r: e.r, w: e.w, link: Link::Ws(e.out), dgrams: relay::Dgrams::Ws(e.datagrams), door }, guard).await;
+    e.tasks.finish().await;
     result
 }
 

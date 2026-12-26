@@ -21,7 +21,7 @@ deskstream [--config FILE] COMMAND
 
   join ADDRESS        connect to your server and share this screen
   share               the same again, later
-  pair                print a code that lets one more browser open this machine
+  pair [ADDRESS]      print a code that lets one more browser open this machine
   viewers             list paired browsers
   unpair FINGERPRINT  remove one
   pin [--remove]      set a PIN that paired browsers must enter on every visit
@@ -64,7 +64,20 @@ fn main() -> Result<()> {
             }
             rt()?.block_on(share::run(cfg))
         }
-        ["pair"] => pair(config::load(&path)?),
+        ["pair"] => {
+            let cfg = config::load(&path)?;
+            let mut at = cfg.servers();
+            // An IP address is of no use to those who have a better one.
+            if at.iter().any(|s| s.name().is_some() && s.named()) {
+                at.retain(config::Server::named);
+            }
+            pair(&cfg, at)
+        }
+        ["pair", address] => {
+            let cfg = config::load(&path)?;
+            let at = known(&cfg, address)?;
+            pair(&cfg, vec![at])
+        }
         ["viewers"] => {
             let cfg = config::load(&path)?;
             let all = trust::Trust::new(&cfg.dir).all();
@@ -116,22 +129,20 @@ fn main() -> Result<()> {
         }
         ["servers"] => {
             for s in config::load(&path)?.servers() {
-                println!("{}\t{}", s.url, s.name().map_or("not connected yet".into(), |n| format!("as {n}")));
+                println!("{}\t{}", s.page(), s.name().map_or("not connected yet".into(), |n| format!("as {n}")));
             }
             Ok(())
         }
         ["leave", address] => {
-            // As written in the config, or as given to `join`.
-            let cfg = config::load(&path)?;
-            let url = if cfg.find(address).is_some() { address.to_string() } else { join::parse(address)?.0 };
-            let gone = config::remove_server(&path, &url)?;
-            println!("Left {}. If this screen is being shared, restart `deskstream share`.", gone.url);
+            let at = known(&config::load(&path)?, address)?;
+            let page = at.page();
+            config::remove_server(&path, &at.url)?;
+            println!("Left {page}. If this screen is being shared, restart `deskstream share`.");
             Ok(())
         }
         ["view", name] => open_browser(&format!("{}/#view={name}", config::load(&path)?.servers()[0].page())),
         ["view", name, address] => {
-            let url = join::parse(address)?.0;
-            let at = config::load(&path)?.find(&url).with_context(|| format!("{url} is not one of `deskstream servers`"))?;
+            let at = known(&config::load(&path)?, address)?;
             open_browser(&format!("{}/#view={name}", at.page()))
         }
         ["tune"] => rt()?.block_on(tune::run(config::load(&path)?, &path, false)),
@@ -140,6 +151,12 @@ fn main() -> Result<()> {
         ["bench", s] => rt()?.block_on(bench::run(config::load(&path)?, s.parse().context("SECONDS must be a number")?)),
         _ => bail!("unknown command\n\n{USAGE}"),
     }
+}
+
+/// A server of this machine, as written in the config or as given to `join`.
+fn known(cfg: &config::Config, address: &str) -> Result<config::Server> {
+    let found = cfg.find(address).or_else(|| cfg.find(&join::parse(address).ok()?.0));
+    found.with_context(|| format!("{address} is not one of `deskstream servers`"))
 }
 
 async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<String>) -> Result<()> {
@@ -154,7 +171,9 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
     let name = r.name.context("the relay sent no name")?;
     place.save(&name, r.url.as_deref())?;
     if let Some(old) = old {
-        if old.find(url).is_none() {
+        if old.find(url).is_some() && !place.is(url) {
+            config::readdress(path, &place, url, pin.as_deref())?;
+        } else if old.find(url).is_none() {
             std::fs::write(path, config::add_server(&std::fs::read_to_string(path)?, url, pin.as_deref()))?;
             config::load(path)?;
         }
@@ -183,8 +202,8 @@ pub fn pair_text(at: &[config::Server], code: &str, secret: &[u8]) -> Result<Str
     ))
 }
 
-fn pair(cfg: config::Config) -> Result<()> {
-    let at: Vec<_> = cfg.servers().into_iter().filter(|s| s.name().is_some()).collect();
+fn pair(cfg: &config::Config, at: Vec<config::Server>) -> Result<()> {
+    let at: Vec<_> = at.into_iter().filter(|s| s.name().is_some()).collect();
     if at.is_empty() {
         bail!("start `deskstream share` once before pairing, so that this machine knows its name");
     }

@@ -313,6 +313,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "toml",
  "url",
  "web-transport-quinn",
@@ -2837,11 +2839,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "futures-util",
  "quinn",
  "ring",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

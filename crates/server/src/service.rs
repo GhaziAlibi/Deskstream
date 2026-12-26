@@ -97,21 +97,22 @@ pub fn start(path: &str) -> Result<()> {
     }
     Store::new(&cfg.state_dir)?.open_joining()?;
 
-    let address = match cfg.port() {
-        wire::DEFAULT_PORT if cfg.self_signed => cfg.host(),
+    let address = match (&cfg.public_url, cfg.port()) {
+        (Some(url), _) => url.clone(),
+        (None, wire::DEFAULT_PORT) if cfg.self_signed => cfg.host(),
         _ => cfg.url(),
     };
     println!("\nThe server is running, and starts by itself after a reboot.\n");
     println!("On each computer to share, within 10 minutes:\n\n  deskstream join {address}\n");
     let host = cfg.host();
     let private = host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private());
-    if private {
+    if private && cfg.public_url.is_none() {
         println!("{} is this server's address on its own network. From outside, use its public address.", host);
     }
     match &cfg.public_url {
         Some(url) => {
             println!("Browsers open {url}. Point the proxy at https://127.0.0.1:{}.", cfg.port());
-            println!("Computers use port {} for UDP. If a firewall is in the way, open it yourself. TCP can stay closed.", cfg.port());
+            println!("If the proxy asks for a login, let computers past it at {url}{}. No port has to be open.", wire::ws::COMPUTERS);
         }
         None => println!("It uses port {} for TCP and UDP. If a firewall is in the way, open it yourself.", cfg.port()),
     }

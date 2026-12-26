@@ -3,6 +3,11 @@ tunnel: TUNNEL_ID
 credentials-file: /etc/cloudflared/TUNNEL_ID.json
 ingress:
   - hostname: stream.example.com
+    path: ^/computer$           # for computers, which cannot log in; the relay checks their keys
+    service: https://127.0.0.1:8443
+    originRequest:
+      noTLSVerify: true
+  - hostname: stream.example.com
     service: https://127.0.0.1:8443
     originRequest:
       noTLSVerify: true         # the relay made its own certificate, and this stays on one machine

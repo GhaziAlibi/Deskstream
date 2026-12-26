@@ -44,10 +44,13 @@ function status(title, detail = '', retry = null) {
   $('retry').onclick = retry;
   show('status');
 }
+/** The next try to get back to a machine. */
+let again = 0;
 const home = () => { history.replaceState(null, '', location.pathname + location.search); start(); };
 $('back').onclick = home;
 
 async function start() {
+  clearTimeout(again);
   const [kind, value] = location.hash.slice(1).split('=');
   if (!base) {
     if (!self.isSecureContext || !crypto.subtle) return status('Open this page over HTTPS.');
@@ -202,6 +205,7 @@ addEventListener('hashchange', () => { if (location.hash.length > 1) start(); })
 // ---------------------------------------------------------------- viewing
 
 function open(m, secret) {
+  clearTimeout(again);
   status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`);
   // A canvas can be handed to a worker only once, so every visit gets a new one.
   const canvas = document.createElement('canvas');
@@ -328,7 +332,7 @@ function notice(text) {
 
 function ended(error, login) {
   const { m, secret, info, tries = 0, leaving, bye, busy } = view;
-  const unshared = sharing.state?.on && sharing.state.yours, rerecord = recording.on, muted = mic.on;
+  const kept = info ? { unshared: sharing.state?.on && sharing.state.yours, rerecord: recording.on, muted: mic.on } : { unshared: view.unshared, rerecord: view.rerecord, muted: view.muted };
   mic.off();
   sharing.reset();
   view.audio?.close();
@@ -350,10 +354,12 @@ function ended(error, login) {
     document.title = 'Deskstream';
     return status('You can no longer watch', bye);
   }
-  // Came up once, then dropped: the machine or the network is probably on its way back.
-  if (info && tries < 1) {
-    status(`Reconnecting to ${m.name}`, error);
-    return setTimeout(() => { open(m); view.unshared = unshared; Object.assign(view, { rerecord, muted }); }, 1500);
+  // Came up once, then dropped: the machine or the network is probably on its way back. When a
+  // server or proxy between them restarts, the machine needs some seconds as well.
+  if (info || (tries && tries < 6)) {
+    status(`Reconnecting to ${m.name}`, error, () => open(m));
+    again = setTimeout(() => { open(m); Object.assign(view, kept, { tries: info ? 1 : tries + 1 }); }, 1500 + 500 * tries);
+    return;
   }
   files.reset();
   status(`Cannot show ${m.name}`, error, () => open(m));

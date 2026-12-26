@@ -89,7 +89,8 @@ cargo build --release -p client --features bundled-opus --target x86_64-pc-windo
 | | Direct | Behind Cloudflare |
 |---|---|---|
 | Browsers use | QUIC, or TCP where UDP is blocked | TCP only: more delay, and stutter on bad networks |
-| Open to the internet | port 443, TCP and UDP | nothing, or one UDP port |
+| Computers that share use | QUIC, or TCP where UDP is blocked | TCP through Cloudflare, or QUIC past it |
+| Open to the internet | port 443, TCP and UDP | nothing |
 | Login | [user and password](#login), if you set them | the same, and Cloudflare Access before it |
 | Guests | open the link | also have to pass Cloudflare Access |
 | Who could alter the page | whoever runs the VPS | also Cloudflare |
@@ -111,14 +112,16 @@ To put it behind a proxy of your own and keep the speed, pass TCP and UDP throug
 
 ### Behind Cloudflare
 
-This also works with any other HTTP proxy that carries WebSockets. HTTP proxies do not forward QUIC, so browsers use TCP, and computers connect to the relay past the proxy.
+This also works with any other HTTP proxy that carries WebSockets. HTTP proxies do not forward QUIC, so browsers and computers use TCP.
 
 1. Put [`deploy/server-cloudflare.toml`](deploy/server-cloudflare.toml) in `/etc/deskstream/server.toml` with your own name, and run `deskstream-server start`.
 2. In Cloudflare, create a tunnel and an Access application for that name. [`deploy/cloudflared.yml`](deploy/cloudflared.yml) shows the tunnel's settings.
-3. Let your computers reach UDP port 8443: through a VPN such as Tailscale or WireGuard, or by opening it in the firewall. TCP can stay closed.
-4. On each computer, `deskstream join ADDRESS`, with the address of the VPS in the VPN, or its public one. Links it prints have the public name.
+3. Add a second Access application for the path `/computer` of that name, with a **Bypass** policy for everyone. Computers connect there and cannot log in to Access. The relay refuses browsers at that path, and lets in only computers it knows, or new ones for 10 minutes after `deskstream-server allow`.
+4. On each computer, `deskstream join https://stream.example.com`. No port has to be open. A computer that joined by IP address before moves to this one, and stays paired with its browsers.
 
-In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access".
+For less delay, a computer can go past Cloudflare over QUIC instead: let it reach UDP port 8443, through a VPN such as Tailscale or by opening it in the firewall, and use `deskstream join ADDRESS`. Links still have the public name.
+
+In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access". Above it, add the same domain with the path `computer`, without "Protect with Access".
 
 With `public_url` set, browsers get in only through the proxy. The relay refuses their connections over TCP from any address not in `trusted_proxies`, and over QUIC altogether. If the proxy runs in another container, add its network there and do not publish the TCP port, because Docker can make outside connections look as if they came from that network.
 
@@ -266,6 +269,7 @@ node tests/record.mjs                                   # recordings, checked wi
 cargo build --release --bins --examples
 node tests/e2e.mjs                                      # relay, client and Chrome; needs playwright
 node tests/servers.mjs                                  # one machine at two relays
+node tests/proxy.mjs                                    # a computer that shares through an HTTP proxy
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop

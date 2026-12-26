@@ -53,14 +53,17 @@ fn main() -> Result<()> {
         ["run"] => tokio::runtime::Runtime::new()?.block_on(run(cfg, store)),
         ["allow"] => {
             store.open_joining()?;
-            println!("Computers can join for the next 10 minutes: deskstream join SERVER_ADDRESS");
+            let at = cfg.public_url.as_deref().unwrap_or("SERVER_ADDRESS");
+            println!("Computers can join for the next 10 minutes: deskstream join {at}");
             Ok(())
         }
         ["enroll", name] => {
             let code = store.new_code(name)?;
             let pin = std::fs::read_to_string(cfg.state_dir.join("server-key")).ok().filter(|_| cfg.self_signed);
-            let pin = pin.map(|p| format!(" --server-key {p}")).unwrap_or_default();
-            println!("On {name}, within 10 minutes, run:\n\n  deskstream enroll {} {code}{pin}\n", cfg.url());
+            let direct = pin.map(|p| format!(" --server-key {p}")).unwrap_or_default();
+            // The proxy has a certificate of its own.
+            let (at, pin) = cfg.public_url.clone().map_or_else(|| (cfg.url(), direct), |u| (u, String::new()));
+            println!("On {name}, within 10 minutes, run:\n\n  deskstream enroll {at} {code}{pin}\n");
             Ok(())
         }
         ["devices"] => {
@@ -109,9 +112,9 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
         .with_context(|| format!("cannot bind TCP {addr}"))?;
 
     let relay = relay::Relay::new(cfg, store)?;
-    eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url());
-    if let Some(url) = &relay.cfg.public_url {
-        eprintln!("browsers come through {url}, and only from a trusted proxy");
+    match &relay.cfg.public_url {
+        Some(url) => eprintln!("relay ready at {url}, through a trusted proxy that connects to port {}", relay.cfg.port()),
+        None => eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
     }
     if let Some(l) = &relay.cfg.login {
         eprintln!("browsers have to log in as {}", l.user);
