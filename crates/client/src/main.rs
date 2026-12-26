@@ -18,28 +18,38 @@ use std::time::Duration;
 use wire::msg::AuthResult;
 
 const USAGE: &str = "\
-deskstream                share this screen; asks for your server the first time
-deskstream stop           stop sharing
-deskstream pair [ADDRESS] print a code that lets one more browser open this machine, where logging in
-                          to the server's page is not enough
+deskstream join SERVER    put this computer on your server, and share its screen
+deskstream share start    share it, now and after every login
+deskstream share stop     stop that
+deskstream list           list your servers
+deskstream leave SERVER   leave one, by its number in the list or its address
 
+Everything else: deskstream help";
+
+const MORE: &str = "\
 More commands, all with [--config FILE]:
 
-  join ADDRESS        connect to a server, or to one more, and share this screen
-  share               share in this window, and ask nothing
+  share               share in this window, until Ctrl+C
+  pair [SERVER]       print a code that lets one more browser open this machine, where logging in to
+                      the server's page is not enough
   viewers             list paired browsers
   unpair FINGERPRINT  remove one
-  pin [--remove]      set a PIN that paired browsers must enter on every visit
+  pin [--remove]      set a PIN that browsers must enter on every visit
   password USER       print the login for the server's page, to put in the server's config
   invite              print a link that lets one guest watch, while sharing with guests is on
   kick FINGERPRINT    remove a guest
-  servers             list the servers this machine is online at
-  leave ADDRESS       remove one
-  view NAME [ADDRESS] open another machine in the browser
+  view NAME [SERVER]  open another machine in the browser
   tune [--apply]      test the network and this machine, and suggest the best settings
   bench [SECONDS]     measure capture and encoding of the real screen
   enroll URL CODE [--server-key KEY]
-                      register with a code instead of `join`";
+                      register with a code instead of `join`
+  version             print the version";
+
+/// Set for releases, whose number comes from the tag.
+const VERSION: &str = match option_env!("DESKSTREAM_VERSION") {
+    Some(v) => v,
+    None => "built from source",
+};
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,10 +66,15 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let rt = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
     match args[..] {
-        [] => rt()?.block_on(start::run(&path)),
-        ["stop"] => rt()?.block_on(start::end(&path)),
+        [] => start::overview(&path),
+        ["share", "start"] => rt()?.block_on(start::start(&path, None)),
+        ["share", "stop"] | ["stop"] => rt()?.block_on(start::end(&path)),
+        ["version" | "--version" | "-V" | "-v"] => {
+            println!("deskstream {VERSION}");
+            Ok(())
+        }
         ["help" | "--help" | "-h"] => {
-            println!("{USAGE}");
+            println!("{}\n\n{MORE}", USAGE.rsplit_once("\n\n").map_or(USAGE, |(u, _)| u));
             Ok(())
         }
         ["join", address] => rt()?.block_on(join::run(&path, address)),
@@ -137,18 +152,13 @@ fn main() -> Result<()> {
             println!("Removed. If the guest is watching, that ends within a few seconds.");
             Ok(())
         }
-        ["servers"] => {
-            for s in config::load(&path)?.servers() {
-                println!("{}\t{}", s.page(), s.name().map_or("not connected yet".into(), |n| format!("as {n}")));
-            }
-            Ok(())
-        }
+        ["list"] | ["servers"] => start::list(&path),
         ["leave", address] => {
             let at = known(&config::load(&path)?, address)?;
             let page = at.page();
             config::remove_server(&path, &at.url)?;
-            println!("Left {page}. If this screen is being shared, run `deskstream` to apply that.");
-            Ok(())
+            println!("Left {page}.");
+            rt()?.block_on(start::refresh(&path))
         }
         ["view", name] => open_browser(&format!("{}/#view={name}", config::load(&path)?.servers()[0].page())),
         ["view", name, address] => {
@@ -163,10 +173,14 @@ fn main() -> Result<()> {
     }
 }
 
-/// A server of this machine, as written in the config or as given to `join`.
-fn known(cfg: &config::Config, address: &str) -> Result<config::Server> {
-    let found = cfg.find(address).or_else(|| cfg.find(&join::parse(address).ok()?.0));
-    found.with_context(|| format!("{address} is not one of `deskstream servers`"))
+/// A server of this machine: its number in `deskstream list`, or its address as written in the config
+/// or as given to `join`.
+fn known(cfg: &config::Config, server: &str) -> Result<config::Server> {
+    let found = match server.parse::<usize>() {
+        Ok(n) => n.checked_sub(1).and_then(|i| cfg.servers().into_iter().nth(i)),
+        Err(_) => cfg.find(server).or_else(|| cfg.find(&join::parse(server).ok()?.0)),
+    };
+    found.with_context(|| format!("{server} is not in `deskstream list`"))
 }
 
 async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<String>) -> Result<()> {
@@ -197,7 +211,7 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
     if kept {
         println!("Enrolled as {name}. The other settings in {} were kept.", path.display());
     } else {
-        println!("Enrolled as {name}. Review {} and then run: deskstream", path.display());
+        println!("Enrolled as {name}. Review {} and then run: deskstream share start", path.display());
     }
     Ok(())
 }
@@ -222,7 +236,7 @@ pub fn pair_text(at: &[config::Server], code: &str, secret: &[u8]) -> Result<Str
 fn pair(cfg: &config::Config, at: Vec<config::Server>) -> Result<()> {
     let at: Vec<_> = at.into_iter().filter(|s| s.name().is_some()).collect();
     if at.is_empty() {
-        bail!("run `deskstream` once before pairing, so that this machine knows its name");
+        bail!("run `deskstream share start` once before pairing, so that this machine knows its name");
     }
     let t = trust::Trust::new(&cfg.dir);
     let (code, secret) = t.offer()?;

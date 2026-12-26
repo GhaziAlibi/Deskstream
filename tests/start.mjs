@@ -1,5 +1,6 @@
-// Plain `deskstream` and nothing else: it joins, shares, starts at login and replaces itself, and a
-// browser that has logged in to the page opens the machine without pairing.
+// `join`, `share start` and `share stop`, which ask nothing: sharing runs in the background, starts at
+// login and replaces itself, and a browser that has logged in to the page opens the machine without
+// pairing.
 //   node tests/start.mjs
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -48,20 +49,12 @@ const server = (args, input) => execFileSync(bin('deskstream-server'), ['--confi
 const client = (args, input) => execFileSync(bin('deskstream'), args, { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
 
 
-const gone = (p) => until('the other one to end', () => p.exitCode !== null || p.signalCode);
 const install = () => { copyFileSync(join(root, 'target/release/deskstream'), join(dir, 'bin/new')); renameSync(join(dir, 'bin/new'), bin('deskstream')); };
-/** Runs it in a terminal of its own, and types an answer whenever it asks. */
-async function typed(args, answers) {
-  const p = spawn('script', ['-qec', [bin('deskstream'), ...args].join(' '), '/dev/null'], { env: process.env });
-  p.log = '';
-  p.stdout.on('data', (d) => { p.log += d; });
-  kids.push(p);
-  for (const [question, answer] of answers) {
-    await until(question, () => p.log.includes(question)).catch((e) => { throw new Error(`${e.message}; it said: ${p.log}`); });
-    p.stdin.write(`${answer}\n`);
-  }
-  return p;
-}
+const pid = () => readFileSync(join(dir, 'pid'), 'utf8').trim();
+const runs = (p) => { try { process.kill(+p, 0); return true; } catch { return false; } };
+/** What the copy in the background said, all of them together. */
+const said = () => readFileSync(join(dir, 'service.log'), 'utf8');
+const edit = (...pairs) => writeFileSync(clientToml, pairs.reduce((t, [a, b]) => { assert(t.includes(a), a); return t.replace(a, b); }, readFileSync(clientToml, 'utf8')));
 
 const SYSTEMCTL = `#!/bin/sh
 shift
@@ -96,22 +89,23 @@ try {
   await until('relay', () => relay.log.includes('server_key'));
   assert(relay.log.includes('open every computer that agrees'));
 
-  let share, name;
-  await check('the first time it asks for the server, and joins it', async () => {
+  let name;
+  await check('join is all it takes, and a screen that cannot be shared is named as the problem', () => {
     server(['allow']);
-    const p = start('deskstream', []);
-    p.stdin.write(`${URL_}\n`);
-    await until('joined', () => p.log.includes('Press Ctrl+C')).catch((e) => { throw new Error(`${e.message}; it said: ${p.log}`); });
-    assert(p.log.startsWith('Which server') && /open https:\S+ and log in/.test(p.log) && !p.log.includes('code'), p.log);
-    p.kill();
-    await gone(p);
+    assert.throws(() => client(['share', 'start']), /deskstream join SERVER/);
+    // There is no desktop here.
+    assert.throws(() => client(['join', URL_]), /began and ended again. To see why/);
     const text = readFileSync(clientToml, 'utf8');
     assert(/^login_opens = true$/m.test(text) && /enabled = true/.test(text), text);
     name = readFileSync(join(desk, 'name'), 'utf8');
-    writeFileSync(clientToml, text.replace('files = false', 'files = true').replace('"primary"', '"test:640x360"').replace('"auto"', '"software"').replace('max_mbps = 40', 'max_mbps = 10').replace('audio = true', 'audio = false').replace('fps = 120', 'fps = 60'));
-    return name;
+    edit(['files = false', 'files = true'], ['"primary"', '"test:640x360"'], ['"auto"', '"software"'], ['max_mbps = 40', 'max_mbps = 10'], ['audio = true', 'audio = false'], ['fps = 120', 'fps = 60']);
+    const out = client(['join', URL_]);
+    assert(out.includes(`Open ${URL_} and log in`) && !/code|pair|\?/.test(out), out);
+    return out.split('\n')[0];
   });
-  const online = (p) => until('online', () => p.log.includes(`sharing as ${name}`)).catch((e) => { throw new Error(`${e.message}; it said: ${p.log}`); });
+  await check('it starts at every login', () => {
+    assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && existsSync(join(dir, 'enabled')));
+  });
 
   browser = await chromium.launch({ args: ['--enable-quic'], executablePath: process.env.CHROME_BIN });
   const person = () => browser.newContext({ ignoreHTTPSErrors: true });
@@ -151,9 +145,7 @@ try {
 
 
   const me = await person();
-  await check('it shares without another word, and a browser that logs in finds and opens it', async () => {
-    share = start('deskstream', []);
-    await online(share);
+  await check('a browser that logs in finds and opens it', async () => {
     const p = await visit(me);
     await enter(p);
     await shows(p, 'home', name);
@@ -164,13 +156,13 @@ try {
     await plays(p);
     assert(await p.evaluate(() => !document.getElementById('tab-share').hidden), 'as an owner, not as a guest');
     await p.close();
-    assert(!existsSync(join(desk, 'viewers.json')) && !share.log.includes('paired with'));
+    assert(!existsSync(join(desk, 'viewers.json')) && !said().includes('paired with'));
   });
   await check('files come along, and a link to the machine works after the login', async () => {
     const c = await person(), p = await visit(c, `#view=${name}`);
     await enter(p);
     await plays(p);
-    const said = await p.evaluate(async () => {
+    const got = await p.evaluate(async () => {
       const { identity, machines } = await import('./keys.js');
       const [m] = await machines(), w = new Worker('worker.js', { type: 'module' });
       const cfg = await (await fetch('config.json')).json();
@@ -179,32 +171,33 @@ try {
       w.postMessage({ t: 'files', op: 'list' });
       return got;
     });
-    assert.equal(said.op, 'list', JSON.stringify(said));
+    assert.equal(got.op, 'list', JSON.stringify(got));
     await c.close();
   });
   await check('without the login, nothing opens', async () => {
     const c = await person(), p = await visit(c);
     await shows(p, 'login');
     for (const [r, extra] of [['list'], ['viewer', { host: name }], ['test']]) {
-      const said = await role(p, r, extra);
-      assert(!said.ok && said.login && !said.hosts, `${r}: ${JSON.stringify(said)}`);
+      const got = await role(p, r, extra);
+      assert(!got.ok && got.login && !got.hosts, `${r}: ${JSON.stringify(got)}`);
     }
     await c.close();
   });
 
-  await check('run again, it says how things are', () => {
-    const said = client([]);
-    assert(said.includes(`${name} is online at ${URL_}`) && !said.includes('pair'), said);
-    assert.equal(share.exitCode, null);
+  await check('started again, it goes on and says how things are', () => {
+    const before = pid();
+    for (const args of [['share', 'start'], []]) {
+      const out = client(args);
+      assert(out.includes(`${name} is online at ${URL_}`) && !/pair|\?/.test(out), out);
+    }
+    assert(pid() === before && runs(before));
   });
   await check('it takes over when the config has changed, and after an update', async () => {
-    for (const change of [() => writeFileSync(clientToml, readFileSync(clientToml, 'utf8').replace('fps = 60', 'fps = 50')), install]) {
-      const old = share;
+    for (const change of [() => edit(['fps = 60', 'fps = 50']), install]) {
+      const before = pid();
       change();
-      share = start('deskstream', []);
-      await online(share);
-      await gone(old);
-      assert.equal(old.exitCode, 0);
+      assert(client(['share', 'start']).includes('is online'));
+      assert(pid() !== before && !runs(before));
     }
     const p = await visit(me, `#view=${name}`);
     await plays(p);
@@ -235,11 +228,9 @@ try {
   });
 
   await check('a machine that does not agree stays closed, even if the server says otherwise', async () => {
-    writeFileSync(clientToml, readFileSync(clientToml, 'utf8').replace('login_opens = true', 'login_opens = false'));
-    const old = share;
-    share = start('deskstream', []);
-    await online(share);
-    await gone(old);
+    edit(['login_opens = true', 'login_opens = false']);
+    const before = said().length;
+    client(['share', 'start']);
     const p = await visit(await person());
     await enter(p);
     await shows(p, 'home', 'None yet');
@@ -250,48 +241,40 @@ try {
     await p.reload();
     await shows(p, 'home', name);
     await p.click('.machine');
-    await until('refused', () => /not trusted by this machine/.test(share.log));
+    await until('refused', () => /not trusted by this machine/.test(said()));
     await shows(p, 'status', 'Try again');
-    assert(!/is watching/.test(share.log));
+    assert(!/is watching/.test(said().slice(before)));
     await p.context().close();
   });
 
-  await check('a machine from before is asked once, and can start at every login', async () => {
-    share.kill();
-    await gone(share);
-    writeFileSync(clientToml, readFileSync(clientToml, 'utf8').replace('login_opens = false\n', ''));
-    const p = await typed([], [['[y/n]', ''], ['Allow that? [y/n] \r\nAllow that?', 'y'], ['after every login?', '']]);
-    await gone(p);
-    assert(p.log.includes(`${name} is online at ${URL_}`) && p.log.includes('keeps running'), p.log);
-    assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && existsSync(join(dir, 'enabled')));
-    const q = await visit(me, `#view=${name}`);
-    await plays(q);
-    await q.close();
-    const again = await typed([], []);
-    await gone(again);
-    assert(!again.log.includes('?') && again.log.includes('is online'), again.log);
-  });
-  await check('an update restarts it in the background', async () => {
-    const before = readFileSync(join(dir, 'pid'), 'utf8');
-    install();
-    const said = client([]);
-    assert(said.includes('is online') && readFileSync(join(dir, 'pid'), 'utf8') !== before, said);
+  await check('a machine from before keeps to pairing until it joins again', async () => {
+    edit(['login_opens = false\n', '']);
+    client(['share', 'start']);
+    assert(said().includes(`to change that: deskstream join ${URL_}`));
+    assert(!/^login_opens/m.test(readFileSync(clientToml, 'utf8')));
+    client(['join', URL_]);
+    const p = await visit(me, `#view=${name}`);
+    await plays(p);
+    await p.close();
   });
   await check('stop ends it, also at the next login', async () => {
-    assert(client(['stop']).includes('does not start at login'));
-    assert(!existsSync(join(dir, 'enabled')));
+    const before = pid();
+    assert.equal(client(['share', 'stop']), 'Stopped.\n');
+    assert(!existsSync(join(dir, 'enabled')) && !runs(before));
     const p = await visit(me);
     await until('offline', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'offline'));
     await p.close();
-    assert(client(['stop']).includes('not being shared'));
+    for (const args of [['share', 'stop'], []]) assert(client(args).includes('not being shared'));
   });
   await check('another machine under a known name is not taken for the same', async () => {
     const code = server(['enroll', name]).match(/[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)[0];
-    const said = client(['--config', join(dir, 'other/client.toml'), 'enroll', URL_, code, '--server-key', relay.log.match(/server_key = "(.+)"/)[1]]);
-    assert(said.includes('Every browser that logs in'), said);
+    const out = client(['--config', join(dir, 'other/client.toml'), 'enroll', URL_, code, '--server-key', relay.log.match(/server_key = "(.+)"/)[1]]);
+    assert(out.includes('Every browser that logs in'), out);
     writeFileSync(join(dir, 'other/client.toml'), readFileSync(join(dir, 'other/client.toml'), 'utf8').replace('enabled = false', 'enabled = true').replace('"primary"', '"test:640x360"').replace('"auto"', '"software"').replace('audio = true', 'audio = false'));
-    share = start('deskstream', ['--config', join(dir, 'other/client.toml')]);
-    await online(share);
+    // Without a service for it, as it has a config file of its own.
+    const calls = readFileSync(join(dir, 'systemctl.log'), 'utf8');
+    client(['--config', join(dir, 'other/client.toml'), 'share', 'start']);
+    assert.equal(readFileSync(join(dir, 'systemctl.log'), 'utf8'), calls);
     const p = await visit(me);
     await shows(p, 'home', 'is another machine now');
     await p.click('.machine + button');
@@ -300,12 +283,14 @@ try {
     await p.click('.machine');
     await plays(p);
     await p.close();
+    assert.equal(client(['--config', join(dir, 'other/client.toml'), 'share', 'stop']), 'Stopped.\n');
   });
-  if (process.env.V || failed) console.log('--- share log\n' + share.log.slice(-1500) + '\n--- relay log\n' + relay.log.slice(-800) + '\n--- systemctl\n' + (existsSync(join(dir, 'systemctl.log')) ? readFileSync(join(dir, 'systemctl.log'), 'utf8') : ''));
+  if (process.env.V || failed) console.log('--- share log\n' + said().slice(-1500) + '\n--- relay log\n' + relay.log.slice(-800) + '\n--- systemctl\n' + (existsSync(join(dir, 'systemctl.log')) ? readFileSync(join(dir, 'systemctl.log'), 'utf8') : ''));
 } catch (e) { failed++; console.error(e); for (const k of kids) console.error('---', k.spawnfile.split('/').pop(), '\n' + k.log.slice(-1200)); }
 finally {
   await browser?.close();
-  if (existsSync(join(dir, 'pid'))) try { process.kill(+readFileSync(join(dir, 'pid'), 'utf8'), 'SIGKILL'); } catch {}
+  if (existsSync(join(dir, 'pid'))) try { process.kill(+pid(), 'SIGKILL'); } catch {}
+  try { client(['--config', join(dir, 'other/client.toml'), 'share', 'stop']); } catch {}
   for (const k of kids) k.kill('SIGKILL');
   rmSync(dir, { recursive: true, force: true });
 }

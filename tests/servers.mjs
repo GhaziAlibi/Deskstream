@@ -2,7 +2,7 @@
 // client and a real Chrome, on one machine.
 //   node tests/servers.mjs
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert';
@@ -57,13 +57,15 @@ try {
   let share, codeB;
   await check('joining a second server keeps the first, and the settings', async () => {
     b.admin('allow');
-    share = start('deskstream', ['--config', clientToml, 'join', b.url]);
+    codeB = deskstream('join', b.url).match(/type this code:\s+(\S+)/)[1];
+    // From here on in the foreground, to see what it says.
+    assert.equal(deskstream('share', 'stop'), 'Stopped.\n');
+    share = start('deskstream', ['--config', clientToml, 'share']);
     await until('online at both', () => [a, b].every((s) => new RegExp(`sharing as \\S+ through ${s.url}`).test(share.log)));
-    codeB = share.log.match(/type this code:\s+(\S+)/)[1];
     const text = readFileSync(clientToml, 'utf8');
     assert(text.includes('test:640x360') && text.includes('enabled = true') && text.includes('[[also]]'));
-    const list = deskstream('servers').trim().split('\n');
-    assert(list.length === 2 && list[0].startsWith(a.url) && list[1].startsWith(b.url), list.join());
+    const list = deskstream('list').trim().split('\n').map((l) => l.split('\t'));
+    assert.deepEqual(list.map((l) => [l[0], l[1], l[3]]), [['1', a.url, 'online'], ['2', b.url, 'online']]);
     assert(readFileSync(join(dir, 'desk/device.key'), 'utf8') !== readFileSync(join(dir, `desk/servers/127.0.0.1_${b.port}/device.key`), 'utf8'));
   });
   await check('a second program does not share as well', () => {
@@ -169,8 +171,15 @@ try {
   await check('leaving the first server keeps the second', async () => {
     share.kill('SIGTERM');
     await until('stopped', () => share.exitCode !== null || share.signalCode);
-    assert(deskstream('leave', a.url).includes(a.url));
-    assert.equal(deskstream('servers').trim().split('\t')[0], b.url);
+    for (const none of ['0', '3', 'https://other.example']) assert.throws(() => deskstream('leave', none), /is not in `deskstream list`/);
+    cpSync(join(dir, 'desk'), join(dir, 'before'), { recursive: true });
+    assert.equal(deskstream('leave', '1'), `Left ${a.url}.\n`);
+    assert.match(deskstream('list'), new RegExp(`^1\t${b.url}\t\\S+\tnot sharing\n$`));
+    assert.throws(() => deskstream('leave', '1'), /only server/);
+    // The same by its address.
+    rmSync(join(dir, 'desk'), { recursive: true });
+    cpSync(join(dir, 'before'), join(dir, 'desk'), { recursive: true });
+    assert.equal(deskstream('leave', a.url), `Left ${a.url}.\n`);
     assert.throws(() => deskstream('leave', b.url), /only server/);
     b.p = b.run();
     await until('relay', () => b.p.log.includes('server_key'));

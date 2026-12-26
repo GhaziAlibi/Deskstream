@@ -22,12 +22,19 @@ It asks for your password once, installs itself, and runs now and after every re
 **On each computer to share**, within 10 minutes:
 
 ```sh
-deskstream
+deskstream join SERVER_IP
 ```
 
-It asks for the address of the server the first time (`SERVER_IP` is enough), and on Linux whether to start at every login. After that, the same command shares again, or says how things are if it already does. It also takes over from a running copy after an update or a change to the config. `deskstream stop` ends it.
+That also starts sharing, in the background. Later:
 
-Then it prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
+```sh
+deskstream share stop
+deskstream share start      # now and, on Linux with systemd, after every login
+```
+
+`share start` also applies an update or a change to the config. Plain `deskstream` says how things are.
+
+`join` prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
 
 After those 10 minutes no new computer can join until you run `deskstream-server allow`, which does not interrupt anyone.
 
@@ -84,7 +91,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** on Linux, `deskstream` asks and sets up a systemd user service. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
+**Start sharing at login:** on Linux with systemd, `join` and `share start` set it up, and `share stop` takes it back. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
 ## Two ways to host it on a VPS
 
@@ -161,7 +168,7 @@ login_opens = true
 
 With Docker Compose, set `LOGIN_OPENS=true` in `deploy/.env`.
 
-- Each computer has to agree. Joining such a server counts as that. A computer that joined before is asked the next time you run `deskstream` in a terminal. The answer is `login_opens` in its config, and with `false` it still wants pairing.
+- Each computer has to agree. Joining such a server counts as that. One that joined before keeps to pairing until you run `deskstream join` with that server again. To stay out, set `login_opens = false` in its config, under the address of the server.
 - The login then protects your computers as well as the page: whoever has the password, or controls the server, can see and use every computer that agreed. A [PIN](#pin) on the computer helps against a stolen password. It helps less against somebody who controls the server, as they could change the page and read the PIN as you type it.
 - `deskstream unpair` does not keep a browser out that can log in. Change the password for that.
 
@@ -208,21 +215,21 @@ zero_copy = false       # Linux, AMD/Intel: skip the copy through memory. Experi
 Only one is used at a time. While somebody watches through one server, the others answer that the machine is busy until everyone there has left. Several people can still watch together through the same server.
 
 ```sh
-deskstream servers          # list them
-deskstream leave ADDRESS    # remove one
+deskstream list       # your servers, numbered
+deskstream leave 2    # leave one, by its number or its address
 ```
 
-After `leave`, run `deskstream` again if it was running. The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
+The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
 
 ### Finding the best settings
 
-`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Run `deskstream stop` first, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
+`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Run `deskstream share stop` first, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
 
 On the device you watch from, "Test this connection" on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
 
 ### Several displays
 
-With more than one, the viewer has a menu to switch between them, which changes the picture for everyone watching. On Wayland, select every display you want to use if the permission dialog asks. After connecting another one, run `deskstream stop` and then `deskstream`.
+With more than one, the viewer has a menu to switch between them, which changes the picture for everyone watching. On Wayland, select every display you want to use if the permission dialog asks. After connecting another one, run `deskstream share stop` and then `deskstream share start`.
 
 ### Files
 
@@ -250,7 +257,7 @@ In the sidebar, **Share** lets other people watch and gives you a link for one g
 
 A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
 
-Other commands, all listed by `deskstream help`: `deskstream share` shares in the terminal and asks nothing; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
+Other commands, all listed by `deskstream help`: `deskstream share` shares in the terminal, until Ctrl+C; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
 
 `DESKSTREAM_DEBUG=1` logs frame counts and what viewers report. `DESKSTREAM_FFMPEG_LOG=1` shows FFmpeg's messages.
 
@@ -287,7 +294,7 @@ node tests/e2e.mjs                                      # relay, client and Chro
 node tests/servers.mjs                                  # one machine at two relays
 node tests/proxy.mjs                                    # a computer that shares through an HTTP proxy
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
-node tests/start.mjs                                    # plain `deskstream`, and login instead of pairing
+node tests/start.mjs                                    # join, share start and stop, and login instead of pairing
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps

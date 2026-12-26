@@ -142,7 +142,7 @@ try {
     page = await visit(me, link.slice(PUBLIC.length + 1));
     await plays(page);
     await page.close();
-    assert(deskstream('servers').startsWith(`${PUBLIC}\t`));
+    assert(deskstream('list').startsWith(`1\t${PUBLIC}\t`));
     for (const log of [share.log, pair.log]) assert(!log.includes(DIRECT), log);
     assert.equal(proxy.computers, 0);
     await stop(share);
@@ -157,7 +157,12 @@ try {
     });
   });
   await check('joining at the public address moves to it, without permission or new pairing', async () => {
-    share = start('deskstream', ['--config', clientToml, 'join', PUBLIC]);
+    const joined = start('deskstream', ['--config', clientToml, 'join', PUBLIC]);
+    await until('joined', () => joined.exitCode !== null, 20000);
+    assert(joined.exitCode === 0 && joined.log.includes(PUBLIC) && !joined.log.includes(DIRECT), joined.log);
+    // From here on in the foreground, to see what it says.
+    deskstream('share', 'stop');
+    share = start('deskstream', ['--config', clientToml, 'share']);
     await until('online', () => share.log.includes(`sharing as desk through ${PUBLIC}`));
     const text = readFileSync(clientToml, 'utf8');
     assert(text.includes(`server = "${PUBLIC}"`) && !text.includes(DIRECT) && !text.includes(pin) && !text.includes('[[also]]'), text);

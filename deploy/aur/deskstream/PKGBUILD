@@ -24,7 +24,7 @@ prepare() {
 build() {
   cd "Deskstream-$pkgver"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
-  cargo build --frozen --release -p client
+  DESKSTREAM_VERSION=$pkgver cargo build --frozen --release -p client
 }
 
 check() {

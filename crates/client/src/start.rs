@@ -1,69 +1,44 @@
-//! Plain `deskstream`: shares this screen, whatever that takes. It asks for the server the first
-//! time, starts at login if that is wanted, and replaces a running copy that is out of date.
+//! `deskstream share start` and `share stop`: sharing in the background, now and after every login.
+//! `join` ends with the first. Nothing here asks anything.
 
 use crate::{
     config::{self, Config, Server},
-    join, net, share,
+    USAGE,
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    io::{IsTerminal, Write, stdin, stdout},
     path::Path,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-pub async fn run(path: &Path) -> Result<()> {
-    if !path.exists() {
-        println!("Which server should this computer be on? For example https://stream.example.com");
-        let address = line("Address: ")?.unwrap_or_default();
-        if address.is_empty() {
-            bail!("no server yet. Run: deskstream join ADDRESS");
+/// Plain `deskstream`: how things are, and the few commands there are.
+pub fn overview(path: &Path) -> Result<()> {
+    if path.exists() {
+        let cfg = config::load(path)?;
+        if config::lock(&cfg.dir)?.is_some() {
+            println!("This screen is not being shared.\n");
+        } else {
+            println!("{}\n", status(&cfg));
         }
-        return join::run(path, &address).await;
     }
+    println!("{USAGE}");
+    Ok(())
+}
+
+/// `deskstream list`: the servers, with the numbers that other commands take.
+pub fn list(path: &Path) -> Result<()> {
     let cfg = config::load(path)?;
-    if !cfg.share.enabled {
-        bail!("sharing is off; set enabled = true under [share] in {}", path.display());
+    let shared = config::lock(&cfg.dir)?.is_none();
+    for (i, s) in cfg.servers().iter().enumerate() {
+        let how = match s.state() {
+            _ if !shared => "not sharing",
+            Some(Ok(())) => "online",
+            _ => "not online",
+        };
+        println!("{}\t{}\t{}\t{how}", i + 1, s.page(), s.name().unwrap_or("not connected yet".into()));
     }
-    if stdin().is_terminal() {
-        for s in cfg.servers().iter().filter(|s| s.login_opens.is_none()) {
-            offer_login(path, s).await?;
-        }
-    }
-    go(path, None).await
-}
-
-/// `None`: there is nobody to ask.
-fn line(what: &str) -> Result<Option<String>> {
-    print!("{what}");
-    stdout().flush()?;
-    let mut l = String::new();
-    Ok((stdin().read_line(&mut l)? > 0).then(|| l.trim().into()))
-}
-
-/// The server may have begun to let in everybody who logs in. For a machine that joined before,
-/// that is for its owner to decide.
-async fn offer_login(path: &Path, s: &Server) -> Result<()> {
-    let ask = async {
-        let mut c = net::connect(&s.url, s.key.as_deref(), 10).await?;
-        let r = c.auth(&s.identity(false)?, "join", None).await?;
-        c.session.close("done");
-        anyhow::Ok(r.login_opens)
-    };
-    // Not reachable now: then it is asked another time.
-    if !matches!(tokio::time::timeout(Duration::from_secs(6), ask).await, Ok(Ok(true))) {
-        return Ok(());
-    }
-    println!("{} can now show this computer to every browser that logs in there, without pairing.", s.page());
-    println!("Whoever has that login, or controls that server, can then open it.");
-    loop {
-        match line("Allow that? [y/n] ")?.map(|a| a.to_lowercase()).as_deref() {
-            Some("y" | "yes") => return config::set_login_opens(path, s, true),
-            Some("n" | "no") => return config::set_login_opens(path, s, false),
-            Some(_) => {}
-            None => return Ok(()),
-        }
-    }
+    Ok(())
 }
 
 /// Notes that logging in is enough at a server that says so and was just joined.
@@ -75,41 +50,65 @@ pub fn agree(path: &Path, url: &str, login_opens: bool) -> Result<bool> {
     Ok(login_opens && s.login_opens != Some(false))
 }
 
-/// Shares with the config as it is now. `said` is shown in place of the usual words.
-pub async fn go(path: &Path, said: Option<String>) -> Result<()> {
+/// Shares in the background with the config as it is now, and takes over from a copy that is out of
+/// date. `said` is shown in place of the usual words.
+pub async fn start(path: &Path, said: Option<String>) -> Result<()> {
+    if !path.exists() {
+        bail!("this computer is on no server yet. Run: deskstream join SERVER");
+    }
     let cfg = config::load(path)?;
-    let runs = config::lock(&cfg.dir)?.is_none();
-    if runs && !out_of_date(path, &cfg) {
-        println!("{}", status(&cfg));
-        return Ok(());
+    if !cfg.share.enabled {
+        bail!("sharing is off; set enabled = true under [share] in {}", path.display());
     }
-    let service = service::wanted(path, &cfg)?;
-    if runs {
+    if config::lock(&cfg.dir)?.is_some() || out_of_date(path, &cfg) {
         stop(&cfg.dir).await?;
-    }
-    if service {
         cfg.servers().iter().for_each(Server::forget_state);
-        service::start()?;
+        let log = if service::possible(path) {
+            service::start()?;
+            "journalctl --user -u deskstream -n 20".to_string()
+        } else {
+            let log = background(path, &cfg)?;
+            format!("see {}", log.display())
+        };
         let until = Instant::now() + Duration::from_secs(12);
         while Instant::now() < until && !cfg.servers().iter().any(|s| matches!(s.state(), Some(Ok(())))) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Capturing the screen may fail just after the server was reached.
+        tokio::time::sleep(Duration::from_millis(700)).await;
         if config::lock(&cfg.dir)?.is_some() {
-            bail!("it did not stay running. To see why: journalctl --user -u deskstream -n 20");
+            bail!("sharing began and ended again. To see why: {log}");
         }
-        println!("{}", said.unwrap_or_else(|| status(&cfg)));
-        println!("It keeps running when you close this window, and starts at every login. To stop: deskstream stop");
-        return Ok(());
     }
-    if let Some(said) = said {
-        println!("{said}");
+    println!("{}", said.unwrap_or_else(|| status(&cfg)));
+    println!("\nTo stop: deskstream share stop");
+    Ok(())
+}
+
+/// Where there is no service for it. Returns where it writes what it has to say.
+fn background(path: &Path, cfg: &Config) -> Result<std::path::PathBuf> {
+    let log = cfg.dir.join("share.log");
+    let out = std::fs::File::create(&log).with_context(|| format!("cannot write {}", log.display()))?;
+    let mut c = Command::new(std::env::current_exe()?);
+    c.arg("--config").arg(std::path::absolute(path)?).arg("share");
+    c.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // So that closing this window, or Ctrl+C in it, does not end it.
+    #[cfg(unix)]
+    // SAFETY: setsid is safe to call between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+            libc::setsid();
+            Ok(())
+        });
     }
-    println!("Press Ctrl+C to stop sharing.\n");
-    share::run(cfg).await
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c.spawn().context("cannot start sharing")?;
+    Ok(log)
 }
 
 fn status(cfg: &Config) -> String {
-    let mut l = vec!["This screen is being shared.".to_string()];
+    let mut l = vec!["Sharing this screen.".to_string()];
     for s in cfg.servers() {
         let (name, page) = (s.name().unwrap_or("this computer".into()), s.page());
         l.push(match s.state() {
@@ -118,10 +117,6 @@ fn status(cfg: &Config) -> String {
             None => format!("  {name} is connecting to {page}"),
         });
     }
-    if cfg.servers().iter().any(|s| s.login_opens != Some(true)) {
-        l.push("To add a browser: deskstream pair".into());
-    }
-    l.push("To stop: deskstream stop".into());
     l.join("\n")
 }
 
@@ -202,16 +197,23 @@ pub async fn asked_to_stop(_dir: &Path) {
     std::future::pending::<()>().await
 }
 
-/// `deskstream stop`
+/// `deskstream share stop`
 pub async fn end(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!("this computer is on no server yet. Run: deskstream join SERVER");
+    }
     let cfg = config::load(path)?;
     let service = service::stop(path)?;
     let other = stop(&cfg.dir).await?;
-    println!("{}", match (service, other) {
-        (true, _) => "Stopped. It does not start at login any more, until you run `deskstream` again.",
-        (_, true) => "Stopped.",
-        _ => "This screen is not being shared.",
-    });
+    println!("{}", if service || other { "Stopped." } else { "This screen is not being shared." });
+    Ok(())
+}
+
+/// Applies a change of the config, if this screen is being shared.
+pub async fn refresh(path: &Path) -> Result<()> {
+    if config::lock(&config::load(path)?.dir)?.is_none() {
+        start(path, None).await?;
+    }
     Ok(())
 }
 
@@ -219,7 +221,7 @@ pub async fn end(path: &Path) -> Result<()> {
 #[cfg(target_os = "linux")]
 mod service {
     use super::*;
-    use std::process::{Command, Output, Stdio};
+    use std::process::Output;
 
     const UNIT: &str = "deskstream.service";
 
@@ -240,35 +242,8 @@ mod service {
     }
 
     /// The unit knows only the usual config file.
-    fn possible(path: &Path) -> bool {
+    pub fn possible(path: &Path) -> bool {
         std::path::absolute(path).ok() == std::path::absolute(config::default_path()).ok() && ok(&["show-environment"])
-    }
-
-    /// Asked once.
-    pub fn wanted(path: &Path, cfg: &Config) -> Result<bool> {
-        if !possible(path) {
-            return Ok(false);
-        }
-        let file = cfg.dir.join("at-login");
-        if let Ok(t) = std::fs::read_to_string(&file) {
-            return Ok(t.trim() == "yes");
-        }
-        if ok(&["is-enabled", UNIT]) {
-            return Ok(true);
-        }
-        if !stdin().is_terminal() {
-            return Ok(false);
-        }
-        let yes = loop {
-            match line("Share this screen after every login? [Y/n] ")?.map(|a| a.to_lowercase()).as_deref() {
-                Some("" | "y" | "yes") => break true,
-                Some("n" | "no") => break false,
-                Some(_) => {}
-                None => return Ok(false),
-            }
-        };
-        config::write_private(&file, if yes { b"yes" } else { b"no" })?;
-        Ok(yes)
     }
 
     pub fn start() -> Result<()> {
@@ -302,8 +277,8 @@ mod service {
 mod service {
     use super::*;
 
-    pub fn wanted(_: &Path, _: &Config) -> Result<bool> {
-        Ok(false)
+    pub fn possible(_: &Path) -> bool {
+        false
     }
     pub fn start() -> Result<()> {
         Ok(())

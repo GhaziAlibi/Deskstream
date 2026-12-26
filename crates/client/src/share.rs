@@ -950,7 +950,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let mut only = loop {
         match config::lock(&cfg.dir)? {
             Some(l) => break l,
-            None if Instant::now() > until => bail!("this screen is already being shared; to stop that: deskstream stop"),
+            None if Instant::now() > until => bail!("this screen is already being shared; to stop that: deskstream share stop"),
             None => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     };
@@ -1127,7 +1127,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
     l.server.save(&name, url.as_deref())?;
     eprintln!("sharing as {name} through {}", l.server.page());
     if login_opens && l.server.login_opens.is_none() {
-        eprintln!("browsers that log in there still have to be paired; run `deskstream` to change that");
+        eprintln!("browsers that log in there still have to be paired; to change that: deskstream join {}", l.server.page());
     }
     let need = packet::VIDEO_HEADER + fec::SHARD;
     if c.session.max_datagram_size() < need {

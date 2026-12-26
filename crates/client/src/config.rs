@@ -212,7 +212,7 @@ pub fn default_path() -> PathBuf {
 
 pub fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read {}; run `deskstream` first", path.display()))?;
+        .with_context(|| format!("cannot read {}; run `deskstream join SERVER` first", path.display()))?;
     let mut c: Config = toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
     c.dir = std::path::absolute(path)?.parent().context("bad config path")?.into();
     let s = &c.share;
@@ -300,7 +300,7 @@ fn rewrite(path: &Path, at: usize, url: &str, key: Option<&str>, login_opens: Op
 /// Takes one relay out of the config. When it was the first, the next one moves up.
 pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
     let cfg = load(path)?;
-    let gone = cfg.find(url).with_context(|| format!("{url} is not in {}; see `deskstream servers`", path.display()))?;
+    let gone = cfg.find(url).with_context(|| format!("{url} is not in {}; see `deskstream list`", path.display()))?;
     let url = &gone.url;
     let all = cfg.servers();
     if all.len() == 1 {
