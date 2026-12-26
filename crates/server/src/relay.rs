@@ -236,6 +236,8 @@ where
     }
 
     let logged_in = relay.login.as_ref().is_none_or(|l| a.login.as_deref().is_some_and(|t| l.accepts(t)));
+    // Never without a login, see `config::load`.
+    let login_opens = relay.cfg.login_opens && logged_in;
     // Machines have no login; "viewer" is also open to those who have a link.
     let needs = match a.role.as_str() {
         "find" | "list" => true,
@@ -253,7 +255,7 @@ where
             let r = match relay.store.redeem(a.code.as_deref().unwrap_or(""), &key_text) {
                 Ok(name) => {
                     eprintln!("{name}: enrolled, key {}", e2e::fingerprint(&key));
-                    AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), ..Default::default() }
+                    AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() }
                 }
                 Err(e) => refuse(e.to_string()),
             };
@@ -264,7 +266,7 @@ where
             let r = match relay.store.join(a.host.as_deref().unwrap_or(""), &key_text) {
                 Ok(name) => {
                     eprintln!("{name}: joined, key {}", e2e::fingerprint(&key));
-                    AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), ..Default::default() }
+                    AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() }
                 }
                 Err(e) => refuse(e.to_string()),
             };
@@ -288,14 +290,14 @@ where
         "list" => {
             let online = relay.hosts.lock().unwrap().keys().cloned().collect::<Vec<_>>();
             let hosts = relay.store.all()?.into_iter()
-                .filter(|(_, d)| d.viewers.contains(&key_text))
+                .filter(|(_, d)| d.viewers.contains(&key_text) || login_opens && d.login_opens)
                 .map(|(name, d)| HostEntry { online: online.contains(&name), key: d.key, name })
                 .collect();
             frame::write_json(&mut p.w, &AuthResult { ok: true, hosts, ..Default::default() }).await?;
             p.w.shutdown().await?;
         }
         "test" => {
-            if !relay.store.knows(&key_text) {
+            if !relay.store.knows(&key_text) && !login_opens {
                 frame::write_json(&mut p.w, &refuse("Only enrolled machines and paired browsers can run a test.")).await?;
                 p.w.shutdown().await?;
                 return Ok(());
@@ -339,14 +341,15 @@ where
                 return Ok(());
             };
             drop(guard);
-            let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), ..Default::default() };
+            let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() };
             frame::write_json(&mut p.w, &ok).await?;
             host(relay, name, key_text, p).await?;
         }
         "viewer" => {
             let wanted = a.host.unwrap_or_default();
             let h = relay.hosts.lock().unwrap().get(&wanted).cloned();
-            let known = relay.store.may_view(&wanted, &key_text);
+            let by_login = login_opens && relay.store.login_opens(&wanted);
+            let known = by_login || relay.store.may_view(&wanted, &key_text);
             let paired = a.pair.is_some_and(|id| {
                 h.as_ref().is_some_and(|h| h.offers.lock().unwrap().get(&id).is_some_and(|o| o.until > Instant::now()))
             });
@@ -377,7 +380,7 @@ where
             }
             frame::write_json(&mut p.w, &AuthResult { ok: true, ..Default::default() }).await?;
             drop(guard);
-            let r = viewer(relay.clone(), h.unwrap(), p).await;
+            let r = viewer(relay.clone(), h.unwrap(), by_login, p).await;
             // Counts from the end of the visit. Not there any more if the machine sent them away.
             if let Some(until) = relay.passes.lock().unwrap().get_mut(&pass) {
                 *until = Instant::now() + PASS_TIME;
@@ -535,6 +538,7 @@ where
                     relay.passes.lock().unwrap().remove(&(h.name.clone(), key.clone()));
                     relay.store.grant(&h.name, &key, false)?;
                 }
+                HostCmd::Login { opens } => relay.store.set_login_opens(&h.name, opens)?,
                 HostCmd::Active { viewer } => {
                     if let Some(v) = h.viewers.read().unwrap().get(&viewer) {
                         v.active.store(true, Relaxed);
@@ -572,14 +576,14 @@ where
     res
 }
 
-async fn viewer<R, W>(relay: Arc<Relay>, h: Arc<Host>, mut p: Peer<R, W>) -> Result<()>
+async fn viewer<R, W>(relay: Arc<Relay>, h: Arc<Host>, login: bool, mut p: Peer<R, W>) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let id = relay.next_viewer.fetch_add(1, Relaxed);
     let Side { r: mut hr, w: mut hw, _over } = relay.open(&h).await?;
-    frame::write_json(&mut hw, &ViewerOpen { viewer: id }).await?;
+    frame::write_json(&mut hw, &ViewerOpen { viewer: id, login }).await?;
     let v = Arc::new(Viewer { active: AtomicBool::new(false), link: p.link, close: Notify::new() });
     h.viewers.write().unwrap().insert(id, v.clone());
     eprintln!("{}: viewer {id} connected", h.name);

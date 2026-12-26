@@ -12,3 +12,6 @@ max_mbps_per_session = 80
 #   [login]
 #   user = "me"
 #   password = "pbkdf2-sha256:600000:..."
+
+# To let every browser that logs in open the computers here, without pairing, put this above [login]:
+#   login_opens = true

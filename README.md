@@ -22,10 +22,12 @@ It asks for your password once, installs itself, and runs now and after every re
 **On each computer to share**, within 10 minutes:
 
 ```sh
-deskstream join SERVER_IP
+deskstream
 ```
 
-It prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. Next time, the same command starts sharing again, at any time.
+It asks for the address of the server the first time (`SERVER_IP` is enough), and on Linux whether to start at every login. After that, the same command shares again, or says how things are if it already does. It also takes over from a running copy after an update or a change to the config. `deskstream stop` ends it.
+
+Then it prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
 
 After those 10 minutes no new computer can join until you run `deskstream-server allow`, which does not interrupt anyone.
 
@@ -82,7 +84,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** `systemctl --user enable --now deskstream` with the AUR packages, or `deploy/deskstream.service` on other Linux systems. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
+**Start sharing at login:** on Linux, `deskstream` asks and sets up a systemd user service. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
 ## Two ways to host it on a VPS
 
@@ -149,15 +151,29 @@ Then, on the server, `sudo systemctl restart deskstream-server`. With the Docker
 - Computers that share need no login.
 - Behind Cloudflare Access, people pass that first and then this one. Leave `[login]` out to have only Access.
 
+### Login instead of pairing
+
+With this line in `server.toml`, above `[login]`, every browser that logs in sees all computers on the server and can open them, without pairing:
+
+```toml
+login_opens = true
+```
+
+With Docker Compose, set `LOGIN_OPENS=true` in `deploy/.env`.
+
+- Each computer has to agree. Joining such a server counts as that. A computer that joined before is asked the next time you run `deskstream` in a terminal. The answer is `login_opens` in its config, and with `false` it still wants pairing.
+- The login then protects your computers as well as the page: whoever has the password, or controls the server, can see and use every computer that agreed. A [PIN](#pin) on the computer helps against a stolen password. It helps less against somebody who controls the server, as they could change the page and read the PIN as you type it.
+- `deskstream unpair` does not keep a browser out that can log in. Change the password for that.
+
 ## PIN
 
-A paired browser is enough to control the machine. To ask for a PIN as well, on every visit:
+A paired browser is enough to control the machine, and so is the login with `login_opens`. To ask for a PIN as well, on every visit:
 
 ```sh
 deskstream pin              # deskstream pin --remove to stop
 ```
 
-The machine checks it, not the relay. After 10 wrong tries in a row, that browser is no longer paired. A page that loses its connection can return within 5 minutes without the PIN. Guests are not asked.
+The machine checks it, not the relay. After 10 wrong tries in a row, that browser is no longer paired. Browsers that only logged in share 10 tries among them. After that, none of them gets in until you set the PIN again with `deskstream pin`. A page that loses its connection can return within 5 minutes without the PIN. Guests are not asked.
 
 ## Config
 
@@ -196,17 +212,17 @@ deskstream servers          # list them
 deskstream leave ADDRESS    # remove one
 ```
 
-After `join` or `leave`, restart `deskstream share` if it was running. The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
+After `leave`, run `deskstream` again if it was running. The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
 
 ### Finding the best settings
 
-`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Stop `share` while it runs, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
+`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Run `deskstream stop` first, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
 
 On the device you watch from, "Test this connection" on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
 
 ### Several displays
 
-With more than one, the viewer has a menu to switch between them, which changes the picture for everyone watching. On Wayland, select every display you want to use if the permission dialog asks. Restart `deskstream share` after connecting another one.
+With more than one, the viewer has a menu to switch between them, which changes the picture for everyone watching. On Wayland, select every display you want to use if the permission dialog asks. After connecting another one, run `deskstream stop` and then `deskstream`.
 
 ### Files
 
@@ -224,7 +240,7 @@ After a lost connection, recording goes on in a new file.
 
 ### Microphone
 
-With `microphone = true`, the viewer has a **Microphone** button, and apps on the machine can choose "Deskstream microphone". It is there for as long as `deskstream share` runs, and silent unless somebody speaks. One viewer speaks at a time: whoever turns theirs on last. It goes off when the viewer leaves or loses the connection. Guests cannot speak, and your own voice is not in recordings.
+With `microphone = true`, the viewer has a **Microphone** button, and apps on the machine can choose "Deskstream microphone". It is there for as long as the screen is shared, and silent unless somebody speaks. One viewer speaks at a time: whoever turns theirs on last. It goes off when the viewer leaves or loses the connection. Guests cannot speak, and your own voice is not in recordings.
 
 On Windows, apps only see microphones that a driver provides. Install a virtual cable such as VB-CABLE, and choose its "CABLE Output" as the microphone in the app. `microphone_device` is for cables with another name.
 
@@ -234,7 +250,7 @@ In the sidebar, **Share** lets other people watch and gives you a link for one g
 
 A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
 
-Other commands: `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
+Other commands, all listed by `deskstream help`: `deskstream share` shares in the terminal and asks nothing; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
 
 `DESKSTREAM_DEBUG=1` logs frame counts and what viewers report. `DESKSTREAM_FFMPEG_LOG=1` shows FFmpeg's messages.
 
@@ -257,7 +273,7 @@ Other commands: `deskstream bench` measures capture and encoding of the real scr
 - Guests are limited by the machine, not by the page: it ignores their input, voice, clipboard and commands, and refuses them files. Nothing can stop a guest from recording what they see.
 - With a PIN, a stolen browser or pairing code is not enough. The PIN is stored only as a salted hash, on the machine.
 - The relay checks the login on every connection of a browser, not only for the page. The password is stored only as a salted hash.
-- The machine checks every viewer itself. A compromised relay cannot let one in.
+- The machine checks every viewer itself. A compromised relay cannot let one in, unless the machine agreed to `login_opens`. Then it trusts the relay's word that a browser has logged in, and the browser takes the machine's key from the relay the first time.
 - One limit: the browser gets its page from the relay, so a compromised relay could serve a page that leaks what you see and the PIN you type. Behind Cloudflare, the same goes for Cloudflare.
 
 ## Tests
@@ -271,6 +287,7 @@ node tests/e2e.mjs                                      # relay, client and Chro
 node tests/servers.mjs                                  # one machine at two relays
 node tests/proxy.mjs                                    # a computer that shares through an HTTP proxy
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
+node tests/start.mjs                                    # plain `deskstream`, and login instead of pairing
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps

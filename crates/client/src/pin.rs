@@ -45,7 +45,8 @@ pub fn set(dir: &Path, pin: &str) -> Result<()> {
     let salt = wire::random::<16>();
     let mut hash = [0; 32];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, pin.as_bytes(), &mut hash);
-    write_private(&file(dir), format!("{} {}", wire::b64(&salt), wire::b64(&hash)).as_bytes())
+    write_private(&file(dir), format!("{} {}", wire::b64(&salt), wire::b64(&hash)).as_bytes())?;
+    crate::trust::Trust::new(dir).reset_login_tries()
 }
 
 /// Not shown while typing, as somebody may be watching this very screen.
@@ -64,7 +65,7 @@ pub fn prompt(what: &str) -> Result<String> {
 
 pub fn ask(dir: &Path) -> Result<()> {
     set(dir, &prompt("New PIN, at least 6 characters")?)?;
-    println!("Saved. Paired browsers must enter it on their next visit. Guests are not asked.");
+    println!("Saved. Browsers must enter it on their next visit. Guests are not asked.");
     Ok(())
 }
 
@@ -73,7 +74,7 @@ pub fn remove(dir: &Path) -> Result<()> {
         bail!("no PIN is set");
     }
     std::fs::remove_file(file(dir)).context("cannot remove the PIN")?;
-    println!("Removed. A paired browser is enough again.");
+    println!("Removed. Browsers get in without one again.");
     Ok(())
 }
 

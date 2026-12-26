@@ -9,6 +9,7 @@ pub struct Config {
     pub server: String,
     /// Public key hash of a relay with a self-signed certificate.
     pub server_key: Option<String>,
+    login_opens: Option<bool>,
     #[serde(default = "key_file")]
     pub key_file: PathBuf,
     /// More relays to be reached through, at the same time.
@@ -26,6 +27,7 @@ pub struct Config {
 struct Also {
     server: String,
     server_key: Option<String>,
+    login_opens: Option<bool>,
 }
 
 /// One relay, and what this machine keeps for it.
@@ -33,8 +35,19 @@ struct Also {
 pub struct Server {
     pub url: String,
     pub key: Option<String>,
+    /// Whether browsers that have logged in to its page may open this machine without pairing.
+    /// `None`: it was not decided yet.
+    pub login_opens: Option<bool>,
     dir: PathBuf,
     key_file: PathBuf,
+}
+
+/// How a relay is written in the config.
+fn lines(url: &str, key: Option<&str>, login_opens: Option<bool>) -> Vec<String> {
+    let mut l = vec![format!("server = {url:?}")];
+    l.extend(key.map(|k| format!("server_key = {k:?}")));
+    l.extend(login_opens.map(|on| format!("login_opens = {on}")));
+    l
 }
 
 /// The same relay may be written with or without a slash at the end.
@@ -44,7 +57,7 @@ fn plain(url: &str) -> String {
 
 impl Server {
     fn first(dir: &Path, url: &str, key: Option<String>, key_file: &Path) -> Self {
-        Self { url: url.into(), key, dir: dir.into(), key_file: dir.join(key_file) }
+        Self { url: url.into(), key, login_opens: None, dir: dir.into(), key_file: dir.join(key_file) }
     }
 
     /// Any further one has its own folder, and there its own key: with the same key everywhere, one
@@ -89,6 +102,21 @@ impl Server {
             None if file.exists() => Ok(std::fs::remove_file(&file)?),
             None => Ok(()),
         }
+    }
+
+    /// Notes for other commands whether this machine is online there, or why not.
+    pub fn set_state(&self, problem: Option<&str>) {
+        let _ = write_private(&self.dir.join("state"), problem.unwrap_or("online").as_bytes());
+    }
+
+    pub fn forget_state(&self) {
+        let _ = std::fs::remove_file(self.dir.join("state"));
+    }
+
+    /// `None`: it has not connected yet. Only means something while this machine is shared.
+    pub fn state(&self) -> Option<Result<(), String>> {
+        let s = std::fs::read_to_string(self.dir.join("state")).ok()?;
+        Some(if s == "online" { Ok(()) } else { Err(s) })
     }
 
     /// Whether people know it by a name, and not only by an IP address.
@@ -184,7 +212,7 @@ pub fn default_path() -> PathBuf {
 
 pub fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read {}; run `deskstream enroll` first", path.display()))?;
+        .with_context(|| format!("cannot read {}; run `deskstream` first", path.display()))?;
     let mut c: Config = toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
     c.dir = std::path::absolute(path)?.parent().context("bad config path")?.into();
     let s = &c.share;
@@ -199,10 +227,14 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(c)
 }
 
+pub fn lock_file(dir: &Path) -> PathBuf {
+    dir.join("running.lock")
+}
+
 /// Held by the program that shares. Two would each let somebody in, so there is only one.
 /// `None`: another one runs.
 pub fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
-    let path = dir.join("running.lock");
+    let path = lock_file(dir);
     let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)
         .with_context(|| format!("cannot write {}", path.display()))?;
     match f.try_lock() {
@@ -214,8 +246,13 @@ pub fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
 
 /// Adds a relay at the end, and leaves everything else as it was.
 pub fn add_server(text: &str, url: &str, key: Option<&str>) -> String {
-    let key = key.map(|k| format!("server_key = {k:?}\n")).unwrap_or_default();
-    format!("{}\n\n[[also]]\nserver = {url:?}\n{key}", text.trim_end())
+    format!("{}\n\n[[also]]\n{}\n", text.trim_end(), lines(url, key, None).join("\n"))
+}
+
+/// Decides whether browsers that have logged in to this relay's page may open this machine.
+pub fn set_login_opens(path: &Path, server: &Server, on: bool) -> Result<()> {
+    let at = load(path)?.servers().iter().position(|s| s.is(&server.url)).with_context(|| format!("{} is not in {}", server.url, path.display()))?;
+    rewrite(path, at, &server.url, server.key.as_deref(), Some(on))
 }
 
 /// Changes the address of a relay, and keeps the key and name this machine has there, so that the
@@ -223,6 +260,16 @@ pub fn add_server(text: &str, url: &str, key: Option<&str>) -> String {
 pub fn readdress(path: &Path, old: &Server, url: &str, key: Option<&str>) -> Result<()> {
     let cfg = load(path)?;
     let at = cfg.servers().iter().position(|s| s.is(&old.url)).with_context(|| format!("{} is not in {}", old.url, path.display()))?;
+    rewrite(path, at, url, key, old.login_opens)?;
+    if at > 0 {
+        old.move_to(&Server::further(&cfg.dir, url, None))?;
+    }
+    Ok(())
+}
+
+/// What the config says about relay number `at`, and nothing else in it.
+fn rewrite(path: &Path, at: usize, url: &str, key: Option<&str>, login_opens: Option<bool>) -> Result<()> {
+    let cfg = load(path)?;
     let text = std::fs::read_to_string(path)?;
     let (mut block, mut keep) = (0, vec![]);
     let mut inside = at == 0;
@@ -233,24 +280,18 @@ pub fn readdress(path: &Path, old: &Server, url: &str, key: Option<&str>) -> Res
             inside = also && block == at;
         }
         match l.split('=').next().map(str::trim) {
-            Some("server") if inside => {
-                keep.push(format!("server = {url:?}"));
-                keep.extend(key.map(|k| format!("server_key = {k:?}")));
-            }
-            Some("server_key") if inside => {}
+            Some("server") if inside => keep.extend(lines(url, key, login_opens)),
+            Some("server_key" | "login_opens") if inside => {}
             _ => keep.push(l.to_string()),
         }
     }
     let new = keep.join("\n") + "\n";
     // The file may be written in a way this does not understand.
-    let list = |c: Config| c.servers().iter().map(|s| (plain(&s.url), s.key.clone())).collect::<Vec<_>>();
-    let mut want = list(cfg.clone());
-    want[at] = (plain(url), key.map(Into::into));
+    let list = |c: Config| c.servers().iter().map(|s| (plain(&s.url), s.key.clone(), s.login_opens)).collect::<Vec<_>>();
+    let mut want = list(cfg);
+    let old = std::mem::replace(&mut want[at], (plain(url), key.map(Into::into), login_opens)).0;
     if toml::from_str::<Config>(&new).map(list).unwrap_or_default() != want {
-        bail!("cannot edit {}; change {} to {url} by hand", path.display(), old.url);
-    }
-    if at > 0 {
-        old.move_to(&Server::further(&cfg.dir, url, None))?;
+        bail!("cannot edit {}; write this there by hand for {old}:\n\n{}", path.display(), lines(url, key, login_opens).join("\n"));
     }
     std::fs::write(path, new)?;
     Ok(())
@@ -269,13 +310,13 @@ pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
     // The block to delete: that of the relay itself, or of the one that moves up.
     let block = if first { &all[1] } else { &gone };
     let text = std::fs::read_to_string(path)?;
-    let lines: Vec<&str> = text.lines().collect();
+    let all_lines: Vec<&str> = text.lines().collect();
     let header = |l: &str| l.trim_start().starts_with('[');
     let mut keep: Vec<String> = vec![];
     let mut i = 0;
-    while i < lines.len() {
-        let end = (i + 1..lines.len()).find(|&j| header(lines[j])).unwrap_or(lines.len());
-        let part = &lines[i..end];
+    while i < all_lines.len() {
+        let end = (i + 1..all_lines.len()).find(|&j| header(all_lines[j])).unwrap_or(all_lines.len());
+        let part = &all_lines[i..end];
         #[derive(Deserialize)]
         struct Block {
             also: Vec<Also>,
@@ -284,11 +325,8 @@ pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
         if i == 0 && first && !header(part[0]) {
             for l in part {
                 match l.split('=').next().map(str::trim) {
-                    Some("server") => {
-                        keep.push(format!("server = {:?}", block.url));
-                        keep.extend(block.key.as_ref().map(|k| format!("server_key = {k:?}")));
-                    }
-                    Some("server_key") => {}
+                    Some("server") => keep.extend(lines(&block.url, block.key.as_deref(), block.login_opens)),
+                    Some("server_key" | "login_opens") => {}
                     _ => keep.push(l.to_string()),
                 }
             }
@@ -299,8 +337,9 @@ pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
     }
     let new = keep.join("\n").trim_end().to_string() + "\n";
     // The file may be written in a way this does not understand.
-    let left: Vec<_> = toml::from_str::<Config>(&new).map(|c| c.servers()).unwrap_or_default().iter().map(|s| (plain(&s.url), s.key.clone())).collect();
-    let want: Vec<_> = all.iter().filter(|s| !s.is(url)).map(|s| (plain(&s.url), s.key.clone())).collect();
+    let list = |s: &Server| (plain(&s.url), s.key.clone(), s.login_opens);
+    let left: Vec<_> = toml::from_str::<Config>(&new).map(|c| c.servers()).unwrap_or_default().iter().map(list).collect();
+    let want: Vec<_> = all.iter().filter(|s| !s.is(url)).map(list).collect();
     if left != want {
         bail!("cannot edit {}; take {} out by hand", path.display(), gone.url);
     }
@@ -351,8 +390,8 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
 impl Config {
     /// All relays, the first one first.
     pub fn servers(&self) -> Vec<Server> {
-        let first = Server::first(&self.dir, &self.server, self.server_key.clone(), &self.key_file);
-        let more = self.also.iter().map(|a| Server::further(&self.dir, &a.server, a.server_key.clone()));
+        let first = Server { login_opens: self.login_opens, ..Server::first(&self.dir, &self.server, self.server_key.clone(), &self.key_file) };
+        let more = self.also.iter().map(|a| Server { login_opens: a.login_opens, ..Server::further(&self.dir, &a.server, a.server_key.clone()) });
         std::iter::once(first).chain(more).collect()
     }
     /// By the address this machine uses, or else by that of the page.
@@ -405,10 +444,10 @@ fn identity(path: &Path, create: bool) -> Result<Identity> {
 }
 
 pub fn template(url: &str, pin: Option<&str>) -> String {
-    let pin = pin.map(|p| format!("server_key = {p:?}\n")).unwrap_or_default();
+    let server = lines(url, pin, None).join("\n");
     format!(
-        r#"server = {url:?}
-{pin}
+        r#"{server}
+
 [share]
 enabled = false         # nothing is shared until this is true
 allow_input = false     # let viewers use the mouse and keyboard
@@ -515,6 +554,32 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir.join("servers"));
             let _ = std::fs::remove_file(dir.join("page"));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_login_opens_only_where_that_was_decided() {
+        let dir = folder();
+        let path = dir.join("client.toml");
+        let (a, b, page) = ("https://a.example", "https://1.2.3.4:8443", "https://b.example");
+        let text = template(a, None).replace("fps = 120", "fps = 90   # mine");
+        std::fs::write(&path, add_server(&text, b, Some("kb"))).unwrap();
+        let said = || load(&path).unwrap().servers().iter().map(|s| s.login_opens).collect::<Vec<_>>();
+        let at = |url| load(&path).unwrap().find(url).unwrap();
+        assert_eq!(said(), [None, None]);
+        set_login_opens(&path, &at(b), true).unwrap();
+        assert_eq!((said(), at(b).key.as_deref()), (vec![None, Some(true)], Some("kb")));
+        set_login_opens(&path, &at(a), false).unwrap();
+        set_login_opens(&path, &at(a), false).unwrap();
+        assert_eq!(said(), [Some(false), Some(true)]);
+        at(b).identity(true).unwrap();
+        readdress(&path, &at(b), page, None).unwrap();
+        assert_eq!((said(), at(page).key), (vec![Some(false), Some(true)], None));
+        // The one that moves up brings its own answer along.
+        at(a).identity(true).unwrap();
+        remove_server(&path, a).unwrap();
+        assert_eq!((said(), at(page).url.as_str(), load(&path).unwrap().share.fps), (vec![Some(true)], page, 90));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# mine"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

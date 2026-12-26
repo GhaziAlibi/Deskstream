@@ -250,7 +250,7 @@ pub async fn run(cfg: Config, path: &Path, apply: bool) -> Result<()> {
         let text = std::fs::read_to_string(path)?;
         std::fs::write(path, config::set_share(&text, &values))?;
         config::load(path)?;
-        println!("\nSaved to {}. Restart `deskstream share` to use them.", path.display());
+        println!("\nSaved to {}. Run `deskstream` to use them.", path.display());
     } else {
         println!("\nTo save them: deskstream tune --apply");
     }

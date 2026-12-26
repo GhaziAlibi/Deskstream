@@ -30,6 +30,12 @@ const visit = {
   set(m) { try { m ? sessionStorage.visit = JSON.stringify(m) : sessionStorage.removeItem('visit'); } catch {} },
 };
 
+// Machines that this browser may open because it has logged in, by name. The relay lists them. Once
+// open, a machine is remembered with its key, so that no other can take its place unnoticed.
+const offered = new Map();
+/** The machine to open as soon as the relay has listed it. */
+let wanted = null;
+
 // What stands for the PIN of a machine when this page connects again. Gone when the page is closed.
 const unlocked = new Map();
 
@@ -51,13 +57,14 @@ $('back').onclick = home;
 
 async function start() {
   clearTimeout(again);
+  wanted = null;
   const [kind, value] = location.hash.slice(1).split('=');
   if (!base) {
     if (!self.isSecureContext || !crypto.subtle) return status('Open this page over HTTPS.');
     status('Loading');
     try {
       const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked };
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens };
     } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
   }
   if (kind === 'pair') {
@@ -69,9 +76,14 @@ async function start() {
   }
   if (kind === 'view') {
     const name = decodeURIComponent(value);
-    const m = visit.get(name) ?? await store.machine(name);
+    const m = visit.get(name) ?? await store.machine(name) ?? offered.get(name);
     // Also without a login: the relay lets those return who came with a link.
     if (m) return open(m);
+    if (!base.locked && base.loginOpens) {
+      wanted = name;
+      status(`Looking for ${name}`);
+      return send('list', base);
+    }
     if (!base.locked) return status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
   }
   if (base.locked) return askLogin();
@@ -113,34 +125,50 @@ $('logout').onclick = async () => {
 async function showHome() {
   const all = await store.machines();
   $('fp').textContent = await fingerprint(await publicKey(base.identity));
-  $('empty').hidden = all.length > 0;
-  const rows = all.map((m) => {
-    const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');
-    const name = document.createElement('strong'), state = document.createElement('span');
-    name.textContent = m.name;
-    state.textContent = 'checking';
-    go.className = 'machine';
-    go.append(name, state);
-    go.onclick = () => { location.hash = `view=${encodeURIComponent(m.name)}`; };
-    forget.className = 'quiet';
-    forget.textContent = 'Forget';
-    forget.setAttribute('aria-label', `Forget ${m.name}`);
-    forget.onclick = async () => {
-      if (forget.dataset.sure) { await store.forgetMachine(m.name); showHome(); }
-      else { forget.dataset.sure = 1; forget.textContent = 'Forget it?'; }
-    };
-    li.append(go, forget);
-    li.state = state;
-    li.name = m.name;
-    return li;
-  });
-  $('machines').replaceChildren(...rows);
-  $('test').hidden = !all.length;
+  $('machines').replaceChildren(...all.map(machineRow));
+  counted();
+  $('pair-show').hidden = !base.loginOpens;
+  $('pair').hidden = base.loginOpens;
   $('logout').hidden = !base.ticket;
   recording.list();
   show('home');
-  if (all.length) send('list', base);
+  if (all.length || base.loginOpens) send('list', base);
 }
+
+function machineRow(m) {
+  const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');
+  const name = document.createElement('strong'), state = document.createElement('span');
+  name.textContent = m.name;
+  state.textContent = 'checking';
+  go.className = 'machine';
+  go.append(name, state);
+  go.onclick = () => { location.hash = `view=${encodeURIComponent(m.name)}`; };
+  forget.className = 'quiet';
+  forget.textContent = 'Forget';
+  forget.setAttribute('aria-label', `Forget ${m.name}`);
+  forget.onclick = async () => {
+    if (forget.dataset.sure) { await store.forgetMachine(m.name); showHome(); }
+    else { forget.dataset.sure = 1; forget.textContent = 'Forget it?'; }
+  };
+  li.append(go, forget);
+  Object.assign(li, { state, forget, name: m.name, hostKey: m.hostKey });
+  return li;
+}
+
+/** What the first page says and offers, depending on whether there are machines. */
+function counted() {
+  const none = !$('machines').children.length;
+  $('empty').hidden = !none;
+  $('empty').textContent = base.loginOpens ? 'None yet. Run "deskstream" on the machine you want to see. It appears here once it has joined this server.'
+    : 'None yet. On the machine you want to see, run "deskstream pair" and type the code it prints below.';
+  $('test').hidden = none;
+}
+
+$('pair-show').onclick = () => {
+  $('pair-show').hidden = true;
+  $('pair').hidden = false;
+  $('code').focus();
+};
 
 $('pair').onsubmit = (e) => {
   e.preventDefault();
@@ -193,10 +221,27 @@ async function onTested({ link, error }) {
 }
 
 function onList({ hosts, error }) {
+  if (hosts && base?.loginOpens) {
+    offered.clear();
+    for (const h of hosts) offered.set(h.name, { name: h.name, hostKey: h.key });
+  }
+  if (wanted) {
+    const name = wanted, m = offered.get(name);
+    wanted = null;
+    if (m && !error) return open(m);
+    return status(error ? 'The relay cannot be reached.' : `${name} is not here`, error ?? 'No machine with this name lets this browser in. Run "deskstream" on it.', start);
+  }
+  if (base?.loginOpens && !$('home').hidden) {
+    const have = new Set([...$('machines').children].map((li) => li.name));
+    for (const m of offered.values()) if (!have.has(m.name)) $('machines').append(machineRow(m));
+    counted();
+  }
   for (const li of $('machines').children) {
-    const h = hosts?.find((x) => x.name === li.name);
-    li.state.textContent = error ? 'relay unreachable' : h?.online ? 'online' : 'offline';
-    li.state.dataset.on = h?.online ? 1 : '';
+    const h = hosts?.find((x) => x.name === li.name), other = h && h.key !== li.hostKey;
+    li.state.textContent = error ? 'relay unreachable' : other ? 'is another machine now; forget it to see the new one' : h?.online ? 'online' : 'offline';
+    li.state.dataset.on = h?.online && !other ? 1 : '';
+    // It would only come back.
+    li.forget.hidden = offered.has(li.name) && !other;
   }
 }
 
@@ -244,8 +289,11 @@ async function startSound() {
 
 /** Remembers a machine that has just accepted a code or link. False when the visit is over meanwhile. */
 async function paired(guest) {
-  if (!view.secret) return true;
   const v = view, m = { name: v.m.name, hostKey: v.m.hostKey };
+  if (!v.secret) {
+    if (!guest && offered.has(m.name) && !await store.machine(m.name)) await store.saveMachine(m);
+    return view === v;
+  }
   v.secret = null;
   if (guest) visit.set(m); else { visit.set(null); await store.saveMachine(m); }
   if (view !== v) return false;
@@ -258,7 +306,7 @@ function askPin({ left, wrong }) {
   $('pin').value = '';
   $('pin').setAttribute('aria-invalid', wrong);
   $('pin-send').disabled = false;
-  $('pin-error').textContent = wrong ? `This PIN is wrong. ${left === 1 ? 'After one more wrong try' : `After ${left} more wrong tries`}, this browser is no longer paired.` : '';
+  $('pin-error').textContent = wrong ? `This PIN is wrong. ${left === 1 ? 'After one more wrong try' : `After ${left} more wrong tries`}, this browser is shut out.` : '';
   show('unlock');
   $('pin').focus();
 }

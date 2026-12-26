@@ -18,6 +18,9 @@ pub struct Device {
     /// Keys allowed to open this machine. The machine itself decides and checks again.
     #[serde(default)]
     pub viewers: Vec<String>,
+    /// It lets in browsers that have logged in to the page. The machine itself checks this too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_opens: bool,
 }
 
 type Devices = BTreeMap<String, Device>;
@@ -114,7 +117,7 @@ impl Store {
         }
         self.edit(|d| {
             // A new key means a reinstalled machine: old pairings no longer apply.
-            d.insert(name.into(), Device { key: key.into(), viewers: vec![] });
+            d.insert(name.into(), Device { key: key.into(), ..Default::default() });
         })?;
         Ok(name.into())
     }
@@ -142,7 +145,7 @@ impl Store {
         let base = if valid_name(wanted) { &wanted[..wanted.len().min(28)] } else { "pc" };
         self.edit(|d| {
             let name = (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base}-{n}") }).find(|n| !d.contains_key(n)).unwrap();
-            d.insert(name.clone(), Device { key: key.into(), viewers: vec![] });
+            d.insert(name.clone(), Device { key: key.into(), ..Default::default() });
             name
         })
     }
@@ -158,6 +161,21 @@ impl Store {
 
     pub fn may_view(&self, host: &str, key: &str) -> bool {
         self.all().is_ok_and(|d| d.get(host).is_some_and(|d| d.viewers.iter().any(|k| k == key)))
+    }
+
+    pub fn login_opens(&self, host: &str) -> bool {
+        self.all().is_ok_and(|d| d.get(host).is_some_and(|d| d.login_opens))
+    }
+
+    pub fn set_login_opens(&self, host: &str, on: bool) -> Result<()> {
+        if self.login_opens(host) == on {
+            return Ok(());
+        }
+        self.edit(|d| {
+            if let Some(d) = d.get_mut(host) {
+                d.login_opens = on;
+            }
+        })
     }
 
     pub fn grant(&self, host: &str, key: &str, allowed: bool) -> Result<()> {
@@ -201,6 +219,12 @@ mod tests {
         assert!(s.may_view("desk", "v") && !s.may_view("desk", "w") && !s.may_view("other", "v"));
         s.grant("desk", "v", false).unwrap();
         assert!(!s.may_view("desk", "v"));
+        assert!(!s.login_opens("desk") && !s.login_opens("nobody"));
+        s.set_login_opens("desk", true).unwrap();
+        assert!(s.login_opens("desk") && !s.login_opens("laptop"));
+        let again = s.new_code("desk").unwrap();
+        s.redeem(&again, "k9").unwrap();
+        assert!(!s.login_opens("desk"), "another machine under the same name has not agreed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

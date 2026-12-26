@@ -16,6 +16,7 @@ configs:
     content: |
       domain = "${DOMAIN:?set DOMAIN in deploy/.env}"
       acme_email = "${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}"
+      login_opens = ${LOGIN_OPENS:-false}
       [login]                             # none if both are empty
       user = "${LOGIN_USER:-}"
       password = "${LOGIN_PASSWORD:-}"

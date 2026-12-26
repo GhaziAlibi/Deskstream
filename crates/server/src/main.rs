@@ -117,7 +117,8 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
         None => eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
     }
     if let Some(l) = &relay.cfg.login {
-        eprintln!("browsers have to log in as {}", l.user);
+        let then = if relay.cfg.login_opens { ", and can then open every computer that agrees to it" } else { "" };
+        eprintln!("browsers have to log in as {}{then}", l.user);
     }
     if let Some(pin) = &tls.pin {
         eprintln!("self-signed certificate; clients need server_key = \"{pin}\"");

@@ -9,6 +9,7 @@ mod net;
 mod pin;
 mod rate;
 mod share;
+mod start;
 mod trust;
 mod tune;
 
@@ -17,11 +18,15 @@ use std::time::Duration;
 use wire::msg::AuthResult;
 
 const USAGE: &str = "\
-deskstream [--config FILE] COMMAND
+deskstream                share this screen; asks for your server the first time
+deskstream stop           stop sharing
+deskstream pair [ADDRESS] print a code that lets one more browser open this machine, where logging in
+                          to the server's page is not enough
 
-  join ADDRESS        connect to your server and share this screen
-  share               the same again, later
-  pair [ADDRESS]      print a code that lets one more browser open this machine
+More commands, all with [--config FILE]:
+
+  join ADDRESS        connect to a server, or to one more, and share this screen
+  share               share in this window, and ask nothing
   viewers             list paired browsers
   unpair FINGERPRINT  remove one
   pin [--remove]      set a PIN that paired browsers must enter on every visit
@@ -51,7 +56,9 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let rt = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
     match args[..] {
-        [] | ["help" | "--help" | "-h"] => {
+        [] => rt()?.block_on(start::run(&path)),
+        ["stop"] => rt()?.block_on(start::end(&path)),
+        ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
             Ok(())
         }
@@ -96,6 +103,9 @@ fn main() -> Result<()> {
                 bail!("no paired browser has the fingerprint {fp}");
             }
             println!("Removed. If it is connected, it is cut off within a few seconds.");
+            for s in cfg.servers().iter().filter(|s| s.login_opens == Some(true)) {
+                println!("It can come back by logging in at {}.", s.page());
+            }
             Ok(())
         }
         ["pin"] => pin::ask(&config::load(&path)?.dir),
@@ -137,7 +147,7 @@ fn main() -> Result<()> {
             let at = known(&config::load(&path)?, address)?;
             let page = at.page();
             config::remove_server(&path, &at.url)?;
-            println!("Left {page}. If this screen is being shared, restart `deskstream share`.");
+            println!("Left {page}. If this screen is being shared, run `deskstream` to apply that.");
             Ok(())
         }
         ["view", name] => open_browser(&format!("{}/#view={name}", config::load(&path)?.servers()[0].page())),
@@ -170,6 +180,7 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
     let r: AuthResult = c.auth(&id, "enroll", Some(code)).await?;
     let name = r.name.context("the relay sent no name")?;
     place.save(&name, r.url.as_deref())?;
+    let kept = old.is_some();
     if let Some(old) = old {
         if old.find(url).is_some() && !place.is(url) {
             config::readdress(path, &place, url, pin.as_deref())?;
@@ -177,10 +188,16 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
             std::fs::write(path, config::add_server(&std::fs::read_to_string(path)?, url, pin.as_deref()))?;
             config::load(path)?;
         }
-        println!("Enrolled as {name}. The other settings in {} were kept.", path.display());
     } else {
         std::fs::write(path, config::template(url, pin.as_deref()))?;
-        println!("Enrolled as {name}. Review {} and then run: deskstream share", path.display());
+    }
+    if start::agree(path, url, r.login_opens)? {
+        println!("Every browser that logs in at {} can open this computer, once it is shared.", place.page());
+    }
+    if kept {
+        println!("Enrolled as {name}. The other settings in {} were kept.", path.display());
+    } else {
+        println!("Enrolled as {name}. Review {} and then run: deskstream", path.display());
     }
     Ok(())
 }
@@ -205,7 +222,7 @@ pub fn pair_text(at: &[config::Server], code: &str, secret: &[u8]) -> Result<Str
 fn pair(cfg: &config::Config, at: Vec<config::Server>) -> Result<()> {
     let at: Vec<_> = at.into_iter().filter(|s| s.name().is_some()).collect();
     if at.is_empty() {
-        bail!("start `deskstream share` once before pairing, so that this machine knows its name");
+        bail!("run `deskstream` once before pairing, so that this machine knows its name");
     }
     let t = trust::Trust::new(&cfg.dir);
     let (code, secret) = t.offer()?;

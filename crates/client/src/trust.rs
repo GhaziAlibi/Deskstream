@@ -130,6 +130,39 @@ impl Trust {
         self.edit_tries(key, |_| 0).map(drop)
     }
 
+    fn login_tries(&self) -> PathBuf {
+        self.dir.join("login-tries")
+    }
+
+    /// PINs that browsers may still try that are not paired and only logged in to the relay's page.
+    /// Counted for all together: whoever has the login, or the relay, can make up new browsers. An
+    /// unreadable file means none.
+    pub fn login_tries_left(&self) -> u32 {
+        match std::fs::read_to_string(self.login_tries()) {
+            Ok(t) => TRIES.saturating_sub(t.trim().parse().unwrap_or(TRIES)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => TRIES,
+            Err(_) => 0,
+        }
+    }
+
+    /// Like `take_try`.
+    pub fn take_login_try(&self) -> Result<bool> {
+        let _g = LOCK.lock().unwrap();
+        let left = self.login_tries_left();
+        if left > 0 {
+            write_private(&self.login_tries(), (TRIES - left + 1).to_string().as_bytes())?;
+        }
+        Ok(left > 0)
+    }
+
+    pub fn reset_login_tries(&self) -> Result<()> {
+        let _g = LOCK.lock().unwrap();
+        match std::fs::remove_file(self.login_tries()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Takes back one guest's access. `None` when no guest has this fingerprint.
     pub fn remove_guest(&self, fingerprint: &str) -> Result<Option<[u8; 32]>> {
         let key = self.guests().iter().map(Viewer::key).find(|k| wire::e2e::fingerprint(k) == fingerprint);
@@ -263,6 +296,14 @@ mod tests {
         assert_eq!(t.tries_left(&[1; 32]).unwrap(), 0);
         t.add(&[1; 32], Role::Owner).unwrap();
         assert_eq!(t.tries_left(&[1; 32]).unwrap(), TRIES, "pairing again starts over");
+
+        assert_eq!((0..TRIES + 5).filter(|_| t.take_login_try().unwrap()).count() as u32, TRIES);
+        assert!(Trust::new(&dir).login_tries_left() == 0 && t.tries_left(&[1; 32]).unwrap() == TRIES);
+        t.reset_login_tries().unwrap();
+        t.reset_login_tries().unwrap();
+        assert_eq!(t.login_tries_left(), TRIES);
+        std::fs::write(dir.join("login-tries"), "x").unwrap();
+        assert_eq!(t.login_tries_left(), 0, "corrupt");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

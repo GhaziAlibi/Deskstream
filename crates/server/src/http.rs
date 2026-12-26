@@ -163,7 +163,7 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             let hash = tls.cert_hash.read().unwrap().as_ref().filter(|_| !tcp).map(|h| wire::b64(h));
             let ticket = relay.login.as_ref().and_then(|l| l.ticket(header("cookie")));
             let locked = relay.login.is_some() && ticket.is_none();
-            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket }).to_string();
+            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {
             respond(&mut s, "200 OK", ty, body.as_bytes()).await?;

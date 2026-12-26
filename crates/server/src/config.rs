@@ -41,6 +41,9 @@ pub struct Config {
     pub max_mbps_per_session: u32,
     /// Asked of browsers before anything else. Without it, the page has no login.
     pub login: Option<Account>,
+    /// Whoever has logged in may open every computer that agrees to it, without pairing.
+    #[serde(default)]
+    pub login_opens: bool,
 }
 
 fn listen() -> String {
@@ -150,6 +153,9 @@ fn parse(text: &str, path: &str) -> Result<Config> {
     if let Some(l) = &c.login {
         l.check().with_context(|| format!("in {path}"))?;
     }
+    if c.login_opens && c.login.is_none() {
+        bail!("{path}: login_opens = true lets everybody in who has logged in, so it needs a [login]");
+    }
     if let Some(url) = &mut c.public_url {
         *url = url.trim_end_matches('/').to_ascii_lowercase();
         let Some(host) = public_host(url) else {
@@ -215,6 +221,10 @@ mod tests {
         let good = toml::to_string(&Account::new("me", "correct horse").unwrap()).unwrap();
         assert_eq!(load(&format!("[login]\n{good}")).unwrap().unwrap().user, "me");
         assert!(load("").unwrap().is_none());
+        assert!(load(&format!("login_opens = true\n[login]\n{good}")).unwrap().is_some());
+        for bad in ["", "[login]\nuser = \"\"\npassword = \"\""] {
+            assert!(load(&format!("login_opens = true\n{bad}")).is_err(), "{bad}");
+        }
         assert!(load("[login]\nuser = \"\"\npassword = \"\"").unwrap().is_none());
         for bad in ["", "user = \"me\"", "user = \"me\"\npassword = \"\"", "user = \"\"\npassword = \"x\"", "user = \"me\"\npassword = \"correct horse\""] {
             assert!(load(&format!("[login]\n{bad}")).is_err(), "{bad}");

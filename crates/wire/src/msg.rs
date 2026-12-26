@@ -39,6 +39,9 @@ pub struct AuthResult {
     /// For machines: where browsers find the page, if that is not where the machine connects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// For machines: browsers that log in to the page may open those that agree, without pairing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_opens: bool,
     /// Highest rate the relay forwards, for "test".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_mbps: Option<u32>,
@@ -77,6 +80,9 @@ pub enum HostCmd {
     /// The viewer passed the host's own checks: start sending it media.
     Active { viewer: u32 },
     Drop { viewer: u32 },
+    /// Whether this machine lets in browsers that have logged in to the relay's page. Only for
+    /// relays that said `login_opens`.
+    Login { opens: bool },
 }
 
 /// Relay to host, after authentication, when it came over a WebSocket.
@@ -92,13 +98,16 @@ pub enum HostTell {
 #[derive(Serialize, Deserialize)]
 pub struct ViewerOpen {
     pub viewer: u32,
+    /// It has logged in to the relay's page, and that is meant to be enough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ToViewer {
     /// To owners, before anything else: this machine wants its PIN, as `ToHost::Pin`. `left`: tries
-    /// until this browser is no longer paired. `wrong`: the last one was not right.
+    /// until this browser is shut out. `wrong`: the last one was not right.
     Pin { left: u32, wrong: bool },
     /// The PIN was right. `token` stands for it when this browser connects again soon.
     Unlocked { token: String },

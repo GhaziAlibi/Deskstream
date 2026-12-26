@@ -34,6 +34,7 @@
   #code { flex: 1; min-width: 0; font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
   #code-error, #pin-error, #login-error { margin: .5rem 0 0; }
   #code-error:empty, #pin-error:empty, #login-error:empty { display: none; }
+  #pair-show { margin: 0 0 1rem; }
   #test { margin: 0 0 2rem; }
   #test-result { white-space: pre-line; margin: .75rem 0; }
   #test-result:empty { display: none; }
@@ -145,8 +146,9 @@
 <body>
 <main id="home" hidden>
   <h1>Your machines</h1>
-  <p id="empty" hidden>None yet. On the machine you want to see, run <code>deskstream pair</code> and type the code it prints below.</p>
+  <p id="empty" hidden></p>
   <ul id="machines"></ul>
+  <button id="pair-show" class="quiet" hidden>Enter a pairing code</button>
   <form id="pair">
     <label for="code">Pairing code</label>
     <div>

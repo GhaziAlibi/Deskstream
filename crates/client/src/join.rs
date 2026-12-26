@@ -1,6 +1,6 @@
 //! `deskstream join ADDRESS`: everything from nothing to sharing, in one command.
 
-use crate::{config, config::Server, net, share, trust::Trust};
+use crate::{config, config::Server, net, start, trust::Trust};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use wire::{DEFAULT_PORT, msg::AuthResult};
@@ -70,32 +70,29 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
         None => config::set_share(&config::template(&server, pin.as_deref()), &[("enabled", "true".into()), ("allow_input", "true".into())]),
     };
     std::fs::write(path, text)?;
+    let login_opens = start::agree(path, &server, r.login_opens)?;
     let cfg = config::load(path)?;
-    if config::lock(&cfg.dir)?.is_none() {
-        println!("Joined as {name}.\n\nThis screen is already being shared. Stop that and run `deskstream share` to be online here too.");
-        println!("Then run `deskstream pair` to add a browser.");
-        return Ok(());
-    }
 
     let control = if cfg.share.allow_input { "viewers can use the mouse and keyboard" } else { "viewers can only watch" };
-    println!("Joined as {name}. Sharing this screen; {control}.\n");
+    let mut said = format!("Joined as {name}. Sharing this screen; {control}.\n");
     let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&server)).map(|s| s.page()).collect();
     if !others.is_empty() {
-        println!("Also online at {}. While somebody watches through one server, the others say it is busy.\n", others.join(", "));
+        said += &format!("\nAlso online at {}. While somebody watches through one server, the others say it is busy.\n", others.join(", "));
     }
     let trust = Trust::new(&cfg.dir);
     // A browser is paired with one address, so none knows a new server yet.
-    if new || trust.all().is_empty() {
+    if login_opens {
+        said += &format!("\nTo watch, open {} and log in. Every browser that logs in there can open this computer.\n", place.page());
+    } else if new || trust.all().is_empty() {
         let (code, secret) = trust.offer()?;
-        println!("{}\nThe code and the link work once, for 5 minutes.\n", crate::pair_text(&[place.clone()], &code, &secret)?);
+        said += &format!("\n{}\nThe code and the link work once, for 5 minutes.\n", crate::pair_text(&[place.clone()], &code, &secret)?);
     } else {
-        println!("To watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
+        said += &format!("\nTo watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
     }
     if own && place.page() == server {
-        println!("The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.");
+        said += "\nThe browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n";
     }
-    println!("Press Ctrl+C to stop sharing.\n");
-    share::run(cfg).await
+    start::go(path, Some(said)).await
 }
 
 #[cfg(test)]

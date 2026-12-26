@@ -46,12 +46,19 @@ struct ViewerState {
     max_height: Option<u32>,
     max_mbps: Option<u32>,
     role: Role,
+    /// Not paired: let in for its login to the page of the relay.
+    by_login: bool,
     heard: Instant,
 }
 
 impl ViewerState {
     fn guest(&self) -> bool {
         self.role == Role::Guest
+    }
+
+    /// Its access was taken back.
+    fn removed(&self, trust: &Trust) -> bool {
+        !self.by_login && trust.role(&self.key).is_none()
     }
 }
 
@@ -940,13 +947,16 @@ fn note(set: &mut HashSet<Held>, what: Held, down: bool) {
 pub async fn run(cfg: Config) -> Result<()> {
     // One that was just told to stop takes a moment.
     let until = Instant::now() + Duration::from_secs(3);
-    let _only = loop {
+    let mut only = loop {
         match config::lock(&cfg.dir)? {
             Some(l) => break l,
-            None if Instant::now() > until => bail!("this screen is already being shared; stop that first"),
+            None if Instant::now() > until => bail!("this screen is already being shared; to stop that: deskstream stop"),
             None => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     };
+    // When it was written shows whether the config has changed since.
+    std::io::Write::write_all(&mut only, std::process::id().to_string().as_bytes())?;
+    cfg.servers().iter().for_each(Server::forget_state);
     let ids = cfg.servers().iter().map(|s| Ok(Arc::new(s.identity(false)?))).collect::<Result<Vec<_>>>()?;
     let (input_tx, mut input_rx) = mpsc::channel(1024);
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
@@ -1051,7 +1061,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             sh.stop_sharing(&mut sh.viewers.lock().unwrap());
             std::process::exit(0)
         }
-        _ = stop_signal() => {
+        _ = async { tokio::select! { _ = stop_signal() => {}, _ = crate::start::asked_to_stop(&sh.cfg.dir) => {} } } => {
             sh.stop_sharing(&mut sh.viewers.lock().unwrap());
             tokio::time::sleep(Duration::from_millis(100)).await;
             for l in &sh.links {
@@ -1103,6 +1113,7 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
         }
         let which = if sh.links.len() > 1 { format!("{}: ", l.server.page()) } else { String::new() };
         eprintln!("{which}{e:#}; trying again in {wait} s");
+        l.server.set_state(Some(&format!("{e:#}")));
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(30);
     }
@@ -1111,10 +1122,13 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
 async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> {
     let l = &sh.links[link];
     let mut c = net::connect(&l.server.url, l.server.key.as_deref(), sh.cfg.share.max_mbps).await?;
-    let AuthResult { name, url, .. } = c.auth(id, "host", None).await?;
+    let AuthResult { name, url, login_opens, .. } = c.auth(id, "host", None).await?;
     let name = name.context("the relay sent no name")?;
     l.server.save(&name, url.as_deref())?;
     eprintln!("sharing as {name} through {}", l.server.page());
+    if login_opens && l.server.login_opens.is_none() {
+        eprintln!("browsers that log in there still have to be paired; run `deskstream` to change that");
+    }
     let need = packet::VIDEO_HEADER + fec::SHARD;
     if c.session.max_datagram_size() < need {
         bail!("this network carries only {} byte packets, {need} are needed", c.session.max_datagram_size());
@@ -1123,6 +1137,10 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
 
     let (cmd, mut cmds) = mpsc::unbounded_channel::<HostCmd>();
     *l.cmd.lock().unwrap() = Some(cmd.clone());
+    if login_opens {
+        l.tell(HostCmd::Login { opens: l.server.login_opens == Some(true) });
+    }
+    l.server.set_state(None);
     let stale = std::mem::take(&mut *l.stale.lock().unwrap());
     stale.into_iter().for_each(|k| l.revoke(k));
     let mut incoming = c.session.incoming(c.r, id.clone());
@@ -1157,7 +1175,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
                     sh.stop_sharing(&mut v);
                 }
                 // Someone may have been removed with `kick`.
-                let gone: Vec<[u8; 32]> = v.values().filter(|v| v.guest() && trust.role(&v.key).is_none()).map(|v| v.key).collect();
+                let gone: Vec<[u8; 32]> = v.values().filter(|v| v.guest() && v.removed(trust)).map(|v| v.key).collect();
                 gone.iter().for_each(|k| l.revoke(*k));
                 sh.cut(&mut v, |v| gone.contains(&v.key), "The owner ended your access.");
                 let now = sh.guests(&v);
@@ -1168,7 +1186,7 @@ async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> 
             }
             // Or with `unpair`.
             let gone: Vec<(u32, [u8; 32])> = sh.viewers.lock().unwrap().iter()
-                .filter(|(i, v)| link_of(**i) == link && trust.role(&v.key).is_none()).map(|(i, v)| (*i as u32, v.key)).collect();
+                .filter(|(i, v)| link_of(**i) == link && v.removed(trust)).map(|(i, v)| (*i as u32, v.key)).collect();
             for (viewer, key) in gone {
                 let _ = cmd.send(HostCmd::Revoke { key: wire::b64(&key) });
                 let _ = cmd.send(HostCmd::Drop { viewer });
@@ -1247,11 +1265,13 @@ pub async fn send_sealed(w: &mut SendStream, key: &Key, n: &mut u64, mut body: V
 
 /// One viewer, from handshake to goodbye.
 async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::UnboundedSender<HostCmd>, mut w: SendStream, mut r: RecvStream) -> Result<()> {
-    let number = frame::read_json::<ViewerOpen>(&mut r).await?.viewer;
+    let ViewerOpen { viewer: number, login } = frame::read_json(&mut r).await?;
+    // The relay vouches for the login. That counts only where this machine has agreed to it.
+    let login = login && sh.links[link].server.login_opens == Some(true);
     let vid = id_of(link, number);
     let trust = &sh.trust;
     let taken = || sh.taken(&sh.viewers.lock().unwrap(), link);
-    let (keys, who, role, refused) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (keys, who, role, by_login, refused) = tokio::time::timeout(Duration::from_secs(10), async {
         let hello: e2e::Hello = frame::read_json(&mut r).await?;
         let (pending, reply) = e2e::host_reply(&id, &hello)?;
         frame::write_json(&mut w, &reply).await?;
@@ -1260,11 +1280,15 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         let (secrets, roles): (Vec<Vec<u8>>, Vec<Role>) = trust.offers().into_iter().map(|o| (o.secret, o.role)).unzip();
         let mut role = trust.role(&who);
         // A guest who comes with a link may become an owner by it.
-        let known = role == Some(Role::Owner) || role == Some(Role::Guest) && fin.mac.is_none();
+        let known = role == Some(Role::Owner) || (role == Some(Role::Guest) || login) && fin.mac.is_none();
         let (keys, used) = pending.finish(&fin, known, &secrets)?;
         // Before a code is used up, so that it still works when the machine is free.
         if taken() {
-            return Ok((keys, who, role.unwrap_or_default(), true));
+            return Ok((keys, who, role.unwrap_or_default(), false, true));
+        }
+        let by_login = login && used.is_none() && role != Some(Role::Owner);
+        if by_login {
+            role = Some(Role::Owner);
         }
         if let Some(i) = used {
             {
@@ -1284,7 +1308,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
             let _ = cmd.send(HostCmd::Grant { key: wire::b64(&who) });
             eprintln!("{} {}", if roles[i] == Role::Guest { "let in guest" } else { "paired with" }, e2e::fingerprint(&who));
         }
-        anyhow::Ok((keys, who, role.context("no role")?, false))
+        anyhow::Ok((keys, who, role.context("no role")?, by_login, false))
     })
     .await??;
 
@@ -1308,7 +1332,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         ToHost::Files { unlock } => {
             let visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
             let locked = lock.is_some() && visit.is_none();
-            return file_link(sh.clone(), link, who, guest, locked, keys, nr, w, r).await;
+            return file_link(sh.clone(), link, who, by_login, guest, locked, keys, nr, w, r).await;
         }
         _ => bail!("expected a hello"),
     };
@@ -1317,8 +1341,19 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
     if let Some(lock) = lock.filter(|_| visit.is_none()) {
         let until = tokio::time::Instant::now() + PIN_TIME;
         let mut wrong = false;
+        let left = || if by_login { Ok(trust.login_tries_left()) } else { trust.tries_left(&who) };
         while visit.is_none() {
-            let ask = ToViewer::Pin { left: trust.tries_left(&who)?, wrong };
+            if left()? == 0 {
+                let mut why = "The PIN was wrong too often. To open this machine from a new browser again, run \"deskstream pin\" on it.";
+                if !by_login {
+                    trust.remove(&e2e::fingerprint(&who))?;
+                    sh.links[link].revoke(who);
+                    eprintln!("{} is no longer paired, after too many wrong PINs", e2e::fingerprint(&who));
+                    why = "The PIN was wrong too often, so this browser is no longer paired. Run \"deskstream pair\" on the machine to pair it again.";
+                }
+                return refuse(why.to_string().into(), &keys.h2v, &mut nw, &mut w, &mut r).await;
+            }
+            let ask = ToViewer::Pin { left: left()?, wrong };
             send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&ask)?).await?;
             let given = loop {
                 let m = tokio::time::timeout_at(until, read(&mut r)).await.context("nobody entered the PIN")??;
@@ -1327,10 +1362,10 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                     break pin;
                 }
             };
-            let counted = trust.take_try(&who)?;
+            let counted = if by_login { trust.take_login_try()? } else { trust.take_try(&who)? };
             let stored = lock.clone();
             if counted && tokio::task::spawn_blocking(move || pin::matches(&stored, &given)).await? {
-                trust.reset_tries(&who)?;
+                if by_login { trust.reset_login_tries()? } else { trust.reset_tries(&who)? }
                 let v = sh.unlock(who, &lock);
                 let m = ToViewer::Unlocked { token: v.1.clone() };
                 send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&m)?).await?;
@@ -1339,16 +1374,9 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
             }
             wrong = true;
             eprintln!("wrong PIN from {}", e2e::fingerprint(&who));
-            if trust.tries_left(&who)? == 0 {
-                trust.remove(&e2e::fingerprint(&who))?;
-                sh.links[link].revoke(who);
-                eprintln!("{} is no longer paired, after too many wrong PINs", e2e::fingerprint(&who));
-                let why = "The PIN was wrong too often, so this browser is no longer paired. Run \"deskstream pair\" on the machine to pair it again.".to_string();
-                return refuse(why.into(), &keys.h2v, &mut nw, &mut w, &mut r).await;
-            }
         }
         // It may have been unpaired while the PIN was typed.
-        if trust.role(&who) != Some(role) {
+        if !by_login && trust.role(&who) != Some(role) {
             bail!("no longer paired");
         }
     }
@@ -1383,6 +1411,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         max_height: None,
         max_mbps: None,
         role,
+        by_login,
         heard: Instant::now(),
     });
     if let Err(why) = admitted {
@@ -1483,7 +1512,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
 }
 
 /// A connection for files. It never becomes active at the relay, so no media is sent to it.
-async fn file_link(sh: Arc<Shared>, link: usize, who: [u8; 32], guest: bool, locked: bool, keys: e2e::SessionKeys, nr: u64, mut w: SendStream, mut r: RecvStream) -> Result<()> {
+async fn file_link(sh: Arc<Shared>, link: usize, who: [u8; 32], by_login: bool, guest: bool, locked: bool, keys: e2e::SessionKeys, nr: u64, mut w: SendStream, mut r: RecvStream) -> Result<()> {
     let slot = sh.file_links.try_acquire();
     let refusal = match (&sh.folder, &slot) {
         _ if guest => Some("Guests can only watch.".to_string()),
@@ -1502,7 +1531,7 @@ async fn file_link(sh: Arc<Shared>, link: usize, who: [u8; 32], guest: bool, loc
         return Ok(());
     }
     let folder = sh.folder.clone().context("no folder")?;
-    let allowed = || sh.trust.role(&who) == Some(Role::Owner) && !sh.taken(&sh.viewers.lock().unwrap(), link);
+    let allowed = || (by_login || sh.trust.role(&who) == Some(Role::Owner)) && !sh.taken(&sh.viewers.lock().unwrap(), link);
     let res = files::serve(folder, sh.file_pace.clone(), allowed, keys, nr, &mut w, &mut r).await;
     // As with viewers, a closed stream is the usual end.
     match res {
@@ -1639,6 +1668,7 @@ mod tests {
             max_height: None,
             max_mbps: None,
             role,
+            by_login: false,
             heard: Instant::now(),
         };
         (v, rx)
