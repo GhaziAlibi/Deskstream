@@ -458,20 +458,20 @@ static int open_filters(ds_enc *e, const char *gpu, int w, int h, char *err, int
     if ((r = avfilter_graph_create_filter(&e->sink, avfilter_get_by_name("buffersink"), "out", NULL, NULL, e->graph)) < 0)
         return fail(err, en, "filter output", r);
 
-    char desc[256];
-    snprintf(desc, sizeof desc, "%s,%s=w=%d:h=%d:format=nv12%s", e->src_dmabuf ? "hwmap" : "hwupload",
-        vulkan ? "scale_vulkan" : "scale_vaapi", w, h,
-        vulkan ? ":out_range=tv" : ":out_color_matrix=bt709:out_range=tv");
-    AVFilterInOut *in = avfilter_inout_alloc(), *out = avfilter_inout_alloc();
-    *out = (AVFilterInOut){.name = av_strdup("in"), .filter_ctx = e->src};
-    *in = (AVFilterInOut){.name = av_strdup("out"), .filter_ctx = e->sink};
-    r = avfilter_graph_parse_ptr(e->graph, desc, &in, &out, NULL);
-    avfilter_inout_free(&in);
-    avfilter_inout_free(&out);
-    if (r < 0) return fail(err, en, "build filters", r);
-    for (unsigned i = 0; i < e->graph->nb_filters; i++)
-        if (e->graph->filters[i] != e->src && e->graph->filters[i] != e->sink)
-            e->graph->filters[i]->hw_device_ctx = av_buffer_ref(e->dev);
+    char size[128];
+    snprintf(size, sizeof size, "w=%d:h=%d:format=nv12%s", w, h, vulkan ? ":out_range=tv" : ":out_color_matrix=bt709:out_range=tv");
+    const char *steps[][2] = {{e->src_dmabuf ? "hwmap" : "hwupload", NULL}, {vulkan ? "scale_vulkan" : "scale_vaapi", size}};
+    AVFilterContext *last = e->src;
+    for (int i = 0; i < 2; i++) {
+        AVFilterContext *f = avfilter_graph_alloc_filter(e->graph, avfilter_get_by_name(steps[i][0]), steps[i][0]);
+        if (!f) return fail(err, en, steps[i][0], AVERROR_FILTER_NOT_FOUND);
+        // Newer versions of FFmpeg want the GPU before the filter is initialised.
+        f->hw_device_ctx = av_buffer_ref(e->dev);
+        if ((r = avfilter_init_str(f, steps[i][1])) < 0 || (r = avfilter_link(last, 0, f, 0)) < 0)
+            return fail(err, en, steps[i][0], r);
+        last = f;
+    }
+    if ((r = avfilter_link(last, 0, e->sink, 0)) < 0) return fail(err, en, "build filters", r);
     if ((r = avfilter_graph_config(e->graph, NULL)) < 0) return fail(err, en, "start filters", r);
     AVBufferRef *hf = av_buffersink_get_hw_frames_ctx(e->sink);
     if (!hf) return fail(err, en, "filters gave no GPU frames", AVERROR(EINVAL));

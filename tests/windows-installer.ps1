@@ -19,7 +19,7 @@ New-Item -ItemType Directory -Force "$env:APPDATA\deskstream" | Out-Null
 Set-Content "$env:APPDATA\deskstream\client.toml" 'server = "https://a.example"'
 
 Check 'installs without questions' ((Install) -eq 0)
-Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join ADDRESS')
+Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join SERVER')
 Check 'PATH has the folder at the end, and the rest unchanged' ((UserPath) -ceq "$before;$dir")
 Check 'PATH still expands variables' ($environment.GetValueKind('Path') -eq 'ExpandString')
 $mine = $env:PATH
