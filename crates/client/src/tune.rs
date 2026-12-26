@@ -21,8 +21,9 @@ struct Network {
 }
 
 async fn network(cfg: &Config) -> Result<Network> {
-    let mut c = net::connect(&cfg.server, cfg.server_key.as_deref(), 200).await?;
-    let cap = c.auth(&cfg.identity()?, "test", None).await?.max_mbps.context("the relay is too old for this test")?;
+    let at = cfg.servers().remove(0);
+    let mut c = net::connect(&at.url, at.key.as_deref(), 200).await?;
+    let cap = c.auth(&at.identity(false)?, "test", None).await?.max_mbps.context("the relay is too old for this test")?;
     let start = Instant::now();
     let now = move || start.elapsed().as_millis() as u32;
     let meter = Arc::new(Mutex::new(probe::Meter::default()));

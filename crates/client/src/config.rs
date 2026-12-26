@@ -11,11 +11,106 @@ pub struct Config {
     pub server_key: Option<String>,
     #[serde(default = "key_file")]
     pub key_file: PathBuf,
+    /// More relays to be reached through, at the same time.
+    #[serde(default)]
+    also: Vec<Also>,
     #[serde(default)]
     pub share: Share,
     /// Where the config file lives; everything else is kept beside it.
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Also {
+    server: String,
+    server_key: Option<String>,
+}
+
+/// One relay, and what this machine keeps for it.
+#[derive(Clone)]
+pub struct Server {
+    pub url: String,
+    pub key: Option<String>,
+    dir: PathBuf,
+    key_file: PathBuf,
+}
+
+/// The same relay may be written with or without a slash at the end.
+fn plain(url: &str) -> String {
+    url.trim_end_matches('/').to_ascii_lowercase()
+}
+
+impl Server {
+    fn first(dir: &Path, url: &str, key: Option<String>, key_file: &Path) -> Self {
+        Self { url: url.into(), key, dir: dir.into(), key_file: dir.join(key_file) }
+    }
+
+    /// Any further one has its own folder, and there its own key: with the same key everywhere, one
+    /// relay could log in to another in this machine's name.
+    fn further(dir: &Path, url: &str, key: Option<String>) -> Self {
+        let name: String = plain(url).trim_start_matches("https://").chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') { c } else { '_' }).collect();
+        Self::first(&dir.join("servers").join(name), url, key, &key_file())
+    }
+
+    /// Where to keep things for a relay that may not be in the config yet.
+    pub fn place(dir: &Path, cfg: Option<&Config>, url: &str) -> Self {
+        match cfg {
+            None => Self::first(dir, url, None, &key_file()),
+            Some(c) => c.find(url).unwrap_or_else(|| Self::further(dir, url, None)),
+        }
+    }
+
+    pub fn is(&self, url: &str) -> bool {
+        plain(&self.url) == plain(url)
+    }
+
+    pub fn identity(&self, create: bool) -> Result<Identity> {
+        if create {
+            std::fs::create_dir_all(&self.dir)?;
+        }
+        identity(&self.key_file, create)
+    }
+
+    /// What this machine is called there, once it was connected.
+    pub fn name(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("name")).ok().map(|n| n.trim().into())
+    }
+
+    /// Notes what the relay said when this machine connected: its name, and where browsers find the page.
+    pub fn save(&self, name: &str, page: Option<&str>) -> Result<()> {
+        write_private(&self.dir.join("name"), name.as_bytes())?;
+        let file = self.dir.join("page");
+        match page.filter(|u| is_page(u)) {
+            Some(u) => write_private(&file, u.as_bytes()),
+            None if file.exists() => Ok(std::fs::remove_file(&file)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Where browsers find the page. The same as `url` unless the relay is behind a proxy.
+    pub fn page(&self) -> String {
+        std::fs::read_to_string(self.dir.join("page")).ok().filter(|u| is_page(u))
+            .unwrap_or_else(|| self.url.trim_end_matches('/').into())
+    }
+
+    /// Moves what is kept for this relay to where `to` keeps it.
+    fn move_to(&self, to: &Server) -> Result<()> {
+        std::fs::create_dir_all(&to.dir)?;
+        for (from, to) in [(self.key_file.clone(), to.key_file.clone()), (self.dir.join("name"), to.dir.join("name")), (self.dir.join("page"), to.dir.join("page"))] {
+            match std::fs::read(&from) {
+                Ok(data) => {
+                    write_private(&to, &data)?;
+                    std::fs::remove_file(&from)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", from.display())),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -89,7 +184,86 @@ pub fn load(path: &Path) -> Result<Config> {
         bail!("{}: fps must be 1-480, max_mbps above 0, min_scale 0.1-1, codecs not empty", path.display());
     }
     s.max_height().with_context(|| format!("in {}", path.display()))?;
+    let all = c.servers();
+    if let Some((_, s)) = all.iter().enumerate().find(|(i, s)| all[..*i].iter().any(|o| o.is(&s.url))) {
+        bail!("{}: {} is there twice", path.display(), s.url);
+    }
     Ok(c)
+}
+
+/// Held by the program that shares. Two would each let somebody in, so there is only one.
+/// `None`: another one runs.
+pub fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
+    let path = dir.join("running.lock");
+    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("cannot lock {}", path.display())),
+    }
+}
+
+/// Adds a relay at the end, and leaves everything else as it was.
+pub fn add_server(text: &str, url: &str, key: Option<&str>) -> String {
+    let key = key.map(|k| format!("server_key = {k:?}\n")).unwrap_or_default();
+    format!("{}\n\n[[also]]\nserver = {url:?}\n{key}", text.trim_end())
+}
+
+/// Takes one relay out of the config. When it was the first, the next one moves up.
+pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
+    let cfg = load(path)?;
+    let gone = cfg.find(url).with_context(|| format!("{url} is not in {}; see `deskstream servers`", path.display()))?;
+    let all = cfg.servers();
+    if all.len() == 1 {
+        bail!("{} is the only server here; join another one first", gone.url);
+    }
+    let first = all[0].is(url);
+    // The block to delete: that of the relay itself, or of the one that moves up.
+    let block = if first { &all[1] } else { &gone };
+    let text = std::fs::read_to_string(path)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let header = |l: &str| l.trim_start().starts_with('[');
+    let mut keep: Vec<String> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let end = (i + 1..lines.len()).find(|&j| header(lines[j])).unwrap_or(lines.len());
+        let part = &lines[i..end];
+        #[derive(Deserialize)]
+        struct Block {
+            also: Vec<Also>,
+        }
+        let this = part[0].trim_start().starts_with("[[") && toml::from_str::<Block>(&part.join("\n")).is_ok_and(|b| b.also.iter().any(|a| block.is(&a.server)));
+        if i == 0 && first && !header(part[0]) {
+            for l in part {
+                match l.split('=').next().map(str::trim) {
+                    Some("server") => {
+                        keep.push(format!("server = {:?}", block.url));
+                        keep.extend(block.key.as_ref().map(|k| format!("server_key = {k:?}")));
+                    }
+                    Some("server_key") => {}
+                    _ => keep.push(l.to_string()),
+                }
+            }
+        } else if !this {
+            keep.extend(part.iter().map(|l| l.to_string()));
+        }
+        i = end;
+    }
+    let new = keep.join("\n").trim_end().to_string() + "\n";
+    // The file may be written in a way this does not understand.
+    let left: Vec<_> = toml::from_str::<Config>(&new).map(|c| c.servers()).unwrap_or_default().iter().map(|s| (plain(&s.url), s.key.clone())).collect();
+    let want: Vec<_> = all.iter().filter(|s| !s.is(url)).map(|s| (plain(&s.url), s.key.clone())).collect();
+    if left != want {
+        bail!("cannot edit {}; take {} out by hand", path.display(), gone.url);
+    }
+    if first {
+        // Kept, so that joining again later needs no new permission.
+        gone.move_to(&Server::further(&cfg.dir, &gone.url, None))?;
+        block.move_to(&all[0])?;
+    }
+    std::fs::write(path, new)?;
+    Ok(gone)
 }
 
 impl Share {
@@ -128,8 +302,14 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
 }
 
 impl Config {
-    pub fn identity(&self) -> Result<Identity> {
-        identity(&self.dir.join(&self.key_file), false)
+    /// All relays, the first one first.
+    pub fn servers(&self) -> Vec<Server> {
+        let first = Server::first(&self.dir, &self.server, self.server_key.clone(), &self.key_file);
+        let more = self.also.iter().map(|a| Server::further(&self.dir, &a.server, a.server_key.clone()));
+        std::iter::once(first).chain(more).collect()
+    }
+    pub fn find(&self, url: &str) -> Option<Server> {
+        self.servers().into_iter().find(|s| s.is(url))
     }
     pub fn media(&self) -> media::Options {
         let s = &self.share;
@@ -145,27 +325,9 @@ impl Config {
     }
 }
 
-/// Notes where browsers find the page, as the relay said when this machine connected.
-pub fn save_page(dir: &Path, url: Option<&str>) -> Result<()> {
-    let file = dir.join("page");
-    match url.filter(|u| is_page(u)) {
-        Some(u) => write_private(&file, u.as_bytes()),
-        None if file.exists() => Ok(std::fs::remove_file(&file)?),
-        None => Ok(()),
-    }
-}
-
 /// It ends up in links that people open, so it must be a plain address.
 fn is_page(u: &str) -> bool {
     u.parse::<url::Url>().is_ok_and(|p| p.scheme() == "https" && p.origin().ascii_serialization() == u)
-}
-
-impl Config {
-    /// Where browsers find the page. The same as `server` unless the relay is behind a proxy.
-    pub fn page(&self) -> String {
-        std::fs::read_to_string(self.dir.join("page")).ok().filter(|u| is_page(u))
-            .unwrap_or_else(|| self.server.trim_end_matches('/').into())
-    }
 }
 
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -180,7 +342,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn identity(path: &Path, create: bool) -> Result<Identity> {
+fn identity(path: &Path, create: bool) -> Result<Identity> {
     let seed = match std::fs::read_to_string(path) {
         Ok(t) => wire::unb64_32(t.trim()).with_context(|| format!("{} is corrupt", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
@@ -227,6 +389,65 @@ mod tests {
             ("https://a.example/#x", false), ("https://u@a.example", false), ("https://a.example\nx", false), ("", false)] {
             assert_eq!(is_page(u), ok, "{u:?}");
         }
+    }
+
+    fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ds-config-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn servers_come_and_go() {
+        let dir = folder();
+        let path = dir.join("client.toml");
+        let (a, b, c) = ("https://a.example", "https://1.2.3.4:8443", "https://c.example");
+        let mut text = template(a, None).replace("fps = 120", "fps = 90   # mine");
+        text = add_server(&text, b, Some("kb"));
+        text = add_server(&text, c, None);
+        text = set_share(&text, &[("enabled", "true".into()), ("gpu", "\"x\"".into())]);
+        std::fs::write(&path, &text).unwrap();
+        let urls = || load(&path).unwrap().servers().iter().map(|s| s.url.clone()).collect::<Vec<_>>();
+        assert_eq!(urls(), [a, b, c]);
+        let mut keys = std::collections::HashMap::new();
+        for s in load(&path).unwrap().servers() {
+            keys.insert(s.url.clone(), s.identity(true).unwrap().public());
+            s.save(&format!("at-{}", s.url.len()), None).unwrap();
+        }
+        assert!(keys[a] != keys[b] && keys[b] != keys[c], "each relay has a key of its own");
+        let same = |url: &str| load(&path).unwrap().find(url).unwrap().identity(false).unwrap().public() == keys[url];
+
+        assert!(remove_server(&path, "https://d.example").is_err());
+        remove_server(&path, &format!("{a}/")).unwrap();
+        assert_eq!(urls(), [b, c]);
+        let cfg = load(&path).unwrap();
+        assert_eq!((cfg.server_key.as_deref(), cfg.share.fps, cfg.share.enabled), (Some("kb"), 90, true));
+        assert_eq!(cfg.servers()[0].name().unwrap(), format!("at-{}", b.len()));
+        assert!(same(b) && same(c) && std::fs::read_to_string(&path).unwrap().contains("# mine"));
+
+        // Back again, with the key it had.
+        let place = Server::place(&dir, Some(&cfg), a);
+        assert_eq!(place.identity(true).unwrap().public(), keys[a]);
+        std::fs::write(&path, add_server(&std::fs::read_to_string(&path).unwrap(), a, None)).unwrap();
+        assert!(urls() == [b, c, a] && same(a));
+        remove_server(&path, c).unwrap();
+        remove_server(&path, b).unwrap();
+        assert!(urls() == [a] && same(a) && load(&path).unwrap().server_key.is_none());
+        assert!(remove_server(&path, a).is_err(), "the last one stays");
+
+        std::fs::write(&path, add_server(&template(a, None), &format!("{a}/"), None)).unwrap();
+        assert!(load(&path).is_err(), "the same one twice");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_shares() {
+        let dir = folder();
+        let first = lock(&dir).unwrap();
+        assert!(first.is_some() && lock(&dir).unwrap().is_none());
+        drop(first);
+        assert!(lock(&dir).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

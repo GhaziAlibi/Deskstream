@@ -1,6 +1,6 @@
 //! `deskstream join ADDRESS`: everything from nothing to sharing, in one command.
 
-use crate::{config, net, share, trust::Trust};
+use crate::{config, config::Server, net, share, trust::Trust};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use wire::{DEFAULT_PORT, msg::AuthResult};
@@ -19,7 +19,7 @@ pub fn hostname() -> String {
 
 /// "1.2.3.4", "1.2.3.4:9000", "name.example.com" or a full https address, to a full address.
 /// The flag says whether to expect a self-signed certificate.
-fn parse(address: &str) -> Result<(String, bool)> {
+pub fn parse(address: &str) -> Result<(String, bool)> {
     let given = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
     let u: url::Url = given.parse().with_context(|| format!("{address} is not an address"))?;
     if u.scheme() != "https" {
@@ -34,13 +34,16 @@ fn parse(address: &str) -> Result<(String, bool)> {
 
 pub async fn run(path: &Path, address: &str) -> Result<()> {
     let (server, own) = parse(address)?;
+    let path = &std::path::absolute(path)?;
     let dir = path.parent().context("bad config path")?;
     std::fs::create_dir_all(dir)?;
-    let id = config::identity(&dir.join("device.key"), true)?;
-    let old = config::load(path).ok().filter(|c| c.server.trim_end_matches('/') == server);
+    let old = path.exists().then(|| config::load(path)).transpose()?;
+    let place = Server::place(dir, old.as_ref(), &server);
+    let new = old.as_ref().is_none_or(|c| c.find(&server).is_none());
+    let id = place.identity(true)?;
 
     // The key seen the first time is the only one accepted from then on.
-    let known = old.as_ref().and_then(|c| c.server_key.clone());
+    let known = place.key.clone();
     let (mut c, pin) = match known {
         Some(k) => (net::connect(&server, Some(&k), 10).await?, Some(k)),
         None if own => net::connect_first(&server).await.map(|(c, k)| (c, Some(k)))?,
@@ -48,31 +51,40 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     };
     let r: AuthResult = c.auth(&id, "join", None).await?;
     let name = r.name.context("the server sent no name")?;
-    config::save_page(dir, r.url.as_deref())?;
     c.session.close(0, b"done");
+    place.save(&name, r.url.as_deref())?;
 
     let text = match &old {
-        // Joining means sharing. Everything else stays as it was set.
-        Some(_) => config::set_share(&std::fs::read_to_string(path)?, &[("enabled", "true".into())]),
+        // Joining means sharing. Everything else stays as it was set, other servers included.
+        Some(_) => {
+            let text = config::set_share(&std::fs::read_to_string(path)?, &[("enabled", "true".into())]);
+            if new { config::add_server(&text, &server, pin.as_deref()) } else { text }
+        }
         None => config::set_share(&config::template(&server, pin.as_deref()), &[("enabled", "true".into()), ("allow_input", "true".into())]),
     };
-    if old.is_none() && path.exists() {
-        std::fs::rename(path, path.with_extension("toml.old"))?;
-    }
     std::fs::write(path, text)?;
     let cfg = config::load(path)?;
-    config::write_private(&cfg.dir.join("name"), name.as_bytes())?;
+    if config::lock(&cfg.dir)?.is_none() {
+        println!("Joined as {name}.\n\nThis screen is already being shared. Stop that and run `deskstream share` to be online here too.");
+        println!("Then run `deskstream pair` to add a browser.");
+        return Ok(());
+    }
 
     let control = if cfg.share.allow_input { "viewers can use the mouse and keyboard" } else { "viewers can only watch" };
     println!("Joined as {name}. Sharing this screen; {control}.\n");
-    let trust = Trust::new(&cfg.dir);
-    if trust.all().is_empty() {
-        let (code, secret) = trust.offer()?;
-        println!("{}\nThe code and the link work once, for 5 minutes.\n", crate::pair_text(&cfg, &name, &code, &secret)?);
-    } else {
-        println!("To watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", cfg.page());
+    let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&server)).map(|s| s.url).collect();
+    if !others.is_empty() {
+        println!("Also online at {}. While somebody watches through one server, the others say it is busy.\n", others.join(", "));
     }
-    if own && cfg.page() == server {
+    let trust = Trust::new(&cfg.dir);
+    // A browser is paired with one address, so none knows a new server yet.
+    if new || trust.all().is_empty() {
+        let (code, secret) = trust.offer()?;
+        println!("{}\nThe code and the link work once, for 5 minutes.\n", crate::pair_text(&[place.clone()], &code, &secret)?);
+    } else {
+        println!("To watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
+    }
+    if own && place.page() == server {
         println!("The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.");
     }
     println!("Press Ctrl+C to stop sharing.\n");

@@ -275,7 +275,7 @@ worker.onmessage = async ({ data: d }) => {
   else if (d.t === 'sharing') sharing.show(d);
   else if (d.t === 'mic') mic.hear(d);
   else if (d.t === 'invite') sharing.invite(d);
-  else if (d.t === 'bye') { view.bye = d.text; send('close'); }
+  else if (d.t === 'bye') { Object.assign(view, { bye: d.text, busy: d.busy }); send('close'); }
   else if (d.t === 'end') ended(d.error);
 };
 worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
@@ -289,7 +289,7 @@ function notice(text) {
 }
 
 function ended(error) {
-  const { m, info, tries = 0, leaving, bye } = view;
+  const { m, secret, info, tries = 0, leaving, bye, busy } = view;
   const unshared = sharing.state?.on && sharing.state.yours, rerecord = recording.on, muted = mic.on;
   mic.off();
   sharing.reset();
@@ -298,6 +298,11 @@ function ended(error) {
   if (document.pointerLockElement) document.exitPointerLock();
   view = null;
   if (leaving) { files.reset(); return home(); }
+  // In use through another server. A code that was not used up works later.
+  if (busy) {
+    files.reset();
+    return status(`${m.name} is busy`, bye, () => open(m, secret));
+  }
   if (bye) {
     files.reset();
     visit.set(null);

@@ -160,9 +160,14 @@ impl Trust {
         self.dir.join("sharing").exists()
     }
 
-    pub fn set_sharing(&self, on: bool) {
+    /// The relay through which that is.
+    pub fn sharing_at(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("sharing")).ok()
+    }
+
+    pub fn set_sharing(&self, at: Option<&str>) {
         let f = self.dir.join("sharing");
-        let r = if on { write_private(&f, b"") } else { std::fs::remove_file(&f).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) }) };
+        let r = if let Some(url) = at { write_private(&f, url.as_bytes()) } else { std::fs::remove_file(&f).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) }) };
         if let Err(e) = r {
             eprintln!("cannot update {}: {e:#}", f.display());
         }
@@ -284,10 +289,10 @@ mod tests {
         assert!(t.guests().is_empty() && t.role(&[1; 32]) == Some(Role::Owner));
         assert!(!t.redeem(&link) && t.offered(&owner_link));
 
-        t.set_sharing(true);
-        assert!(t.sharing());
-        t.set_sharing(false);
-        t.set_sharing(false);
+        t.set_sharing(Some("https://a.example"));
+        assert!(t.sharing() && t.sharing_at().as_deref() == Some("https://a.example"));
+        t.set_sharing(None);
+        t.set_sharing(None);
         assert!(!t.sharing());
         std::fs::remove_dir_all(dir).unwrap();
     }

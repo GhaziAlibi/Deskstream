@@ -1,6 +1,6 @@
 //! The sharing side: media thread, sender thread, and one task per viewer.
 
-use crate::{clipboard, clipboard::Clipboard, config::Config, files, net, pin, rate, rate::Rate, trust::{Role, Trust}};
+use crate::{clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, net, pin, rate, rate::Rate, trust::{Role, Trust}};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use media::{EncoderConfig, Pipe};
@@ -55,7 +55,71 @@ impl ViewerState {
     }
 }
 
-type Viewers = HashMap<u32, ViewerState>;
+/// A viewer: the link it came through, and its number there.
+type Id = u64;
+type Viewers = HashMap<Id, ViewerState>;
+
+fn id_of(link: usize, viewer: u32) -> Id {
+    (link as u64) << 32 | viewer as u64
+}
+
+fn link_of(id: Id) -> usize {
+    (id >> 32) as usize
+}
+
+/// The way to one relay. This machine is online at all of them, but everyone watching at one time
+/// comes through the same.
+struct Link {
+    server: Server,
+    session: RwLock<Option<Session>>,
+    /// To the relay, while connected.
+    cmd: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
+    /// Keys the relay has not been told to forget yet.
+    stale: Mutex<Vec<[u8; 32]>>,
+}
+
+impl Link {
+    fn new(server: Server, stale: Vec<[u8; 32]>) -> Self {
+        Self { server, session: RwLock::new(None), cmd: Mutex::new(None), stale: Mutex::new(stale) }
+    }
+
+    fn tell(&self, m: HostCmd) {
+        if let Some(c) = &*self.cmd.lock().unwrap() {
+            let _ = c.send(m);
+        }
+    }
+
+    /// The machine itself refuses this key already. This only tidies up at the relay.
+    fn revoke(&self, key: [u8; 32]) {
+        match &*self.cmd.lock().unwrap() {
+            Some(c) => drop(c.send(HostCmd::Revoke { key: wire::b64(&key) })),
+            None => self.stale.lock().unwrap().push(key),
+        }
+    }
+}
+
+/// Why somebody may not watch.
+#[derive(Debug)]
+struct Refusal {
+    text: String,
+    busy: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(text: String) -> Self {
+        Self { text, busy: false }
+    }
+}
+
+impl From<Refusal> for ToViewer {
+    fn from(r: Refusal) -> Self {
+        ToViewer::Bye { text: r.text, busy: r.busy }
+    }
+}
+
+fn busy() -> Refusal {
+    Refusal { text: "It is in use through another server. Try again when they are done.".into(), busy: true }
+}
 
 /// Current media key. Everyone watching holds the same one; it changes whenever somebody joins
 /// or leaves, so nobody can read what was sent before or after their visit.
@@ -102,7 +166,7 @@ struct Shared {
     viewers: Mutex<Viewers>,
     /// The owner's connection that shares with guests. Ends with it. Locked after `viewers`, and
     /// held while guests' access is given or taken, so none can slip in as sharing stops.
-    sharing: Mutex<Option<u32>>,
+    sharing: Mutex<Option<Id>>,
     trust: Trust,
     /// What the encoder produces now. Locked after `viewers`.
     codec: Mutex<Option<Codec>>,
@@ -111,13 +175,11 @@ struct Shared {
     screens: Mutex<Screens>,
     /// The display in the picture that viewers get, which is what their input refers to.
     shown: AtomicUsize,
-    /// To the relay, while connected.
-    cmd: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
-    /// Keys the relay has not been told to forget yet.
-    stale: Mutex<Vec<[u8; 32]>>,
+    links: Vec<Link>,
+    /// The link of everyone watching, or of the last who did. Changes with `viewers` locked.
+    active: AtomicUsize,
     wake: Condvar,
     media_key: RwLock<Arc<MediaKey>>,
-    session: RwLock<Option<Session>>,
     /// A keyframe is needed.
     idr: AtomicBool,
     /// Number of the newest keyframe sent, to ignore requests it already answers.
@@ -130,8 +192,8 @@ struct Shared {
     file_links: Semaphore,
     /// A microphone for apps here, if that is allowed, and who speaks. Locked after `viewers`.
     mic: Option<media::mic::Mic>,
-    speaker: Mutex<Option<u32>>,
-    input: mpsc::Sender<(u32, Input)>,
+    speaker: Mutex<Option<Id>>,
+    input: mpsc::Sender<(Id, Input)>,
     has_input: AtomicBool,
     clip: Option<Clipboard>,
     stopped: AtomicBool,
@@ -160,30 +222,31 @@ impl Shared {
         Some(Visit(self.clone(), token))
     }
 
-    fn tell(&self, m: HostCmd) {
-        if let Some(c) = &*self.cmd.lock().unwrap() {
-            let _ = c.send(m);
-        }
+    /// The link in use. Guests and their invites exist only there.
+    fn link(&self) -> &Link {
+        &self.links[self.active.load(Relaxed)]
     }
 
-    /// The machine itself refuses these keys already. This only tidies up at the relay.
-    fn revoke(&self, key: [u8; 32]) {
-        match &*self.cmd.lock().unwrap() {
-            Some(c) => drop(c.send(HostCmd::Revoke { key: wire::b64(&key) })),
-            None => self.stale.lock().unwrap().push(key),
-        }
+    fn session(&self) -> Option<Session> {
+        self.link().session.read().unwrap().clone()
+    }
+
+    /// Whether somebody watches through another link than this one.
+    fn taken(&self, viewers: &Viewers, link: usize) -> bool {
+        viewers.keys().any(|id| link_of(*id) != link)
     }
 
     /// Ends visits of guests: no more media from this moment, and a last message saying why.
     fn cut(&self, viewers: &mut Viewers, which: impl Fn(&ViewerState) -> bool, why: &str) {
-        let ids: Vec<u32> = viewers.iter().filter(|(_, v)| v.guest() && which(v)).map(|(i, _)| *i).collect();
-        for &viewer in &ids {
+        let ids: Vec<Id> = viewers.iter().filter(|(_, v)| v.guest() && which(v)).map(|(i, _)| *i).collect();
+        for id in &ids {
             // With its `out` gone, the viewer's task sends what is queued and finishes.
-            if let Some(v) = viewers.remove(&viewer) {
-                let _ = v.out.try_send(ToViewer::Bye { text: why.into() });
+            if let Some(v) = viewers.remove(id) {
+                let _ = v.out.try_send(ToViewer::Bye { text: why.into(), busy: false });
             }
             // For one that does not read its last message.
-            if let Some(c) = self.cmd.lock().unwrap().clone() {
+            let viewer = *id as u32;
+            if let Some(c) = self.links[link_of(*id)].cmd.lock().unwrap().clone() {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let _ = c.send(HostCmd::Drop { viewer });
@@ -268,13 +331,13 @@ impl Shared {
         self.announce_displays(&viewers);
     }
 
-    fn start_sharing(&self, viewers: &Viewers, id: u32) {
+    fn start_sharing(&self, viewers: &Viewers, id: Id) {
         {
             let mut s = self.sharing.lock().unwrap();
             if s.is_none() && viewers.get(&id).is_some_and(|v| !v.guest()) {
                 self.end_guests();
                 *s = Some(id);
-                self.trust.set_sharing(true);
+                self.trust.set_sharing(Some(&self.links[link_of(id)].server.url));
                 eprintln!("sharing with guests");
             }
         }
@@ -288,7 +351,7 @@ impl Shared {
                 return;
             }
             self.end_guests();
-            self.trust.set_sharing(false);
+            self.trust.set_sharing(None);
         }
         self.cut(viewers, |_| true, "The owner stopped sharing.");
         self.announce(viewers);
@@ -299,8 +362,8 @@ impl Shared {
     fn end_guests(&self) {
         match self.trust.end_guests() {
             Ok((keys, links)) => {
-                keys.into_iter().for_each(|k| self.revoke(k));
-                links.into_iter().for_each(|id| self.tell(HostCmd::Offer { id, secs: 0, proof: None }));
+                keys.into_iter().for_each(|k| self.link().revoke(k));
+                links.into_iter().for_each(|id| self.link().tell(HostCmd::Offer { id, secs: 0, proof: None }));
             }
             Err(e) => eprintln!("cannot remove guests: {e:#}"),
         }
@@ -316,13 +379,13 @@ impl Shared {
         }
         let secret = self.trust.invite()?;
         let secs = crate::trust::OFFER_SECS;
-        self.tell(HostCmd::Offer { id: e2e::pair_id(&secret), secs, proof: None });
+        self.link().tell(HostCmd::Offer { id: e2e::pair_id(&secret), secs, proof: None });
         Ok(ToViewer::Invite { secret: wire::b64(&secret), secs })
     }
 
     fn kick(&self, viewers: &mut Viewers, fingerprint: &str) -> Result<()> {
         if let Some(key) = self.trust.remove_guest(fingerprint)? {
-            self.revoke(key);
+            self.link().revoke(key);
             self.cut(viewers, |v| v.key == key, "The owner ended your access.");
             eprintln!("guest {fingerprint} was removed");
         }
@@ -349,31 +412,35 @@ impl Shared {
 
     fn forget_guest(&self, key: &[u8; 32]) {
         match self.trust.remove_guest(&e2e::fingerprint(key)) {
-            Ok(Some(key)) => self.revoke(key),
+            Ok(Some(key)) => self.link().revoke(key),
             Ok(None) => {}
             Err(e) => eprintln!("cannot remove a guest: {e:#}"),
         }
     }
 
-    /// Adds a viewer, or says why a guest may not watch.
-    fn admit(&self, id: u32, v: ViewerState) -> std::result::Result<(), String> {
+    /// Adds a viewer, or says why they may not watch.
+    fn admit(&self, id: Id, v: ViewerState) -> std::result::Result<(), Refusal> {
         let mut viewers = self.viewers.lock().unwrap();
+        if self.taken(&viewers, link_of(id)) {
+            return Err(busy());
+        }
         if v.guest() {
             // Looked up again, as sharing may have stopped since the handshake.
             if self.sharing.lock().unwrap().is_none() || self.trust.role(&v.key) != Some(Role::Guest) {
-                return Err("The owner stopped sharing.".into());
+                return Err("The owner stopped sharing.".to_string().into());
             }
             if let Some(c) = *self.codec.lock().unwrap()
                 && !v.codecs.contains(&c)
             {
                 self.forget_guest(&v.key);
                 self.announce(&viewers);
-                return Err(cannot_play(c));
+                return Err(cannot_play(c).into());
             }
         }
         if !v.guest() {
             let _ = v.out.try_send(self.displays());
         }
+        self.active.store(link_of(id), Relaxed);
         viewers.insert(id, v);
         self.rekey(&viewers);
         if self.sharing.lock().unwrap().is_some() {
@@ -384,7 +451,7 @@ impl Shared {
         Ok(())
     }
 
-    fn leave(&self, id: u32) {
+    fn leave(&self, id: Id) {
         let mut viewers = self.viewers.lock().unwrap();
         if viewers.remove(&id).is_some() {
             self.rekey(&viewers);
@@ -399,7 +466,7 @@ impl Shared {
     }
 
     /// Gives the microphone to viewer `id`, or takes it back.
-    fn speak(&self, viewers: &Viewers, id: u32, on: bool) {
+    fn speak(&self, viewers: &Viewers, id: Id, on: bool) {
         let Some(mic) = &self.mic else { return };
         let mut speaker = self.speaker.lock().unwrap();
         if on {
@@ -697,7 +764,7 @@ fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
     let interval = Duration::from_secs(1) / sh.cfg.share.fps;
     let mut parity_buf = Vec::new();
     while let Ok(f) = rx.recv() {
-        let Some(session) = sh.session.read().unwrap().clone() else { continue };
+        let Some(session) = sh.session() else { continue };
         let (target, parity) = sh.budget();
         let mk = sh.media_key.read().unwrap().clone();
         let id = sh.next_frame.fetch_add(1, Relaxed);
@@ -759,7 +826,7 @@ fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
     let send = move |pcm: &[f32]| {
         let now = sh.millis();
         enc.push(pcm, |opus, ago| {
-            let Some(session) = sh.session.read().unwrap().clone() else { return };
+            let Some(session) = sh.session() else { return };
             let mk = sh.media_key.read().unwrap().clone();
             let seq = sh.audio_seq.fetch_add(1, Relaxed);
             let mut p = Vec::with_capacity(opus.len() + 24);
@@ -791,8 +858,8 @@ fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
 }
 
 /// Applies input, and lets go of anything a viewer still held when it left.
-async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: mpsc::Receiver<(u32, Input)>) -> mpsc::Receiver<(u32, Input)> {
-    let mut held: HashMap<u32, HashSet<Held>> = HashMap::new();
+async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: mpsc::Receiver<(Id, Input)>) -> mpsc::Receiver<(Id, Input)> {
+    let mut held: HashMap<Id, HashSet<Held>> = HashMap::new();
     let mut later = None;
     let mut at = None;
     loop {
@@ -871,7 +938,16 @@ fn note(set: &mut HashSet<Held>, what: Held, down: bool) {
 }
 
 pub async fn run(cfg: Config) -> Result<()> {
-    let id = Arc::new(cfg.identity()?);
+    // One that was just told to stop takes a moment.
+    let until = Instant::now() + Duration::from_secs(3);
+    let _only = loop {
+        match config::lock(&cfg.dir)? {
+            Some(l) => break l,
+            None if Instant::now() > until => bail!("this screen is already being shared; stop that first"),
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let ids = cfg.servers().iter().map(|s| Ok(Arc::new(s.identity(false)?))).collect::<Result<Vec<_>>>()?;
     let (input_tx, mut input_rx) = mpsc::channel(1024);
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
     let folder = cfg.share.files.then(files::Folder::new).transpose()?.map(Arc::new);
@@ -886,7 +962,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let trust = Trust::new(&cfg.dir);
     // Left over if this program was cut short while it shared with guests.
     let (left, _) = trust.end_guests()?;
-    trust.set_sharing(false);
+    trust.set_sharing(None);
     let sh = Arc::new(Shared {
         unlocked: Default::default(),
         sharing: Mutex::new(None),
@@ -895,13 +971,12 @@ pub async fn run(cfg: Config) -> Result<()> {
         guest_idr: Mutex::new(None),
         screens: Default::default(),
         shown: AtomicUsize::new(0),
-        cmd: Mutex::new(None),
-        stale: Mutex::new(left),
+        links: cfg.servers().into_iter().map(|s| Link::new(s, left.clone())).collect(),
+        active: AtomicUsize::new(0),
         start: Instant::now(),
         viewers: Default::default(),
         wake: Condvar::new(),
         media_key: RwLock::new(new_key(0)),
-        session: RwLock::new(None),
         idr: AtomicBool::new(true),
         last_key: AtomicU32::new(0),
         next_frame: AtomicU32::new(1),
@@ -927,8 +1002,10 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
     });
 
-    let s = sh.clone();
-    let relay = tokio::spawn(async move { relay_loop(s, id).await });
+    let mut relays = tokio::task::JoinSet::new();
+    for (link, id) in ids.into_iter().enumerate() {
+        relays.spawn(relay_loop(sh.clone(), link, id));
+    }
     let media = async {
         loop {
             let (pipe, inj) = media::open(&sh.cfg.media()).await?;
@@ -962,7 +1039,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     };
     let r = tokio::select! {
         r = media => r,
-        r = relay => r.map_err(Into::into).flatten(),
+        Some(r) = relays.join_next() => r.map_err(Into::into).flatten(),
         _ = async {
             // Starting again would undo a stop from the desktop, as the saved permission needs no
             // dialog. So that ends the program.
@@ -977,8 +1054,10 @@ pub async fn run(cfg: Config) -> Result<()> {
         _ = stop_signal() => {
             sh.stop_sharing(&mut sh.viewers.lock().unwrap());
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(s) = sh.session.read().unwrap().as_ref() {
-                s.close(0, b"sharing stopped");
+            for l in &sh.links {
+                if let Some(s) = l.session.read().unwrap().as_ref() {
+                    s.close(0, b"sharing stopped");
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             // The media thread may sit in a system call; nothing it holds needs a clean exit.
@@ -1000,48 +1079,52 @@ async fn stop_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn relay_loop(sh: Arc<Shared>, id: Arc<Identity>) -> Result<()> {
+async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<()> {
+    let l = &sh.links[link];
     let mut wait = 1;
     loop {
         let began = Instant::now();
-        let e = match serve(&sh, &id).await {
+        let e = match serve(&sh, link, &id).await {
             Ok(()) => anyhow::anyhow!("connection closed"),
             Err(e) => e,
         };
-        *sh.session.write().unwrap() = None;
-        *sh.cmd.lock().unwrap() = None;
+        *l.session.write().unwrap() = None;
+        *l.cmd.lock().unwrap() = None;
         {
             let mut v = sh.viewers.lock().unwrap();
-            sh.stop_sharing(&mut v);
-            v.clear();
+            // Whoever watches through another relay stays.
+            if !sh.taken(&v, link) {
+                sh.stop_sharing(&mut v);
+                v.clear();
+            }
         }
         if began.elapsed() > Duration::from_secs(30) {
             wait = 1;
         }
-        eprintln!("{e:#}; trying again in {wait} s");
+        let which = if sh.links.len() > 1 { format!("{}: ", l.server.url) } else { String::new() };
+        eprintln!("{which}{e:#}; trying again in {wait} s");
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(30);
     }
 }
 
-async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
-    let cfg = &sh.cfg;
-    let mut c = net::connect(&cfg.server, cfg.server_key.as_deref(), cfg.share.max_mbps).await?;
+async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> {
+    let l = &sh.links[link];
+    let mut c = net::connect(&l.server.url, l.server.key.as_deref(), sh.cfg.share.max_mbps).await?;
     let AuthResult { name, url, .. } = c.auth(id, "host", None).await?;
     let name = name.context("the relay sent no name")?;
-    crate::config::write_private(&cfg.dir.join("name"), name.as_bytes())?;
-    crate::config::save_page(&cfg.dir, url.as_deref())?;
-    eprintln!("sharing as {name} through {}", cfg.server);
+    l.server.save(&name, url.as_deref())?;
+    eprintln!("sharing as {name} through {}", l.server.url);
     let need = packet::VIDEO_HEADER + fec::SHARD;
     if c.session.max_datagram_size() < need {
         bail!("this network carries only {} byte packets, {need} are needed", c.session.max_datagram_size());
     }
-    *sh.session.write().unwrap() = Some(c.session.clone());
+    *l.session.write().unwrap() = Some(c.session.clone());
 
     let (cmd, mut cmds) = mpsc::unbounded_channel::<HostCmd>();
-    *sh.cmd.lock().unwrap() = Some(cmd.clone());
-    let stale = std::mem::take(&mut *sh.stale.lock().unwrap());
-    stale.into_iter().for_each(|k| sh.revoke(k));
+    *l.cmd.lock().unwrap() = Some(cmd.clone());
+    let stale = std::mem::take(&mut *l.stale.lock().unwrap());
+    stale.into_iter().for_each(|k| l.revoke(k));
     let mut w = c.w;
     let commands = async {
         while let Some(m) = cmds.recv().await {
@@ -1055,22 +1138,26 @@ async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
         let mut told: HashSet<String> = HashSet::new();
         let mut listed = vec![];
         loop {
-            for o in trust.offers() {
+            let guests_here = sh.sharing.lock().unwrap().is_some_and(|id| link_of(id) == link);
+            for o in trust.offers().into_iter().filter(|o| o.role == Role::Owner || guests_here) {
                 let id = e2e::pair_id(&o.secret);
                 if told.insert(id.clone()) {
                     let proof = (o.role == Role::Owner).then(|| e2e::host_proof(&o.secret, &name, &id_key));
                     let _ = cmd.send(HostCmd::Offer { id, secs: o.left, proof });
                 }
             }
-            {
+            'watched: {
                 let mut v = sh.viewers.lock().unwrap();
+                if sh.taken(&v, link) {
+                    break 'watched; // left to that link
+                }
                 let by = *sh.sharing.lock().unwrap();
                 if by.is_some_and(|id| v.get(&id).is_none_or(|v| v.heard.elapsed() > SILENCE)) {
                     sh.stop_sharing(&mut v);
                 }
                 // Someone may have been removed with `kick`.
                 let gone: Vec<[u8; 32]> = v.values().filter(|v| v.guest() && trust.role(&v.key).is_none()).map(|v| v.key).collect();
-                gone.iter().for_each(|k| sh.revoke(*k));
+                gone.iter().for_each(|k| l.revoke(*k));
                 sh.cut(&mut v, |v| gone.contains(&v.key), "The owner ended your access.");
                 let now = sh.guests(&v);
                 if now != listed {
@@ -1080,7 +1167,7 @@ async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
             }
             // Or with `unpair`.
             let gone: Vec<(u32, [u8; 32])> = sh.viewers.lock().unwrap().iter()
-                .filter(|(_, v)| trust.role(&v.key).is_none()).map(|(i, v)| (*i, v.key)).collect();
+                .filter(|(i, v)| link_of(**i) == link && trust.role(&v.key).is_none()).map(|(i, v)| (*i as u32, v.key)).collect();
             for (viewer, key) in gone {
                 let _ = cmd.send(HostCmd::Revoke { key: wire::b64(&key) });
                 let _ = cmd.send(HostCmd::Drop { viewer });
@@ -1090,14 +1177,14 @@ async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
     };
     let datagrams = async {
         while let Ok(d) = c.session.read_datagram().await {
-            on_datagram(sh, &d);
+            on_datagram(sh, link, &d);
         }
     };
     let accept = async {
         while let Ok((w, r)) = c.session.accept_bi().await {
             let (sh, id, cmd) = (sh.clone(), id.clone(), cmd.clone());
             tokio::spawn(async move {
-                if let Err(e) = viewer(sh, id, cmd, w, r).await {
+                if let Err(e) = viewer(sh, link, id, cmd, w, r).await {
                     eprintln!("viewer: {e:#}");
                 }
             });
@@ -1112,11 +1199,11 @@ async fn serve(sh: &Arc<Shared>, id: &Arc<Identity>) -> Result<()> {
     Err(c.session.closed().await.into())
 }
 
-fn on_datagram(sh: &Shared, d: &[u8]) {
+fn on_datagram(sh: &Shared, link: usize, d: &[u8]) {
     if d.len() < 9 || d[4] != packet::INPUT {
         return;
     }
-    let id = u32::from_be_bytes(d[..4].try_into().unwrap());
+    let id = id_of(link, u32::from_be_bytes(d[..4].try_into().unwrap()));
     let ctr = u32::from_be_bytes(d[5..9].try_into().unwrap());
     let mut viewers = sh.viewers.lock().unwrap();
     let Some(v) = viewers.get_mut(&id) else { return };
@@ -1158,10 +1245,12 @@ pub async fn send_sealed(w: &mut SendStream, key: &Key, n: &mut u64, mut body: V
 }
 
 /// One viewer, from handshake to goodbye.
-async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<HostCmd>, mut w: SendStream, mut r: RecvStream) -> Result<()> {
-    let vid = frame::read_json::<ViewerOpen>(&mut r).await?.viewer;
+async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::UnboundedSender<HostCmd>, mut w: SendStream, mut r: RecvStream) -> Result<()> {
+    let number = frame::read_json::<ViewerOpen>(&mut r).await?.viewer;
+    let vid = id_of(link, number);
     let trust = &sh.trust;
-    let (keys, who, role) = tokio::time::timeout(Duration::from_secs(10), async {
+    let taken = || sh.taken(&sh.viewers.lock().unwrap(), link);
+    let (keys, who, role, refused) = tokio::time::timeout(Duration::from_secs(10), async {
         let hello: e2e::Hello = frame::read_json(&mut r).await?;
         let (pending, reply) = e2e::host_reply(&id, &hello)?;
         frame::write_json(&mut w, &reply).await?;
@@ -1172,6 +1261,10 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
         // A guest who comes with a link may become an owner by it.
         let known = role == Some(Role::Owner) || role == Some(Role::Guest) && fin.mac.is_none();
         let (keys, used) = pending.finish(&fin, known, &secrets)?;
+        // Before a code is used up, so that it still works when the machine is free.
+        if taken() {
+            return Ok((keys, who, role.unwrap_or_default(), true));
+        }
         if let Some(i) = used {
             {
                 let sharing = sh.sharing.lock().unwrap();
@@ -1184,15 +1277,21 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
                 trust.add(&who, roles[i])?;
             }
             role = Some(roles[i]);
-            let _ = cmd.send(HostCmd::Offer { id: e2e::pair_id(&secrets[i]), secs: 0, proof: None });
+            for l in &sh.links {
+                l.tell(HostCmd::Offer { id: e2e::pair_id(&secrets[i]), secs: 0, proof: None });
+            }
             let _ = cmd.send(HostCmd::Grant { key: wire::b64(&who) });
             eprintln!("{} {}", if roles[i] == Role::Guest { "let in guest" } else { "paired with" }, e2e::fingerprint(&who));
         }
-        anyhow::Ok((keys, who, role.context("no role")?))
+        anyhow::Ok((keys, who, role.context("no role")?, false))
     })
     .await??;
 
     let (mut nr, mut nw) = (0u64, 0u64);
+    if refused {
+        eprintln!("{} has to wait: in use through another server", e2e::fingerprint(&who));
+        return refuse(busy(), &keys.h2v, &mut nw, &mut w, &mut r).await;
+    }
     let mut read = async |r: &mut RecvStream| -> Result<Vec<u8>> {
         let mut b = frame::read(r).await?;
         let len = keys.v2h.open(0, nr, &[], &mut b)?.len();
@@ -1208,7 +1307,7 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
         ToHost::Files { unlock } => {
             let visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
             let locked = lock.is_some() && visit.is_none();
-            return file_link(sh, who, guest, locked, keys, nr, w, r).await;
+            return file_link(sh.clone(), link, who, guest, locked, keys, nr, w, r).await;
         }
         _ => bail!("expected a hello"),
     };
@@ -1241,12 +1340,10 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
             eprintln!("wrong PIN from {}", e2e::fingerprint(&who));
             if trust.tries_left(&who)? == 0 {
                 trust.remove(&e2e::fingerprint(&who))?;
-                sh.revoke(who);
+                sh.links[link].revoke(who);
                 eprintln!("{} is no longer paired, after too many wrong PINs", e2e::fingerprint(&who));
-                let bye = ToViewer::Bye { text: "The PIN was wrong too often, so this browser is no longer paired. Run \"deskstream pair\" on the machine to pair it again.".into() };
-                let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(&mut w, &keys.h2v, &mut nw, serde_json::to_vec(&bye)?)).await;
-                goodbye(&mut w, &mut r).await;
-                return Ok(());
+                let why = "The PIN was wrong too often, so this browser is no longer paired. Run \"deskstream pair\" on the machine to pair it again.".to_string();
+                return refuse(why.into(), &keys.h2v, &mut nw, &mut w, &mut r).await;
             }
         }
         // It may have been unpaired while the PIN was typed.
@@ -1261,7 +1358,7 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
     }
     let s = &sh.cfg.share;
     let info = ToViewer::Info {
-        name: std::fs::read_to_string(sh.cfg.dir.join("name")).unwrap_or_default(),
+        name: sh.links[link].server.name().unwrap_or_default(),
         input: !guest && sh.has_input.load(Relaxed),
         clipboard: !guest && s.clipboard,
         audio: s.audio,
@@ -1287,13 +1384,10 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
         role,
         heard: Instant::now(),
     });
-    if let Err(text) = admitted {
-        let bye = serde_json::to_vec(&ToViewer::Bye { text })?;
-        let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(&mut w, &keys.h2v, &mut nw, bye)).await;
-        goodbye(&mut w, &mut r).await;
-        return Ok(());
+    if let Err(why) = admitted {
+        return refuse(why, &keys.h2v, &mut nw, &mut w, &mut r).await;
     }
-    let _ = cmd.send(HostCmd::Active { viewer: vid });
+    let _ = cmd.send(HostCmd::Active { viewer: number });
     eprintln!("{} {} is watching", if guest { "guest" } else { "viewer" }, e2e::fingerprint(&who));
 
     let writer = async {
@@ -1388,7 +1482,7 @@ async fn viewer(sh: Arc<Shared>, id: Arc<Identity>, cmd: mpsc::UnboundedSender<H
 }
 
 /// A connection for files. It never becomes active at the relay, so no media is sent to it.
-async fn file_link(sh: Arc<Shared>, who: [u8; 32], guest: bool, locked: bool, keys: e2e::SessionKeys, nr: u64, mut w: SendStream, mut r: RecvStream) -> Result<()> {
+async fn file_link(sh: Arc<Shared>, link: usize, who: [u8; 32], guest: bool, locked: bool, keys: e2e::SessionKeys, nr: u64, mut w: SendStream, mut r: RecvStream) -> Result<()> {
     let slot = sh.file_links.try_acquire();
     let refusal = match (&sh.folder, &slot) {
         _ if guest => Some("Guests can only watch.".to_string()),
@@ -1407,13 +1501,21 @@ async fn file_link(sh: Arc<Shared>, who: [u8; 32], guest: bool, locked: bool, ke
         return Ok(());
     }
     let folder = sh.folder.clone().context("no folder")?;
-    let allowed = || sh.trust.role(&who) == Some(Role::Owner);
+    let allowed = || sh.trust.role(&who) == Some(Role::Owner) && !sh.taken(&sh.viewers.lock().unwrap(), link);
     let res = files::serve(folder, sh.file_pace.clone(), allowed, keys, nr, &mut w, &mut r).await;
     // As with viewers, a closed stream is the usual end.
     match res {
         Err(e) if e.is::<std::io::Error>() => Ok(()),
         r => r.context("files"),
     }
+}
+
+/// Says why somebody may not watch, as the last message.
+async fn refuse(why: Refusal, key: &Key, n: &mut u64, w: &mut SendStream, r: &mut RecvStream) -> Result<()> {
+    let bye = serde_json::to_vec(&ToViewer::from(why))?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), send_sealed(w, key, n, bye)).await;
+    goodbye(w, r).await;
+    Ok(())
 }
 
 /// Lets the last message arrive: closing at once could overtake it at the relay.
@@ -1430,7 +1532,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ds-share-{}", wire::b64(&wire::random::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("client.toml");
-        std::fs::write(&file, crate::config::template("https://127.0.0.1", None)).unwrap();
+        std::fs::write(&file, config::add_server(&config::template("https://127.0.0.1", None), "https://127.0.0.2", None)).unwrap();
         let cfg = crate::config::load(&file).unwrap();
         let sh = Shared {
             unlocked: Default::default(),
@@ -1440,14 +1542,13 @@ mod tests {
             guest_idr: Mutex::new(None),
             screens: Default::default(),
             shown: AtomicUsize::new(0),
-            cmd: Mutex::new(None),
-            stale: Mutex::new(vec![]),
+            links: cfg.servers().into_iter().map(|s| Link::new(s, vec![])).collect(),
+            active: AtomicUsize::new(0),
             start: Instant::now(),
             viewers: Default::default(),
             wake: Condvar::new(),
             media_key: RwLock::new(new_key(0)),
-            session: RwLock::new(None),
-            idr: AtomicBool::new(false),
+                idr: AtomicBool::new(false),
             last_key: AtomicU32::new(0),
             next_frame: AtomicU32::new(1),
             audio_seq: AtomicU32::new(0),
@@ -1544,7 +1645,7 @@ mod tests {
 
     fn bye(rx: &mut mpsc::Receiver<ToViewer>) -> Option<String> {
         while let Ok(m) = rx.try_recv() {
-            if let ToViewer::Bye { text } = m {
+            if let ToViewer::Bye { text, .. } = m {
                 return Some(text);
             }
         }
@@ -1575,7 +1676,7 @@ mod tests {
         for n in [2, 3] {
             sh.trust.add(&[n; 32], Role::Guest).unwrap();
             let (g, rx) = someone(n, Role::Guest, BOTH);
-            sh.admit(n as u32, g).unwrap();
+            sh.admit(n as Id, g).unwrap();
             guests.push(rx);
         }
         let epoch = sh.media_key.read().unwrap().epoch;
@@ -1591,6 +1692,37 @@ mod tests {
         assert!(bye(&mut guests[1]).is_some() && sh.viewers.lock().unwrap().is_empty());
         assert!(sh.trust.guests().is_empty() && sh.trust.offers().is_empty() && !sh.trust.sharing());
         assert_eq!(sh.trust.role(&[1; 32]), Some(Role::Owner));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_server_at_a_time() {
+        let (sh, dir) = shared();
+        let (home, away) = (id_of(0, 7), id_of(1, 7));
+        assert_eq!((link_of(home), link_of(away), away as u32), (0, 1, 7));
+        sh.admit(home, someone(1, Role::Owner, BOTH).0).unwrap();
+        assert!(sh.admit(away, someone(2, Role::Owner, BOTH).0).unwrap_err().busy);
+        sh.admit(id_of(0, 8), someone(3, Role::Owner, BOTH).0).unwrap();
+        sh.leave(home);
+        assert!(sh.admit(away, someone(2, Role::Owner, BOTH).0).unwrap_err().busy, "one is still there");
+        sh.leave(id_of(0, 8));
+        assert_eq!(sh.active.load(Relaxed), 0);
+        sh.admit(away, someone(2, Role::Owner, BOTH).0).unwrap();
+        assert_eq!(sh.active.load(Relaxed), 1);
+        assert!(sh.admit(home, someone(1, Role::Owner, BOTH).0).unwrap_err().busy);
+
+        // Guests come the same way as who invites them.
+        sh.start_sharing(&sh.viewers.lock().unwrap(), away);
+        assert_eq!(sh.trust.sharing_at().as_deref(), Some("https://127.0.0.2"));
+        sh.trust.add(&[4; 32], Role::Guest).unwrap();
+        assert!(sh.admit(id_of(0, 9), someone(4, Role::Guest, BOTH).0).unwrap_err().busy);
+        sh.admit(id_of(1, 9), someone(4, Role::Guest, BOTH).0).unwrap();
+        sh.leave(home);
+        assert_eq!(sh.viewers.lock().unwrap().len(), 2, "an old visit elsewhere ends nothing");
+        sh.leave(away);
+        assert!(sh.viewers.lock().unwrap().is_empty());
+        assert_eq!(*sh.links[1].stale.lock().unwrap(), [[4; 32]]);
+        assert!(sh.links[0].stale.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1611,7 +1743,7 @@ mod tests {
         sh.set_codec(Codec::Hevc);
         assert!(bye(&mut rx).unwrap().contains("HEVC") && sh.trust.guests().is_empty());
         sh.trust.add(&[3; 32], Role::Guest).unwrap();
-        assert!(sh.admit(3, someone(3, Role::Guest, &[Codec::H264]).0).unwrap_err().contains("HEVC"));
+        assert!(sh.admit(3, someone(3, Role::Guest, &[Codec::H264]).0).unwrap_err().text.contains("HEVC"));
         assert!(sh.trust.guests().is_empty());
 
         assert!(sh.may_ask_idr(Role::Guest) && !sh.may_ask_idr(Role::Guest) && sh.may_ask_idr(Role::Owner));
@@ -1632,7 +1764,9 @@ mod tests {
             let mut body = vec![1, 0, 1, 0, 1];
             Key::new(&[id as u8; 32]).seal(packet::INPUT, 1, &[packet::INPUT], &mut body, 0);
             let d = [&id.to_be_bytes()[..], &[packet::INPUT], &1u32.to_be_bytes(), &body].concat();
-            on_datagram(&sh, &d);
+            on_datagram(&sh, 0, &d);
+            assert!(rx.len() <= 1);
+            on_datagram(&sh, 1, &d);
             assert_eq!(rx.try_recv().is_ok(), arrives, "viewer {id}");
         }
         std::fs::remove_dir_all(dir).unwrap();

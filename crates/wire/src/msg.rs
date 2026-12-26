@@ -116,8 +116,13 @@ pub enum ToViewer {
     Displays { list: Vec<Display>, current: usize },
     /// To owners. Whether somebody's microphone is on, and whether it is this viewer's.
     Mic { on: bool, yours: bool },
-    /// Last message: this viewer's access has ended, and trying again is pointless.
-    Bye { text: String },
+    /// Last message: this viewer's access has ended, and trying again is pointless. Unless `busy`:
+    /// somebody uses the machine through another relay, and it is free again when they leave.
+    Bye {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]

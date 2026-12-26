@@ -152,6 +152,19 @@ gpu = ""                # Linux: "/dev/dri/renderD129" with more than one GPU
 zero_copy = false       # Linux, AMD/Intel: skip the copy through memory. Experimental
 ```
 
+### Several servers
+
+`deskstream join` with another address adds that server and keeps the first, for example one at home and one on a VPS. The machine is then online at all of them, and `deskstream pair` prints a link for each. Settings, paired browsers and the PIN are shared.
+
+Only one is used at a time. While somebody watches through one server, the others answer that the machine is busy until everyone there has left. Several people can still watch together through the same server.
+
+```sh
+deskstream servers          # list them
+deskstream leave ADDRESS    # remove one
+```
+
+After `join` or `leave`, restart `deskstream share` if it was running. The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
+
 ### Finding the best settings
 
 `deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Stop `share` while it runs, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
@@ -221,6 +234,7 @@ node tests/vectors.mjs                                  # JavaScript against Rus
 node tests/record.mjs                                   # recordings, checked with FFmpeg
 cargo build --release --bins --examples
 node tests/e2e.mjs                                      # relay, client and Chrome; needs playwright
+node tests/servers.mjs                                  # one machine at two relays
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps

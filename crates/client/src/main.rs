@@ -27,7 +27,9 @@ deskstream [--config FILE] COMMAND
   pin [--remove]      set a PIN that paired browsers must enter on every visit
   invite              print a link that lets one guest watch, while sharing with guests is on
   kick FINGERPRINT    remove a guest
-  view NAME           open another machine in the browser
+  servers             list the servers this machine is online at
+  leave ADDRESS       remove one
+  view NAME [ADDRESS] open another machine in the browser
   tune [--apply]      test the network and this machine, and suggest the best settings
   bench [SECONDS]     measure capture and encoding of the real screen
   enroll URL CODE [--server-key KEY]
@@ -90,8 +92,9 @@ fn main() -> Result<()> {
             if !t.sharing() {
                 bail!("sharing with guests is off; open this machine in a paired browser and click Share");
             }
-            let name = std::fs::read_to_string(cfg.dir.join("name")).context("start `deskstream share` first")?;
-            println!("{}\n\nIt lets one guest watch, and works for 5 minutes.", link(&cfg, &name, &t.invite()?)?);
+            // Guests come the way the owner did.
+            let at = t.sharing_at().and_then(|u| cfg.find(&u)).unwrap_or_else(|| cfg.servers().remove(0));
+            println!("{}\n\nIt lets one guest watch, and works for 5 minutes.", link(&at, &t.invite()?)?);
             Ok(())
         }
         ["kick", fp] => {
@@ -102,9 +105,25 @@ fn main() -> Result<()> {
             println!("Removed. If the guest is watching, that ends within a few seconds.");
             Ok(())
         }
-        ["view", name] => {
+        ["servers"] => {
+            for s in config::load(&path)?.servers() {
+                println!("{}\t{}", s.url, s.name().map_or("not connected yet".into(), |n| format!("as {n}")));
+            }
+            Ok(())
+        }
+        ["leave", address] => {
+            // As written in the config, or as given to `join`.
             let cfg = config::load(&path)?;
-            open_browser(&format!("{}/#view={name}", cfg.page()))
+            let url = if cfg.find(address).is_some() { address.to_string() } else { join::parse(address)?.0 };
+            let gone = config::remove_server(&path, &url)?;
+            println!("Left {}. If this screen is being shared, restart `deskstream share`.", gone.url);
+            Ok(())
+        }
+        ["view", name] => open_browser(&format!("{}/#view={name}", config::load(&path)?.servers()[0].page())),
+        ["view", name, address] => {
+            let url = join::parse(address)?.0;
+            let at = config::load(&path)?.find(&url).with_context(|| format!("{url} is not one of `deskstream servers`"))?;
+            open_browser(&format!("{}/#view={name}", at.page()))
         }
         ["tune"] => rt()?.block_on(tune::run(config::load(&path)?, &path, false)),
         ["tune", "--apply"] => rt()?.block_on(tune::run(config::load(&path)?, &path, true)),
@@ -115,15 +134,22 @@ fn main() -> Result<()> {
 }
 
 async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<String>) -> Result<()> {
+    let path = &std::path::absolute(path)?;
     let dir = path.parent().context("bad config path")?;
     std::fs::create_dir_all(dir)?;
-    let id = config::identity(&dir.join("device.key"), true)?;
+    let old = path.exists().then(|| config::load(path)).transpose()?;
+    let place = config::Server::place(dir, old.as_ref(), url);
+    let id = place.identity(true)?;
     let mut c = net::connect(url, pin.as_deref(), 10).await?;
     let r: AuthResult = c.auth(&id, "enroll", Some(code)).await?;
     let name = r.name.context("the relay sent no name")?;
-    config::save_page(dir, r.url.as_deref())?;
-    if path.exists() {
-        println!("Enrolled as {name}. {} was kept; check that server = \"{url}\".", path.display());
+    place.save(&name, r.url.as_deref())?;
+    if let Some(old) = old {
+        if old.find(url).is_none() {
+            std::fs::write(path, config::add_server(&std::fs::read_to_string(path)?, url, pin.as_deref()))?;
+            config::load(path)?;
+        }
+        println!("Enrolled as {name}. The other settings in {} were kept.", path.display());
     } else {
         std::fs::write(path, config::template(url, pin.as_deref()))?;
         println!("Enrolled as {name}. Review {} and then run: deskstream share", path.display());
@@ -131,26 +157,31 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
     Ok(())
 }
 
-fn link(cfg: &config::Config, name: &str, secret: &[u8]) -> Result<String> {
-    let key = wire::b64(&cfg.identity()?.public());
-    Ok(format!("{}/#pair={}.{key}.{}", cfg.page(), name.trim(), wire::b64(secret)))
+fn link(at: &config::Server, secret: &[u8]) -> Result<String> {
+    let name = at.name().with_context(|| format!("this machine was not connected to {} yet", at.url))?;
+    let key = wire::b64(&at.identity(false)?.public());
+    Ok(format!("{}/#pair={name}.{key}.{}", at.page(), wire::b64(secret)))
 }
 
 /// How to pair one browser with this machine: by typing a code, or with a link.
-pub fn pair_text(cfg: &config::Config, name: &str, code: &str, secret: &[u8]) -> Result<String> {
-    let server = cfg.page();
+pub fn pair_text(at: &[config::Server], code: &str, secret: &[u8]) -> Result<String> {
+    let pages: Vec<String> = at.iter().map(config::Server::page).collect();
+    let links = at.iter().map(|s| link(s, secret)).collect::<Result<Vec<_>>>()?;
+    let these = if links.len() == 1 { "this link" } else { "one of these links" };
     Ok(format!(
-        "On the device to watch from, open  {server}  and type this code:\n\n  {code}\n\nOr open this link:\n\n  {}\n",
-        link(cfg, name, secret)?
+        "On the device to watch from, open  {}  and type this code:\n\n  {code}\n\nOr open {these}:\n\n  {}\n",
+        pages.join("  or  "), links.join("\n  ")
     ))
 }
 
 fn pair(cfg: config::Config) -> Result<()> {
-    let name = std::fs::read_to_string(cfg.dir.join("name"))
-        .context("start `deskstream share` once before pairing, so that this machine knows its name")?;
+    let at: Vec<_> = cfg.servers().into_iter().filter(|s| s.name().is_some()).collect();
+    if at.is_empty() {
+        bail!("start `deskstream share` once before pairing, so that this machine knows its name");
+    }
     let t = trust::Trust::new(&cfg.dir);
     let (code, secret) = t.offer()?;
-    println!("{}", pair_text(&cfg, &name, &code, &secret)?);
+    println!("{}", pair_text(&at, &code, &secret)?);
     println!("They work once, for 5 minutes, while sharing runs. Anyone who has them can use them, so keep them private.");
     let before = t.all().len();
     for _ in 0..trust::OFFER_SECS {
