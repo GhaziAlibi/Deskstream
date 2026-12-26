@@ -1,0 +1,48 @@
+# Installs, updates and removes Deskstream with the real installer. For a throwaway Windows, as it
+# changes the PATH of the current user.  tests/windows-installer.ps1 SETUP_EXE
+param([Parameter(Mandatory)][string]$Setup)
+$ErrorActionPreference = 'Stop'
+$dir = "$env:LOCALAPPDATA\Programs\Deskstream"
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Deskstream'
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Deskstream.lnk"
+$environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+
+function Check($what, [bool]$ok) { if (-not $ok) { throw "FAIL  $what" }; Write-Host "ok    $what" }
+function UserPath { [string]$environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+function Install { (Start-Process $Setup '/S' -Wait -PassThru).ExitCode }
+
+# Longer than NSIS can hold, and with a variable that must stay one.
+$before = '%USERPROFILE%\my tools;' + ((1..80 | ForEach-Object { "C:\some\quite\long\folder\number\$_" }) -join ';')
+$environment.SetValue('Path', $before, 'ExpandString')
+New-Item -ItemType Directory -Force "$env:APPDATA\deskstream" | Out-Null
+Set-Content "$env:APPDATA\deskstream\client.toml" 'server = "https://a.example"'
+
+Check 'installs without questions' ((Install) -eq 0)
+Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join ADDRESS')
+Check 'PATH has the folder at the end, and the rest unchanged' ((UserPath) -ceq "$before;$dir")
+Check 'PATH still expands variables' ($environment.GetValueKind('Path') -eq 'ExpandString')
+$mine = $env:PATH
+$env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+Check 'a new terminal finds the command' ((where.exe deskstream) -contains "$dir\deskstream.exe")
+$env:PATH = $mine
+Check 'is in the Start menu' (Test-Path $link)
+Check 'is in the list of apps' ((Get-ItemProperty $uninstall).DisplayName -eq 'Deskstream')
+Check 'does not start at login unless asked to' (-not (Get-ItemProperty $run -ErrorAction Ignore).Deskstream)
+
+Check 'installs over itself' ((Install) -eq 0)
+Check 'PATH has the folder once' ((UserPath) -ceq "$before;$dir")
+
+$inUse = [IO.File]::Open("$dir\deskstream.exe", 'Open', 'Read', 'Read')
+Check 'stops when the program is in use' ((Install) -eq 2)
+$inUse.Close()
+
+Set-Content "$dir\mine.txt" 'not from the installer'
+Start-Process "$dir\uninstall.exe" '/S' -Wait
+# The uninstaller goes on from a copy of itself.
+for ($i = 0; $i -lt 60 -and (Test-Path $uninstall); $i++) { Start-Sleep -Milliseconds 500 }
+Start-Sleep 1
+Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
+Check 'PATH is as before' ((UserPath) -ceq $before)
+Check 'leaves files of others alone' (Test-Path "$dir\mine.txt")
+Check 'keeps the settings' (Test-Path "$env:APPDATA\deskstream\client.toml")

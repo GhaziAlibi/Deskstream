@@ -53,9 +53,11 @@ Download it from the [releases](https://github.com/GhaziAlibi/Deskstream/release
 
 | System | File | Also needs |
 |---|---|---|
-| Windows | `deskstream-windows-x86_64.zip` | |
+| Windows | `deskstream-windows-x86_64-setup.exe`, or the `.zip` without an installer | |
 | Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus` |
 | Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0` |
+
+The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and in the Start menu, and can start sharing at login. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
 
 The Linux files fit only the FFmpeg version of that system. If yours says that `libavcodec.so` is missing, compile it.
 
@@ -74,7 +76,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** `deploy/deskstream.service` on Linux, `deploy/windows-autostart.ps1` on Windows.
+**Start sharing at login:** `deploy/deskstream.service` on Linux. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
 ## Two ways to host it on a VPS
 

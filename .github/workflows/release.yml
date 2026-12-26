@@ -78,6 +78,8 @@ jobs:
 
   windows:
     needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,22 +87,39 @@ jobs:
       - name: Install what the build needs
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake zip gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          sudo apt-get install -y cmake zip nsis gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
       - run: cargo build --release --locked -p client --features bundled-opus --target x86_64-pc-windows-gnu
       - name: Pack
         run: |
           mkdir -p out/deskstream-windows-x86_64
           cp target/x86_64-pc-windows-gnu/release/deskstream.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
-          cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64
+          (cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64)
+          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
-          path: out/*.zip
+          path: |
+            out/*.zip
+            out/*.exe
           if-no-files-found: error
 
+  installer:
+    needs: windows
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: files
+      - name: Install, update and remove it
+        shell: powershell
+        run: ./tests/windows-installer.ps1 "$PWD\files\deskstream-windows-x86_64-setup.exe"
+
   image:
-    needs: [version, linux, windows]
+    needs: [version, linux, installer]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
