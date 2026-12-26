@@ -2,6 +2,7 @@
 
 mod config;
 mod http;
+mod login;
 mod relay;
 #[cfg(target_os = "linux")]
 mod service;
@@ -20,6 +21,7 @@ deskstream-server [--config FILE] COMMAND
   stop             stop it and do not start it again
   run              run in this terminal or in a container; needs no config file
   enroll NAME      print a one-time code that registers a machine called NAME
+  password USER    ask for a password and print the [login] that makes the page ask for it
   devices          list registered machines
   remove NAME      unregister a machine
 
@@ -45,6 +47,9 @@ fn main() -> Result<()> {
         ["start"] => return service::start(&path),
         ["stop"] => return service::stop(),
         _ => {}
+    }
+    if let ["password", user] = args[..] {
+        return login::ask(user, &path);
     }
     let cfg = config::load(&path)?;
     let store = store::Store::new(&cfg.state_dir)?;
@@ -107,10 +112,13 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
         .await
         .with_context(|| format!("cannot bind TCP {addr}"))?;
 
-    let relay = relay::Relay::new(cfg, store);
+    let relay = relay::Relay::new(cfg, store)?;
     eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url());
     if let Some(url) = &relay.cfg.public_url {
         eprintln!("browsers come through {url}, and only from a trusted proxy");
+    }
+    if let Some(l) = &relay.cfg.login {
+        eprintln!("browsers have to log in as {}", l.user);
     }
     if let Some(pin) = &tls.pin {
         eprintln!("self-signed certificate; clients need server_key = \"{pin}\"");

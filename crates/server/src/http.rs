@@ -1,6 +1,7 @@
 //! The viewer page, and WebSocket for networks that block UDP.
 
 use crate::{
+    login::{self, Outcome},
     relay::{self, Guard, Link, MAX_PENDING, MAX_PROXY, Peer, Relay},
     tls::Tls,
 };
@@ -32,10 +33,12 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/probe.js", "text/javascript", include_str!("../../../web/probe.js")),
     ("/keys.js", "text/javascript", include_str!("../../../web/keys.js")),
 ];
-const HEADERS: &str = "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+const HEADERS: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
 Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; \
 img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
 Strict-Transport-Security: max-age=31536000\r\n";
+/// For answers that depend on who asks.
+const PRIVATE: &str = "Cache-Control: no-store\r\n";
 
 pub async fn serve(relay: Arc<Relay>, listener: TcpListener, tls: Tls) -> Result<()> {
     let tls = Arc::new(tls);
@@ -62,12 +65,12 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, tls: Tls) -> Result
         let (relay, tls) = (relay.clone(), tls.clone());
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
-            let _ = connection(relay, tls, tcp, guard).await;
+            let _ = connection(relay, tls, tcp, ip, guard).await;
         });
     }
 }
 
-async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream, guard: Guard) -> Result<()> {
+async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream, ip: IpAddr, guard: Guard) -> Result<()> {
     let limit = Duration::from_secs(10);
     let hello = timeout(limit, tokio_rustls::LazyConfigAcceptor::new(Default::default(), tcp)).await??;
     if let Some(acme) = &tls.acme
@@ -85,6 +88,33 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
         let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let header = |name: &str| header(&head, name);
         let path = path.split('?').next().unwrap();
+        if let (Some(login), "POST", "/login" | "/logout") = (&relay.login, method, path) {
+            // Other sites cannot send this type without asking, and are not answered then.
+            let json = header("content-type").is_some_and(|t| t.split(';').next().unwrap().trim().eq_ignore_ascii_case("application/json"));
+            let length = header("content-length").and_then(|l| l.parse().ok()).filter(|l| *l <= 4096);
+            let (true, Some(length)) = (json, length) else {
+                respond(&mut s, "400 Bad Request", "text/plain", b"").await?;
+                return Ok(());
+            };
+            let body = timeout(limit, read_body(&mut s, &mut buf, length)).await??;
+            if path == "/logout" {
+                reply(&mut s, "204 No Content", "text/plain", &[PRIVATE, &login::log_out()].concat(), b"").await?;
+                continue;
+            }
+            let Ok(Credentials { user, password }) = serde_json::from_slice(&body) else {
+                respond(&mut s, "400 Bad Request", "text/plain", b"").await?;
+                return Ok(());
+            };
+            let proxy = relay.cfg.public_url.is_some();
+            let from = client_ip(header(&relay.cfg.client_ip_header).filter(|_| proxy)).unwrap_or(ip);
+            let (status, cookie) = match login.log_in(from, &user, password).await? {
+                Outcome::In(cookie) => ("204 No Content", cookie),
+                Outcome::Wrong => ("403 Forbidden", String::new()),
+                Outcome::Wait => ("429 Too Many Requests", String::new()),
+            };
+            reply(&mut s, status, "text/plain", &[PRIVATE, &cookie].concat(), b"").await?;
+            continue;
+        }
         if method != "GET" {
             respond(&mut s, "405 Method Not Allowed", "text/plain", b"").await?;
             return Ok(());
@@ -126,8 +156,10 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             // HTTP proxies do not carry QUIC, so browsers need not try it.
             let tcp = relay.cfg.public_url.is_some();
             let hash = tls.cert_hash.read().unwrap().as_ref().filter(|_| !tcp).map(|h| wire::b64(h));
-            let body = serde_json::json!({ "certHash": hash, "tcp": tcp }).to_string();
-            respond(&mut s, "200 OK", "application/json", body.as_bytes()).await?;
+            let ticket = relay.login.as_ref().and_then(|l| l.ticket(header("cookie")));
+            let locked = relay.login.is_some() && ticket.is_none();
+            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket }).to_string();
+            reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {
             respond(&mut s, "200 OK", ty, body.as_bytes()).await?;
         } else {
@@ -135,6 +167,12 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
         }
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Credentials {
+    user: String,
+    password: String,
 }
 
 /// The last one of this name: what comes before it may be from the browser, and made up.
@@ -166,8 +204,23 @@ async fn read_head(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Resul
     }
 }
 
+async fn read_body(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, length: usize) -> Result<Vec<u8>> {
+    while buf.len() < length {
+        if s.read_buf(buf).await? == 0 {
+            bail!("closed");
+        }
+    }
+    Ok(buf.drain(..length).collect())
+}
+
 async fn respond(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, body: &[u8]) -> Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\n{HEADERS}\r\n", body.len());
+    reply(s, status, ty, "Cache-Control: no-cache\r\n", body).await
+}
+
+async fn reply(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: &str, body: &[u8]) -> Result<()> {
+    // An answer without content must not give a length.
+    let kind = if status.starts_with("204") { String::new() } else { format!("Content-Type: {ty}\r\nContent-Length: {}\r\n", body.len()) };
+    let head = format!("HTTP/1.1 {status}\r\n{kind}{more}{HEADERS}\r\n");
     s.write_all(&[head.as_bytes(), body].concat()).await?;
     s.flush().await?;
     Ok(())

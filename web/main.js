@@ -35,7 +35,7 @@ const unlocked = new Map();
 
 // ---------------------------------------------------------------- pages
 
-function show(page) { for (const id of ['home', 'status', 'unlock', 'viewer']) $(id).hidden = id !== page; }
+function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; }
 function status(title, detail = '', retry = null) {
   $('status-title').textContent = title;
   $('status-detail').textContent = detail;
@@ -54,7 +54,7 @@ async function start() {
     status('Loading');
     try {
       const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp') };
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked };
     } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
   }
   if (kind === 'pair') {
@@ -67,10 +67,45 @@ async function start() {
   if (kind === 'view') {
     const name = decodeURIComponent(value);
     const m = visit.get(name) ?? await store.machine(name);
-    return m ? open(m) : status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
+    // Also without a login: the relay lets those return who came with a link.
+    if (m) return open(m);
+    if (!base.locked) return status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
   }
+  if (base.locked) return askLogin();
   await showHome();
 }
+
+/** `why` says what was refused without a login. What the address asks for follows after it. */
+function askLogin(why = '') {
+  base = null;
+  document.title = 'Deskstream';
+  $('login-note').textContent = why;
+  $('login-error').textContent = '';
+  $('login-send').disabled = false;
+  show('login');
+  $($('user').value ? 'password' : 'user').focus();
+}
+const post = (path, d = {}) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
+$('login-form').onsubmit = async (e) => {
+  e.preventDefault();
+  for (const id of ['user', 'password']) if (!$(id).value) return $(id).focus();
+  $('login-send').disabled = true;
+  $('login-error').textContent = '';
+  const r = await post('login', { user: $('user').value, password: $('password').value }).catch(() => null);
+  $('login-send').disabled = false;
+  if (r?.ok) { $('password').value = ''; return start(); }
+  $('login-error').textContent = r?.status === 403 ? 'The user or the password is wrong.'
+    : r?.status === 429 ? 'Too many wrong tries. Wait 15 minutes, then try again.'
+    : 'The server did not accept this. Reload the page and try again.';
+  $('password').select();
+};
+$('logout').onclick = async () => {
+  const r = await post('logout').catch(() => null);
+  if (!r?.ok) { $('logout').textContent = 'Not logged out. Try again'; return; }
+  $('logout').textContent = 'Log out';
+  base = null;
+  start();
+};
 
 async function showHome() {
   const all = await store.machines();
@@ -98,6 +133,7 @@ async function showHome() {
   });
   $('machines').replaceChildren(...rows);
   $('test').hidden = !all.length;
+  $('logout').hidden = !base.ticket;
   recording.list();
   show('home');
   if (all.length) send('list', base);
@@ -232,6 +268,8 @@ $('unlock-form').onsubmit = (e) => {
 $('unlock-back').onclick = () => { view.leaving = true; send('close'); };
 
 worker.onmessage = async ({ data: d }) => {
+  // The login has run out, or a link did not replace it.
+  if (d.login && d.t !== 'end') return askLogin(d.error);
   if (d.t === 'list') return onList(d);
   if (d.t === 'found') return onFound(d);
   if (d.t === 'testing') { $('test-result').textContent = `Trying ${d.mbps} Mbps`; return; }
@@ -276,7 +314,7 @@ worker.onmessage = async ({ data: d }) => {
   else if (d.t === 'mic') mic.hear(d);
   else if (d.t === 'invite') sharing.invite(d);
   else if (d.t === 'bye') { Object.assign(view, { bye: d.text, busy: d.busy }); send('close'); }
-  else if (d.t === 'end') ended(d.error);
+  else if (d.t === 'end') ended(d.error, d.login);
 };
 worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
 
@@ -288,7 +326,7 @@ function notice(text) {
   noticeTimer = setTimeout(() => $('notice').hidden = true, 6000);
 }
 
-function ended(error) {
+function ended(error, login) {
   const { m, secret, info, tries = 0, leaving, bye, busy } = view;
   const unshared = sharing.state?.on && sharing.state.yours, rerecord = recording.on, muted = mic.on;
   mic.off();
@@ -298,6 +336,8 @@ function ended(error) {
   if (document.pointerLockElement) document.exitPointerLock();
   view = null;
   if (leaving) { files.reset(); return home(); }
+  // What it says is meant for those who came with a link.
+  if (login) { files.reset(); return askLogin(secret || visit.get(m.name) ? error : ''); }
   // In use through another server. A code that was not used up works later.
   if (busy) {
     files.reset();

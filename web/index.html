@@ -24,13 +24,16 @@
   .machine strong { overflow-wrap: anywhere; }
   .machine span { color: var(--dim); white-space: nowrap; }
   .machine span[data-on="1"] { color: var(--accent); }
+  #login label { display: block; margin: 0 0 .35rem; }
+  #login input { display: block; width: 100%; margin: 0 0 1rem; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
+  #login-note:empty { display: none; }
   #pair, #unlock-form { margin: 0 0 2rem; }
   #pair label, #unlock-form label { display: block; margin: 0 0 .35rem; }
   #pair div, #unlock-form div { display: flex; gap: .6rem; }
   #pin { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
   #code { flex: 1; min-width: 0; font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
-  #code-error, #pin-error { margin: .5rem 0 0; }
-  #code-error:empty, #pin-error:empty { display: none; }
+  #code-error, #pin-error, #login-error { margin: .5rem 0 0; }
+  #code-error:empty, #pin-error:empty, #login-error:empty { display: none; }
   #test { margin: 0 0 2rem; }
   #test-result { white-space: pre-line; margin: .75rem 0; }
   #test-result:empty { display: none; }
@@ -162,6 +165,19 @@
     <button id="test-use" hidden>Use these settings</button>
   </section>
   <p class="small">This browser’s fingerprint: <code id="fp"></code></p>
+  <button id="logout" class="quiet" hidden>Log out</button>
+</main>
+<main id="login" hidden>
+  <h1>Log in</h1>
+  <p id="login-note" role="status"></p>
+  <form id="login-form">
+    <label for="user">User</label>
+    <input id="user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="256" aria-describedby="login-error">
+    <button id="login-send">Log in</button>
+    <p id="login-error" role="alert"></p>
+  </form>
 </main>
 <main id="unlock" hidden>
   <h1 id="unlock-title"></h1>

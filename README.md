@@ -90,11 +90,11 @@ cargo build --release -p client --features bundled-opus --target x86_64-pc-windo
 |---|---|---|
 | Browsers use | QUIC, or TCP where UDP is blocked | TCP only: more delay, and stutter on bad networks |
 | Open to the internet | port 443, TCP and UDP | nothing, or one UDP port |
-| Login before the page | no | yes, with Cloudflare Access |
-| Guests | open the link | also have to pass that login |
+| Login | [user and password](#login), if you set them | the same, and Cloudflare Access before it |
+| Guests | open the link | also have to pass Cloudflare Access |
 | Who could alter the page | whoever runs the VPS | also Cloudflare |
 
-Set a PIN (below) with either one.
+Set a login and a PIN (below) with either one.
 
 ### Direct
 
@@ -121,6 +121,28 @@ This also works with any other HTTP proxy that carries WebSockets. HTTP proxies 
 In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access".
 
 With `public_url` set, browsers get in only through the proxy. The relay refuses their connections over TCP from any address not in `trusted_proxies`, and over QUIC altogether. If the proxy runs in another container, add its network there and do not publish the TCP port, because Docker can make outside connections look as if they came from that network.
+
+## Login
+
+To make the page ask for a user and a password, run this on the server and put what it prints at the end of `/etc/deskstream/server.toml`:
+
+```sh
+deskstream-server password USER
+```
+
+```toml
+[login]
+user = "me"
+password = "pbkdf2-sha256:600000:..."   # a hash; the password itself is refused here
+```
+
+Then `sudo systemctl restart deskstream-server`. With the Docker Compose files, run `docker exec -it deskstream-relay-1 deskstream-server password USER`, put the two values in `deploy/.env` as `LOGIN_USER` and `LOGIN_PASSWORD`, and run `docker compose ... up -d` again.
+
+- A browser stays logged in for 30 days, or until you click **Log out**. Changing the user or the password logs out all of them.
+- After 10 wrong tries, an address has to wait 15 minutes.
+- A pairing or invite link works without the login, for its machine only. That browser can return to it for 12 hours after its last visit. A code typed by hand needs the login.
+- Computers that share need no login.
+- Behind Cloudflare Access, people pass that first and then this one. Leave `[login]` out to have only Access.
 
 ## PIN
 
@@ -229,6 +251,7 @@ Other commands: `deskstream bench` measures capture and encoding of the real scr
 - The media key changes whenever somebody joins or leaves.
 - Guests are limited by the machine, not by the page: it ignores their input, voice, clipboard and commands, and refuses them files. Nothing can stop a guest from recording what they see.
 - With a PIN, a stolen browser or pairing code is not enough. The PIN is stored only as a salted hash, on the machine.
+- The relay checks the login on every connection of a browser, not only for the page. The password is stored only as a salted hash.
 - The machine checks every viewer itself. A compromised relay cannot let one in.
 - One limit: the browser gets its page from the relay, so a compromised relay could serve a page that leaks what you see and the PIN you type. Behind Cloudflare, the same goes for Cloudflare.
 
@@ -242,6 +265,7 @@ cargo build --release --bins --examples
 node tests/e2e.mjs                                      # relay, client and Chrome; needs playwright
 node tests/servers.mjs                                  # one machine at two relays
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
+node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps
 ```

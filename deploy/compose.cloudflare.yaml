@@ -33,6 +33,9 @@ configs:
       listen = "[::]:8443"
       client_ip_header = "cf-connecting-ip"
       trusted_proxies = ["10.213.77.2"]   # only the tunnel, not the whole network
+      [login]                             # none if both are empty
+      user = "${LOGIN_USER:-}"
+      password = "${LOGIN_PASSWORD:-}"
 networks:
   tunnel:
     ipam: { config: [{ subnet: 10.213.77.0/24 }] }

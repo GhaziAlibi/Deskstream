@@ -7,3 +7,8 @@ max_mbps_per_session = 80
 #   key = "/etc/ssl/stream.key"
 # or, for a LAN without a domain (set domain to the IP address):
 #   self_signed = true
+
+# To make the page ask for a login, put what `deskstream-server password USER` prints at the end:
+#   [login]
+#   user = "me"
+#   password = "pbkdf2-sha256:600000:..."

@@ -1,4 +1,4 @@
-use crate::{config::Config, store::Store};
+use crate::{config::Config, login::Login, store::Store};
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::{
@@ -23,10 +23,17 @@ pub const MAX_PENDING: u32 = 32;
 /// The same for a proxy, before it has said for whom it connects.
 pub const MAX_PROXY: u32 = 1024;
 const AUTH_TIME: Duration = Duration::from_secs(10);
+/// How long a browser that came in with a link, without logging in, can return to that machine
+/// after it left.
+const PASS_TIME: Duration = Duration::from_secs(12 * 3600);
 
 pub struct Relay {
     pub cfg: Config,
+    pub login: Option<Arc<Login>>,
     store: Store,
+    /// Machine and key of browsers that came in with a link instead of logging in, and until when
+    /// that is good.
+    passes: Mutex<HashMap<(String, String), Instant>>,
     hosts: Mutex<HashMap<String, Arc<Host>>>,
     pending: Mutex<HashMap<IpAddr, u32>>,
     /// Keys with a network test under way; one each.
@@ -105,15 +112,18 @@ impl Drop for Guard {
 }
 
 impl Relay {
-    pub fn new(cfg: Config, store: Store) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(cfg: Config, store: Store) -> Result<Arc<Self>> {
+        let login = cfg.login.as_ref().map(|a| Login::new(a, &cfg.state_dir)).transpose()?;
+        Ok(Arc::new(Self {
             cfg,
+            login,
             store,
+            passes: Default::default(),
             hosts: Default::default(),
             pending: Default::default(),
             testing: Default::default(),
             next_viewer: AtomicU32::new(1),
-        })
+        }))
     }
 
     pub fn admit(self: &Arc<Self>, ip: IpAddr, most: u32) -> Option<Guard> {
@@ -156,6 +166,10 @@ fn refuse(text: impl Into<String>) -> AuthResult {
     AuthResult { error: Some(text.into()), ..Default::default() }
 }
 
+fn log_in_first(text: &str) -> AuthResult {
+    AuthResult { login: true, ..refuse(text) }
+}
+
 /// Everything after the transport is up, the same for QUIC and WebSocket.
 pub async fn peer<R, W>(relay: Arc<Relay>, mut p: Peer<R, W>, guard: Guard) -> Result<()>
 where
@@ -182,6 +196,19 @@ where
         && matches!(a.role.as_str(), "viewer" | "find" | "list")
     {
         frame::write_json(&mut p.w, &refuse(format!("Browsers connect through {url}."))).await?;
+        p.w.shutdown().await?;
+        return Ok(());
+    }
+
+    let logged_in = relay.login.as_ref().is_none_or(|l| a.login.as_deref().is_some_and(|t| l.accepts(t)));
+    // Machines have no login; "viewer" is also open to those who have a link.
+    let needs = match a.role.as_str() {
+        "find" | "list" => true,
+        "test" => relay.store.host_named_by_key(&key_text).is_none(),
+        _ => false,
+    };
+    if needs && !logged_in {
+        frame::write_json(&mut p.w, &log_in_first("Log in first.")).await?;
         p.w.shutdown().await?;
         return Ok(());
     }
@@ -268,6 +295,20 @@ where
             let paired = a.pair.is_some_and(|id| {
                 h.as_ref().is_some_and(|h| h.offers.lock().unwrap().get(&id).is_some_and(|o| o.until > Instant::now()))
             });
+            let pass = (wanted.clone(), key_text.clone());
+            if !logged_in {
+                let mut passes = relay.passes.lock().unwrap();
+                let now = Instant::now();
+                passes.retain(|_, until| *until > now);
+                if paired {
+                    passes.insert(pass.clone(), now + PASS_TIME);
+                }
+            }
+            if !logged_in && !paired && !(known && relay.passes.lock().unwrap().contains_key(&pass)) {
+                frame::write_json(&mut p.w, &log_in_first("Log in, or ask for a new link if you came with one. Each works once, and not for long.")).await?;
+                p.w.shutdown().await?;
+                return Ok(());
+            }
             // An unknown browser learns nothing about which machines exist.
             let problem = match (&h, known || paired) {
                 (_, false) => Some("This browser is not paired with that machine, or the pairing link has expired."),
@@ -281,7 +322,12 @@ where
             }
             frame::write_json(&mut p.w, &AuthResult { ok: true, ..Default::default() }).await?;
             drop(guard);
-            viewer(relay, h.unwrap(), p).await?;
+            let r = viewer(relay.clone(), h.unwrap(), p).await;
+            // Counts from the end of the visit. Not there any more if the machine sent them away.
+            if let Some(until) = relay.passes.lock().unwrap().get_mut(&pass) {
+                *until = Instant::now() + PASS_TIME;
+            }
+            r?;
         }
         _ => bail!("unknown role"),
     }
@@ -403,7 +449,10 @@ async fn host(relay: Arc<Relay>, name: String, key: String, session: Session, mu
                     let key = wire::unb64_32(&key).context("bad key")?;
                     relay.store.grant(&h.name, &wire::b64(&key), true)?;
                 }
-                HostCmd::Revoke { key } => relay.store.grant(&h.name, &key, false)?,
+                HostCmd::Revoke { key } => {
+                    relay.passes.lock().unwrap().remove(&(h.name.clone(), key.clone()));
+                    relay.store.grant(&h.name, &key, false)?;
+                }
                 HostCmd::Active { viewer } => {
                     if let Some(v) = h.viewers.read().unwrap().get(&viewer) {
                         v.active.store(true, Relaxed);

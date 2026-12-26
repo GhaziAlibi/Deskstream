@@ -37,7 +37,7 @@ fn code_file(dir: &Path, code: &str) -> PathBuf {
     dir.join("codes").join(wire::b64(h.as_ref()))
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
     #[cfg(unix)]

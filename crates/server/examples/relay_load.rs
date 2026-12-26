@@ -40,7 +40,7 @@ async fn login(url: &str, id: &Identity, role: &str, host: Option<&str>, code: O
     let (mut w, mut r) = s.accept_bi().await?;
     let ch: Challenge = frame::read_json(&mut r).await?;
     let sig = id.sign(e2e::RELAY_LABEL, &e2e::relay_challenge(&ch.domain, role, &wire::unb64(&ch.nonce).unwrap()));
-    let a = Auth { role: role.into(), key: b64(&id.public()), sig: b64(&sig), host: host.map(Into::into), pair: None, code: code.map(Into::into) };
+    let a = Auth { role: role.into(), key: b64(&id.public()), sig: b64(&sig), host: host.map(Into::into), pair: None, code: code.map(Into::into), login: None };
     frame::write_json(&mut w, &a).await?;
     let res: AuthResult = frame::read_json(&mut r).await?;
     ensure!(res.ok, "{role}: {:?}", res.error);

@@ -11,25 +11,26 @@ import { Recorder, Shrinker } from './record.js';
 import { Voice } from './voice.js';
 
 const post = (t, d = {}) => postMessage({ t, ...d });
+const problem = (e) => ({ error: String(e?.message ?? e), login: !!e?.login });
 const none = new Uint8Array(0);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let live = null, files = null;
 
 onmessage = async ({ data: m }) => {
   if (m.t === 'list') {
-    try { post('list', { hosts: await list(m) }); } catch (e) { post('list', { error: String(e.message ?? e) }); }
+    try { post('list', { hosts: await list(m) }); } catch (e) { post('list', problem(e)); }
   } else if (m.t === 'find') {
-    try { post('found', await find(m)); } catch (e) { post('found', { error: String(e?.message ?? e) }); }
+    try { post('found', await find(m)); } catch (e) { post('found', problem(e)); }
   } else if (m.t === 'test') {
     try {
       const [net, r] = await connect(m, 'test');
       const link = await download(net, r.max_mbps, (mbps) => post('testing', { mbps }));
       net.close();
       post('tested', { link: { ...link, via: net.kind, cap: r.max_mbps } });
-    } catch (e) { post('tested', { error: String(e?.message ?? e) }); }
+    } catch (e) { post('tested', problem(e)); }
   } else if (m.t === 'open') {
     live = new Viewer(m);
-    try { await live.run(); } catch (e) { post('end', { error: String(e?.message ?? e) }); }
+    try { await live.run(); } catch (e) { post('end', problem(e)); }
     live?.stop();
     live = null;
   } else if (m.t === 'files') (files ??= new Files(connect, post)).onPage(m);
@@ -132,9 +133,9 @@ async function connect(m, role, extra = {}) {
     throw new Error(`The relay calls itself ${domain}. Fix "domain" in server.toml.`);
   }
   const sig = await sign(m.identity, 'ds/relay/v1', concat(text(`${domain}\0${role}\0`), unb64(nonce)));
-  await net.io.writeJson({ role, key: b64(await publicKey(m.identity)), sig: b64(sig), ...extra });
+  await net.io.writeJson({ role, key: b64(await publicKey(m.identity)), sig: b64(sig), login: m.ticket, ...extra });
   const r = await net.io.readJson();
-  if (!r.ok) { net.close(); throw new Error(r.error ?? 'The relay refused.'); }
+  if (!r.ok) { net.close(); throw Object.assign(new Error(r.error ?? 'The relay refused.'), { login: r.login }); }
   return [net, r];
 }
 

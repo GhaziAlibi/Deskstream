@@ -143,6 +143,7 @@ impl Conn {
             host: (role == "join").then(|| crate::join::hostname()),
             pair: None,
             code: code.map(Into::into),
+            login: None,
         };
         frame::write_json(&mut self.w, &a).await?;
         let r: AuthResult = tokio::time::timeout(Duration::from_secs(8), frame::read_json(&mut self.r)).await??;

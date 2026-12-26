@@ -23,6 +23,9 @@ pub struct Auth {
     pub pair: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// From a browser that has logged in to the relay's page, if that has a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -43,6 +46,9 @@ pub struct AuthResult {
     /// For "find": `e2e::host_proof` from the machine in `hosts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
+    /// Refused only because this browser has not logged in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login: bool,
 }
 
 #[derive(Serialize, Deserialize)]
