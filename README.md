@@ -293,6 +293,10 @@ The size **As received** saves the stream without encoding it again. A change of
 
 After a lost connection, recording goes on in a new file.
 
+### Sound
+
+**Mute sound** in the viewer silences the machine in that browser only, and stays set for the next visit. Recordings keep their sound.
+
 ### Microphone
 
 With `microphone = true`, the viewer has a **Microphone** button, and apps on the machine can choose "Deskstream microphone". It is there for as long as the screen is shared, and silent unless somebody speaks. One viewer speaks at a time: whoever turns theirs on last. It goes off when the viewer leaves or loses the connection. Guests cannot speak, and your own voice is not in recordings.

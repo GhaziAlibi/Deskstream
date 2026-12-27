@@ -693,6 +693,51 @@ try {
     await p.selectOption('#rec-size', String(size));
     if (size) await p.selectOption('#rec-fps', String(fps));
   };
+  await check('sound can be muted, also for the next visit', async () => {
+    await withSound();
+    const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 760 } });
+    // Listens to what goes to the speakers.
+    await c.addInitScript(() => {
+      const connect = AudioNode.prototype.connect;
+      AudioNode.prototype.connect = function (to, ...a) {
+        if (to instanceof AudioDestinationNode) { window.__out = new AnalyserNode(this.context, { fftSize: 32768 }); connect.call(this, window.__out); }
+        return connect.call(this, to, ...a);
+      };
+    });
+    const l = await pair();
+    await sleep(1300);
+    const p = await fresh(l, c);
+    // The loudest in 1.2 s, which has at least one beep.
+    const loud = () => p.evaluate(async () => {
+      let most = 0;
+      for (let i = 0; i < 2; i++) {
+        if (i) await new Promise((r) => setTimeout(r, 500));
+        const b = new Float32Array(32768);
+        window.__out?.getFloatTimeDomainData(b);
+        most = b.reduce((m, x) => Math.max(m, Math.abs(x)), most);
+      }
+      return most;
+    });
+    const press = async () => { await p.mouse.move(640, 5); await p.click('#mute'); };
+    const label = () => p.locator('#mute').textContent();
+    await watch(p, 1);
+    assert.equal(await label(), 'Mute sound');
+    const before = await until('sound', async () => { const x = await loud(); return x > 0.2 && x; }, 5000);
+    await press();
+    assert.equal(await label(), 'Unmute sound');
+    await sleep(1000);
+    assert(await loud() < 0.001, 'silent');
+    if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-mute.png') });
+    await p.reload();
+    await watch(p, 2);
+    assert.equal(await label(), 'Unmute sound');
+    assert(await loud() < 0.001 && (await stats(p)).sounds > 100 && await p.evaluate(() => window.__out.context.state) === 'running', 'sound arrives and stays silent');
+    await press();
+    await until('sound again', async () => await loud() > 0.2, 5000);
+    assert.deepEqual(p.errors, []);
+    await c.close();
+    return `peak ${before.toFixed(2)}, then silent`;
+  });
   await check('recording at 720p by default: one size, in sync, and nothing asked of the machine', async () => {
     await withSound();
     const p = await fresh('#view=desk');

@@ -285,6 +285,19 @@ addEventListener('hashchange', () => { if (location.hash.length > 1) start(); })
 
 // ---------------------------------------------------------------- viewing
 
+// Only what is heard here: recordings keep their sound. Applies to every machine.
+const mute = {
+  get on() { try { return localStorage.mute === '1'; } catch { return !!this.kept; } },
+  set on(v) { this.kept = v; try { localStorage.mute = v ? '1' : '0'; } catch {} this.show(); },
+  show() {
+    $('mute').textContent = this.on ? 'Unmute sound' : 'Mute sound';
+    // Fades within a few milliseconds, as a sudden stop clicks.
+    view?.gain?.gain.setTargetAtTime(this.on ? 0 : 1, view.audio.currentTime, 0.005);
+    view?.hint?.();
+  },
+};
+$('mute').onclick = () => { mute.on = !mute.on; };
+
 function open(m, secret) {
   clearTimeout(again);
   status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`, '', null, true);
@@ -296,7 +309,7 @@ function open(m, secret) {
   $('display').hidden = true;
   side.offer([]);
   $('record').hidden = true;
-  $('mic').hidden = true;
+  $('mic').hidden = $('mute').hidden = true;
   $('attention').hidden = true;
   lastStats = null;
   if (files.of !== m.name) files.reset();
@@ -313,14 +326,15 @@ async function startSound() {
   const v = view;
   const ctx = v.audio = new AudioContext({ sampleRate: 48000, latencyHint: 0 });
   // Browsers keep a page silent until it is clicked or a key is pressed.
-  const hint = () => { if (view === v) $('sound-hint').hidden = ctx.state !== 'suspended'; };
+  const hint = v.hint = () => { if (view === v) $('sound-hint').hidden = mute.on || ctx.state !== 'suspended'; };
   ctx.onstatechange = hint;
   setTimeout(hint, 500);
   await ctx.audioWorklet.addModule('sound.js');
   const node = new AudioWorkletNode(ctx, 'sound', { outputChannelCount: [2] });
   node.port.onmessage = (e) => { v.heard = e.data; };
   node.port.postMessage({ port: v.port }, [v.port]);
-  node.connect(ctx.destination);
+  v.gain = new GainNode(ctx, { gain: mute.on ? 0 : 1 });
+  node.connect(v.gain).connect(ctx.destination);
   await ctx.resume();
 }
 
@@ -384,6 +398,8 @@ worker.onmessage = async ({ data: d }) => {
     if (!d.files) files.reset();
     $('record').hidden = !d.record;
     $('mic').hidden = !d.mic;
+    $('mute').hidden = !d.audio;
+    mute.show();
     $('attention').hidden = !d.attention;
     side.offer([...(d.share ? ['share', 'members'] : []), ...(d.files ? ['files'] : []), ...(d.record ? ['rec'] : []), ...(d.guest ? [] : ['stats'])]);
     if (view.muted) notice('The connection was lost, so your microphone is off.');
