@@ -158,7 +158,7 @@ try {
     const s = await plays(p);
     await p.close();
     const q = await visit(me);
-    await shows(q, 'home', 'online');
+    await shows(q, 'home', 'Online');
     await q.close();
     return s.via;
   });

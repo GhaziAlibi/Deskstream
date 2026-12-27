@@ -149,7 +149,7 @@ try {
     const p = await visit(me);
     await enter(p);
     await shows(p, 'home', name);
-    await until('online', () => p.evaluate(() => document.querySelector('.machine span').textContent === 'online'));
+    await until('online', () => p.evaluate(() => document.querySelector('.machine span').textContent === 'Online'));
     assert(await p.isHidden('#pair') && await p.isHidden('.machine + button'));
     if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT });
     await p.click('.machine');
@@ -262,7 +262,7 @@ try {
     assert.equal(client(['share', 'stop']), 'Stopped.\n');
     assert(!existsSync(join(dir, 'enabled')) && !runs(before));
     const p = await visit(me);
-    await until('offline', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'offline'));
+    await until('offline', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'Offline'));
     await p.close();
     for (const args of [['share', 'stop'], []]) assert(client(args).includes('not being shared'));
   });
@@ -276,10 +276,10 @@ try {
     client(['--config', join(dir, 'other/client.toml'), 'share', 'start']);
     assert.equal(readFileSync(join(dir, 'systemctl.log'), 'utf8'), calls);
     const p = await visit(me);
-    await shows(p, 'home', 'is another machine now');
+    await shows(p, 'home', 'Is another machine now');
     await p.click('.machine + button');
     await p.click('.machine + button');
-    await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'online'));
+    await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'Online'));
     await p.click('.machine');
     await plays(p);
     await p.close();

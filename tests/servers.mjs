@@ -113,9 +113,9 @@ try {
   });
   await check('now the first is busy, and both show it as online', async () => {
     pa = await visit(me, a);
-    await until('online', async () => await state(pa) === 'online');
+    await until('online', async () => await state(pa) === 'Online');
     const other = await visit(you, b);
-    await until('online', async () => await state(other) === 'online');
+    await until('online', async () => await state(other) === 'Online');
     await other.close();
     await pa.click('.machine');
     await busy(pa);
@@ -188,7 +188,7 @@ try {
     assert(!share.log.includes(a.url));
     // The browser finds the same machine, with the same key.
     const p = await visit(you, b);
-    await until('online', async () => await state(p) === 'online');
+    await until('online', async () => await state(p) === 'Online');
     await p.click('.machine');
     await plays(p);
   });

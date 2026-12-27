@@ -799,7 +799,7 @@ try {
   });
   await check('home page lists the machine as online', async () => {
     const p = await fresh('');
-    await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'online'));
+    await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'Online'));
     if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-home.png') });
     await p.close();
   });

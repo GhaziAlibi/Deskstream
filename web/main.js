@@ -41,13 +41,15 @@ const unlocked = new Map();
 
 // ---------------------------------------------------------------- pages
 
-function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; }
-function status(title, detail = '', retry = null) {
+function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; $('top').hidden = page === 'viewer'; if (page !== 'home') $('logout').hidden = true; }
+/** `busy` shows that something is still going on. */
+function status(title, detail = '', retry = null, busy = false) {
   $('status-title').textContent = title;
   $('status-detail').textContent = detail;
   $('retry').hidden = !retry;
   $('back').hidden = !retry;
   $('retry').onclick = retry;
+  $('busy').hidden = !busy;
   show('status');
 }
 /** The next try to get back to a machine. */
@@ -61,7 +63,7 @@ async function start() {
   const [kind, value] = location.hash.slice(1).split('=');
   if (!base) {
     if (!self.isSecureContext || !crypto.subtle) return status('Open this page over HTTPS.');
-    status('Loading');
+    status('Loading', '', null, true);
     try {
       const cfg = await (await fetch('config.json')).json();
       base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens };
@@ -81,7 +83,7 @@ async function start() {
     if (m) return open(m);
     if (!base.locked && base.loginOpens) {
       wanted = name;
-      status(`Looking for ${name}`);
+      status(`Looking for ${name}`, '', null, true);
       return send('list', base);
     }
     if (!base.locked) return status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
@@ -137,21 +139,22 @@ async function showHome() {
 
 function machineRow(m) {
   const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');
-  const name = document.createElement('strong'), state = document.createElement('span');
-  name.textContent = m.name;
-  state.textContent = 'checking';
+  const name = el('strong', '', m.name), state = el('span', 'state', 'Checking…'), hint = el('span', 'go', 'Connect');
+  name.translate = false;
   go.className = 'machine';
-  go.append(name, state);
+  go.append(name, state, hint);
   go.onclick = () => { location.hash = `view=${encodeURIComponent(m.name)}`; };
-  forget.className = 'quiet';
-  forget.textContent = 'Forget';
-  forget.setAttribute('aria-label', `Forget ${m.name}`);
+  forget.className = 'act forget';
+  forget.title = 'Forget';
+  const calm = () => { delete forget.dataset.sure; forget.replaceChildren(icon('bin')); forget.setAttribute('aria-label', `Forget ${m.name}`); };
+  calm();
+  forget.onblur = calm;
   forget.onclick = async () => {
     if (forget.dataset.sure) { await store.forgetMachine(m.name); showHome(); }
-    else { forget.dataset.sure = 1; forget.textContent = 'Forget it?'; }
+    else { forget.dataset.sure = 1; forget.textContent = 'Forget it?'; forget.setAttribute('aria-label', `Really forget ${m.name}?`); }
   };
   li.append(go, forget);
-  Object.assign(li, { state, forget, name: m.name, hostKey: m.hostKey });
+  Object.assign(li, { state, hint, forget, name: m.name, hostKey: m.hostKey });
   return li;
 }
 
@@ -159,10 +162,18 @@ function machineRow(m) {
 function counted() {
   const none = !$('machines').children.length;
   $('empty').hidden = !none;
-  $('empty').textContent = base.loginOpens ? 'None yet. Run "deskstream" on the machine you want to see. It appears here once it has joined this server.'
-    : 'None yet. On the machine you want to see, run "deskstream pair" and type the code it prints below.';
+  $('machines').hidden = none;
+  $('again').hidden = none && !base.loginOpens;
+  $('empty').replaceChildren(el('strong', '', 'None yet'), ...(base.loginOpens
+    ? [el('p', '', 'On the machine you want to see, run'), el('code', '', `deskstream join ${base.origin}`), el('p', '', 'Once it has joined, check again here.')]
+    : [el('p', '', 'On the machine you want to see, run'), el('code', '', 'deskstream pair'), el('p', '', 'Then enter the code it prints on this page.')]));
   $('test').hidden = none;
 }
+
+$('again').onclick = () => {
+  for (const li of $('machines').children) { li.state.textContent = 'Checking…'; li.state.dataset.on = ''; }
+  send('list', base);
+};
 
 $('pair-show').onclick = () => {
   $('pair-show').hidden = true;
@@ -178,7 +189,7 @@ $('pair').onsubmit = (e) => {
   $('code').setAttribute('aria-invalid', !ok);
   if (!ok) return $('code').focus();
   $('code').value = '';
-  status('Checking the code');
+  status('Checking the code', '', null, true);
   send('find', { ...base, code });
 };
 function onFound({ machine, secret, error }) {
@@ -209,12 +220,12 @@ async function onTested({ link, error }) {
   const [able, hz] = [await decoding(), await refresh()];
   const pick = choose(link, able);
   const most = Math.max(able.h264, able.hevc);
-  $('test-result').textContent = [
+  $('test-result').replaceChildren(...[
+    `Best for this connection: ${pick.height}p with up to ${pick.mbps} Mbps.`,
     `Download: ${link.mbps} Mbps${link.atLimit ? (link.mbps === link.cap ? ', the limit set on the relay' : ' or more') : ''}, ${link.loss.toFixed(1)}% loss, over ${link.via}.`,
     most ? `This browser reports smooth decoding up to ${most}p at 120 fps.` : 'This browser does not report smooth decoding at 120 fps, so frames may be skipped.',
     `This screen refreshes at about ${hz} Hz${hz < 110 ? `, so it shows ${hz} frames a second at most` : ''}.`,
-    `Best for this connection: ${pick.height}p with up to ${pick.mbps} Mbps.`,
-  ].join('\n');
+  ].map((t, i) => el('span', i ? '' : 'best', t)));
   $('test-use').hidden = false;
   $('test-use').textContent = 'Use these settings';
   $('test-use').onclick = () => { quality.set(pick); $('test-use').textContent = 'Saved for this browser'; };
@@ -229,7 +240,7 @@ function onList({ hosts, error }) {
     const name = wanted, m = offered.get(name);
     wanted = null;
     if (m && !error) return open(m);
-    return status(error ? 'The relay cannot be reached.' : `${name} is not here`, error ?? 'No machine with this name lets this browser in. Run "deskstream" on it.', start);
+    return status(error ? 'The relay cannot be reached.' : `${name} is not here`, error ?? 'No machine with this name lets this browser in. Run "deskstream share start" on it.', start);
   }
   if (base?.loginOpens && !$('home').hidden) {
     const have = new Set([...$('machines').children].map((li) => li.name));
@@ -238,8 +249,9 @@ function onList({ hosts, error }) {
   }
   for (const li of $('machines').children) {
     const h = hosts?.find((x) => x.name === li.name), other = h && h.key !== li.hostKey;
-    li.state.textContent = error ? 'relay unreachable' : other ? 'is another machine now; forget it to see the new one' : h?.online ? 'online' : 'offline';
+    li.state.textContent = error ? 'Relay unreachable' : other ? 'Is another machine now; forget it to see the new one' : h?.online ? 'Online' : 'Offline';
     li.state.dataset.on = h?.online && !other ? 1 : '';
+    li.hint.textContent = h?.online && !other ? 'Connect' : 'Try anyway';
     // It would only come back.
     li.forget.hidden = offered.has(li.name) && !other;
   }
@@ -251,7 +263,7 @@ addEventListener('hashchange', () => { if (location.hash.length > 1) start(); })
 
 function open(m, secret) {
   clearTimeout(again);
-  status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`);
+  status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`, '', null, true);
   // A canvas can be handed to a worker only once, so every visit gets a new one.
   const canvas = document.createElement('canvas');
   canvas.id = 'screen';
@@ -405,7 +417,7 @@ function ended(error, login) {
   // Came up once, then dropped: the machine or the network is probably on its way back. When a
   // server or proxy between them restarts, the machine needs some seconds as well.
   if (info || (tries && tries < 6)) {
-    status(`Reconnecting to ${m.name}`, error, () => open(m));
+    status(`Reconnecting to ${m.name}`, error, () => open(m), true);
     again = setTimeout(() => { open(m); Object.assign(view, kept, { tries: info ? 1 : tries + 1 }); }, 1500 + 500 * tries);
     return;
   }

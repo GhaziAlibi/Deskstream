@@ -4,42 +4,111 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Deskstream</title>
-<link rel="icon" href="data:,">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f4f2">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15181a">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='3' width='22' height='18' rx='4' fill='%230d6a5c'/%3E%3Cpath d='m10 8.5 5.5 3.5-5.5 3.5z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
-  :root { color-scheme: light dark; --bg: light-dark(#f3f4f2, #15181a); --fg: light-dark(#1b2023, #e6e9e8); --dim: light-dark(#5a6468, #98a3a6); --line: light-dark(#cfd4d2, #30373a); --card: light-dark(#fff, #1d2224); --accent: light-dark(#0b6b5d, #4fc3ae); }
+  :root { color-scheme: light dark; --bg: light-dark(#f3f4f2, #15181a); --fg: light-dark(#1b2023, #e6e9e8); --dim: light-dark(#5a6468, #98a3a6); --line: light-dark(#cfd4d2, #30373a); --card: light-dark(#fff, #1d2224); --edge: light-dark(#87918f, #626e72); --accent: light-dark(#0b6b5d, #4fc3ae); --bad: light-dark(#a8321d, #ff9d8a); }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
   body { background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
-  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px; padding: .5rem .9rem; cursor: pointer; }
+  ::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 8px; padding: .5rem .9rem; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; transition: background-color .15s, border-color .15s, color .15s; }
   button:hover { border-color: var(--accent); }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  main { max-width: 34rem; margin: 0 auto; padding: 12vh 1.25rem 3rem; }
-  h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; }
-  p { margin: 0 0 1rem; }
-  code { font: .9em ui-monospace, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: .1em .35em; }
-  ul { list-style: none; margin: 0 0 2rem; padding: 0; display: grid; gap: .6rem; }
-  li { display: flex; gap: .6rem; align-items: stretch; }
-  .machine { flex: 1; min-width: 0; display: flex; justify-content: space-between; align-items: center; gap: 1rem; background: var(--card); padding: .9rem 1rem; text-align: left; }
-  .machine strong { overflow-wrap: anywhere; }
-  .machine span { color: var(--dim); white-space: nowrap; }
-  .machine span[data-on="1"] { color: var(--accent); }
-  #login label { display: block; margin: 0 0 .35rem; }
-  #login input { display: block; width: 100%; margin: 0 0 1rem; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
-  #login-note:empty { display: none; }
-  #pair, #unlock-form { margin: 0 0 2rem; }
-  #pair label, #unlock-form label { display: block; margin: 0 0 .35rem; }
-  #pair div, #unlock-form div { display: flex; gap: .6rem; }
-  #pin { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
-  #code { flex: 1; min-width: 0; font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem .75rem; }
-  #code-error, #pin-error, #login-error { margin: .5rem 0 0; }
-  #code-error:empty, #pin-error:empty, #login-error:empty { display: none; }
-  #pair-show { margin: 0 0 1rem; }
-  #test { margin: 0 0 2rem; }
-  #test-result { white-space: pre-line; margin: .75rem 0; }
-  #test-result:empty { display: none; }
   button:disabled { opacity: .55; cursor: default; }
-  .quiet, .small { color: var(--dim); font-size: .875rem; }
+  .primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10201d); font-weight: 600; }
+  .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  p { margin: 0; text-wrap: pretty; }
+  h1 { font-size: 1.625rem; font-weight: 650; line-height: 1.25; letter-spacing: -.015em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
+  code { font: .875em ui-monospace, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: .15em .4em; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; }
+  .field { display: block; width: 100%; min-width: 0; font: inherit; color: inherit; caret-color: var(--accent); background: var(--card); border: 1px solid var(--edge); border-radius: 8px; padding: .55rem .75rem; }
+  .field:focus-visible { outline-offset: -1px; }
+  .field::placeholder { color: var(--dim); opacity: 1; }
+  .field[aria-invalid="true"] { border-color: var(--bad); }
+  .error { color: var(--bad); font-size: .875rem; }
+  .error:empty { display: none; }
+
+  #top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; height: 4rem; max-width: 68rem; margin: 0 auto; padding: 0 max(1.25rem, env(safe-area-inset-right)) 0 max(1.25rem, env(safe-area-inset-left)); }
+  #brand { display: flex; align-items: center; gap: .6rem; font-weight: 650; }
+  #brand svg { width: 1.6rem; height: 1.6rem; }
+  #logout { border-color: transparent; margin-right: -.9rem; color: var(--dim); font-size: .9375rem; }
+  #logout:hover { background: var(--card); color: var(--fg); }
+
+  #home { display: grid; grid-template-columns: minmax(0, 1fr) clamp(14rem, 28vw, 19rem); gap: 2.5rem clamp(2rem, 5vw, 4rem); align-items: start; max-width: 68rem; margin: 0 auto; padding: clamp(1rem, 6vh, 4rem) max(1.25rem, env(safe-area-inset-right)) 3rem max(1.25rem, env(safe-area-inset-left)); }
+  #home > div { min-width: 0; }
+  .title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.5rem; margin: 0 0 1.25rem; }
+  .title .act { flex: none; width: 2.5rem; height: 2.5rem; margin-right: -.5rem; }
+
+  /* A machine is a screen: lit while it is online, dark while it is not, whatever the theme. */
+  #machines { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.25rem; }
+  #machines li { position: relative; display: grid; min-width: 0; aspect-ratio: 16 / 10; }
+  .machine, #empty { position: relative; isolation: isolate; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .3rem; width: 100%; padding: 1.25rem; text-align: center; color: #e6e9e8; background: #1c2224; border: 7px solid #0a0c0d; border-radius: 16px; box-shadow: 0 0 0 1px light-dark(#0000, #343c3f), 0 10px 24px -12px light-dark(#1b202366, #000c); }
+  .machine:hover { border-color: #0a0c0d; }
+  .machine:focus-visible { outline-offset: 4px; }
+  .machine::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: 9px; background: linear-gradient(165deg, #127565, #0a4d43); opacity: 0; transition: opacity .5s cubic-bezier(.16, 1, .3, 1); }
+  .machine:has([data-on="1"])::before { opacity: 1; }
+  .machine strong { max-width: 100%; font-size: 1.375rem; font-weight: 650; line-height: 1.2; letter-spacing: -.01em; overflow-wrap: anywhere; }
+  .machine .state { display: block; max-width: 20rem; font-size: .9375rem; line-height: 1.35; color: #a9b4b6; text-wrap: balance; }
+  .machine .state::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border: 1.5px solid currentColor; border-radius: 50%; vertical-align: .06em; }
+  .machine .state[data-on="1"] { color: #d3efe8; }
+  .machine .state[data-on="1"]::before { background: #7df0cf; border-color: #7df0cf; }
+  .machine .go { margin-top: .9rem; padding: .4rem 1.1rem; border: 1px solid #ffffff3d; border-radius: 8px; font-size: .9375rem; font-weight: 600; transition: background-color .15s, border-color .15s; }
+  .machine:hover .go { background: #ffffff1f; border-color: #ffffff66; }
+  .machine:has([data-on="1"]) .go { background: #fff; border-color: #fff; color: #0a4d43; }
+  .machine:has([data-on="1"]):hover .go { background: #d9f5ee; border-color: #d9f5ee; }
+  #machines li:only-child { aspect-ratio: 16 / 9; }
+  #machines li:only-child strong { font-size: 1.875rem; letter-spacing: -.02em; }
+  #machines li:has(.forget:not([hidden])) .machine { padding-top: 3.5rem; }
+  #machines .forget { position: absolute; top: .9rem; right: .9rem; min-width: 2.25rem; height: 2.25rem; color: #a9b4b6; font-size: .875rem; }
+  #machines .forget:hover { background: #ffffff1f; border-color: transparent !important; color: #fff; }
+  #machines .forget[data-sure] { background: #7a2d1c; color: #fff; }
+  #empty { min-height: 17rem; gap: .75rem; padding: 2rem 1.25rem; }
+  #empty strong { font-size: 1.375rem; font-weight: 650; line-height: 1.2; }
+  #empty p { max-width: 26rem; color: #a9b4b6; }
+  #empty code { max-width: 100%; padding: .5rem .75rem; color: #e6e9e8; background: #0a0c0d; border-color: #343c3f; overflow-wrap: anywhere; }
+
+  #tools { display: grid; padding-top: .4rem; font-size: .9375rem; }
+  #tools > :not([hidden]) ~ :not([hidden]) { margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+  #tools h2, #saved h2 { font-size: 1rem; font-weight: 650; line-height: 1.4; margin: 0 0 .25rem; }
+  #tools p { color: var(--dim); }
+  #tools button { margin-top: .9rem; }
+  #pair { display: grid; gap: .6rem; margin-top: .9rem; }
+  #pair button { margin-top: 0; }
+  #pair .error { color: var(--bad); }
+  #code { font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
+  #test-result { display: grid; gap: .5rem; margin-top: .9rem; font-variant-numeric: tabular-nums; }
+  #test-result:empty { display: none; }
+  #test-result span { display: block; }
+  #test-result .best { color: var(--fg); font-weight: 600; }
+  #fp { display: inline-block; margin-top: .75rem; color: var(--fg); }
+  #saved { margin-top: 2.5rem; }
+  #saved h2 { margin-bottom: .5rem; }
+
+  /* Log in, unlock and what goes on between pages: one narrow column in the middle. */
+  .narrow { display: flex; flex-direction: column; justify-content: center; min-height: calc(100dvh - 4rem); max-width: 25rem; margin: 0 auto; padding: 1.5rem 1.25rem 16vh; }
+  .narrow form { display: grid; gap: 1.1rem; margin-top: 1.5rem; }
+  .narrow label { display: block; margin: 0 0 .35rem; font-size: .9375rem; font-weight: 600; }
+  .narrow .primary { padding-block: .6rem; }
+  #login-note { margin-top: .5rem; color: var(--dim); }
+  #login-note:empty, #status-detail:empty { display: none; }
+  #unlock-back { margin-top: .75rem; border-color: transparent; color: var(--dim); }
+  #unlock-back:hover { background: var(--card); color: var(--fg); }
+  #status { text-align: center; }
+  #status-detail { margin-top: .6rem; color: var(--dim); overflow-wrap: anywhere; }
+  #status-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: .6rem; margin-top: 1.5rem; }
+  #status-acts:not(:has(button:not([hidden]))) { display: none; }
+  #busy { height: 3px; width: 8rem; margin: 1.5rem auto 0; overflow: hidden; border-radius: 99px; background: var(--line); }
+  #busy::before { content: ""; display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--accent); animation: busy 1.4s ease-in-out infinite; }
+  @keyframes busy { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+  @media (max-width: 719px) {
+    #home { grid-template-columns: minmax(0, 1fr); padding-top: .75rem; }
+    #tools button, #pair button { width: 100%; min-height: 2.75rem; }
+    .title .act, #logout { min-width: 2.75rem; height: 2.75rem; }
+    #machines .forget { min-width: 2.75rem; height: 2.75rem; top: .6rem; right: .6rem; }
+  }
   #viewer { position: fixed; inset: 0; display: flex; overflow: hidden; color-scheme: dark; }
   #stage { position: relative; flex: 1; min-width: 0; background: #000; display: grid; place-items: center; overflow: hidden; }
   #screen { display: block; touch-action: none; cursor: default; }
@@ -80,10 +149,8 @@
   .page p { margin: 0; color: var(--dim); text-wrap: pretty; }
   .body { flex: 1; min-height: 0; overflow: auto; padding: 1rem; scrollbar-width: thin; }
   .page button { padding: .45rem .8rem; }
-  .page .primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10201d); font-weight: 600; }
-  .page .primary:hover { filter: brightness(1.1); }
   .wide { width: 100%; display: flex; align-items: center; justify-content: center; gap: .5rem; }
-  .danger:hover, .danger[data-sure] { border-color: #e5604a !important; color: light-dark(#a8321d, #ff9d8a); }
+  .danger:hover, .danger[data-sure] { border-color: #e5604a !important; color: var(--bad); }
   .live { display: flex; align-items: center; gap: .5rem; font-weight: 600; }
   .card { margin: 1rem 0; padding: .85rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
   .card label { display: block; font-weight: 600; margin: 0 0 .5rem; }
@@ -128,8 +195,6 @@
   #transfers:empty, #transfers-title:has(+ #transfers:empty) { display: none; }
   #transfers + h3 { margin-top: 1.25rem; }
   #folder { font-size: .75rem; margin: .6rem 0 1.25rem; overflow-wrap: anywhere; }
-  #saved { margin: 0 0 2rem; }
-  #saved h2 { font-size: 1rem; margin: 0 0 .6rem; }
   #rec-note:not(:empty) { margin-bottom: 1rem; }
   #bar #side-open { display: none; }
   :fullscreen #bar #side-open { display: block; }
@@ -140,64 +205,91 @@
     #side:not([data-open="1"]) { display: none; }
     #pages { width: min(20rem, 100vw - 4.75rem); }
   }
-  @media (prefers-reduced-motion: reduce) { #bar { transition: none; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before { transition: none !important; }
+    #busy::before { width: 100%; animation: none; opacity: .6; }
+  }
 </style>
 </head>
 <body>
+<header id="top">
+  <div id="brand" translate="no"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="3" width="22" height="18" rx="4" fill="#0d6a5c"/><path d="m10 8.5 5.5 3.5-5.5 3.5z" fill="#fff"/></svg>Deskstream</div>
+  <button id="logout" hidden>Log out</button>
+</header>
 <main id="home" hidden>
-  <h1>Your machines</h1>
-  <p id="empty" hidden></p>
-  <ul id="machines"></ul>
-  <button id="pair-show" class="quiet" hidden>Enter a pairing code</button>
-  <form id="pair">
-    <label for="code">Pairing code</label>
-    <div>
-      <input id="code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="XXXX-XXXX" maxlength="16" aria-describedby="code-error">
-      <button>Connect</button>
+  <div>
+    <div class="title">
+      <h1>Your machines</h1>
+      <button id="again" class="act" aria-label="Check again which machines are online" title="Check again"><svg class="icon" aria-hidden="true"><use href="#i-again"/></svg></button>
     </div>
-    <p id="code-error" role="alert"></p>
-  </form>
-  <section id="saved" aria-labelledby="saved-title" hidden>
-    <h2 id="saved-title">Recordings in this browser</h2>
-    <ul class="recordings rows"></ul>
-  </section>
-  <section id="test" hidden>
-    <button id="test-run">Test this connection</button>
-    <p id="test-result" role="status"></p>
-    <button id="test-use" hidden>Use these settings</button>
-  </section>
-  <p class="small">This browser’s fingerprint: <code id="fp"></code></p>
-  <button id="logout" class="quiet" hidden>Log out</button>
+    <div id="empty" hidden></div>
+    <ul id="machines"></ul>
+    <section id="saved" aria-labelledby="saved-title" hidden>
+      <h2 id="saved-title">Recordings in this browser</h2>
+      <ul class="recordings rows"></ul>
+    </section>
+  </div>
+  <div id="tools">
+    <section id="test" aria-labelledby="test-title" hidden>
+      <h2 id="test-title">Picture quality</h2>
+      <p>Find the best settings for the connection and screen you are on now.</p>
+      <div id="test-result" role="status"></div>
+      <button id="test-use" class="primary" hidden>Use these settings</button>
+      <button id="test-run">Test this connection</button>
+    </section>
+    <section aria-labelledby="pair-title">
+      <h2 id="pair-title">Pair with a code</h2>
+      <p>Run <code translate="no">deskstream pair</code> on a machine to get one.</p>
+      <button id="pair-show" hidden>Enter a pairing code</button>
+      <form id="pair">
+        <input id="code" class="field" aria-label="Pairing code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="XXXX-XXXX" maxlength="16" aria-describedby="code-error">
+        <p id="code-error" class="error" role="alert"></p>
+        <button>Connect</button>
+      </form>
+    </section>
+    <section aria-labelledby="fp-title">
+      <h2 id="fp-title">This browser’s fingerprint</h2>
+      <p>Your machines know this browser by it.</p>
+      <code id="fp" translate="no"></code>
+    </section>
+  </div>
 </main>
-<main id="login" hidden>
+<main id="login" class="narrow" hidden>
   <h1>Log in</h1>
   <p id="login-note" role="status"></p>
   <form id="login-form">
-    <label for="user">User</label>
-    <input id="user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
-    <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="256" aria-describedby="login-error">
-    <button id="login-send">Log in</button>
-    <p id="login-error" role="alert"></p>
+    <div>
+      <label for="user">User</label>
+      <input id="user" class="field" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
+    </div>
+    <div>
+      <label for="password">Password</label>
+      <input id="password" class="field" name="password" type="password" autocomplete="current-password" enterkeyhint="go" maxlength="256" aria-describedby="login-error">
+    </div>
+    <p id="login-error" class="error" role="alert"></p>
+    <button id="login-send" class="primary">Log in</button>
   </form>
 </main>
-<main id="unlock" hidden>
+<main id="unlock" class="narrow" hidden>
   <h1 id="unlock-title"></h1>
   <form id="unlock-form">
-    <label for="pin">PIN of this machine</label>
     <div>
-      <input id="pin" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" maxlength="64" aria-describedby="pin-error">
-      <button id="pin-send">Unlock</button>
+      <label for="pin">PIN of this machine</label>
+      <input id="pin" class="field" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" maxlength="64" aria-describedby="pin-error">
     </div>
-    <p id="pin-error" role="alert"></p>
+    <p id="pin-error" class="error" role="alert"></p>
+    <button id="pin-send" class="primary">Unlock</button>
   </form>
   <button id="unlock-back">All machines</button>
 </main>
-<main id="status">
+<main id="status" class="narrow">
   <h1 id="status-title" role="status">Loading</h1>
   <p id="status-detail"></p>
-  <button id="retry" hidden>Try again</button>
-  <button id="back" hidden>All machines</button>
+  <div id="busy" aria-hidden="true"></div>
+  <div id="status-acts">
+    <button id="retry" class="primary" hidden>Try again</button>
+    <button id="back" hidden>All machines</button>
+  </div>
 </main>
 <svg width="0" height="0" style="position: absolute" aria-hidden="true">
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
