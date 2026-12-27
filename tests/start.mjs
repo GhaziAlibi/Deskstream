@@ -285,6 +285,42 @@ try {
     await p.close();
     assert.equal(client(['--config', join(dir, 'other/client.toml'), 'share', 'stop']), 'Stopped.\n');
   });
+  await check('a new machine joins with a code from the page, at any time and with nobody at the server', async () => {
+    writeFileSync(join(dir, 'state/join-until'), '1');
+    writeFileSync(join(dir, 'fake/xdg-open'), `#!/bin/sh\necho "$1" > "${dir}/opened"\n`);
+    chmodSync(join(dir, 'fake/xdg-open'), 0o755);
+    const toml = join(dir, 'third/client.toml');
+    const p = start('deskstream', ['--config', toml, 'join', URL_], { DISPLAY: ':99' });
+    const url = await until('the browser', () => existsSync(join(dir, 'opened')) && readFileSync(join(dir, 'opened'), 'utf8').trim());
+    assert.equal(url, `${URL_}/?join`);
+    assert(p.log.includes(url), p.log);
+    p.stdin.write('AAAA-AAAA-AAAA\n');
+    await until('refused', () => p.log.includes('wrong or was already used'));
+
+    const c = await person(), page = await c.newPage();
+    await page.goto(url);
+    await shows(page, 'login');
+    assert((await role(page, 'code')).login, 'no code without the login');
+    await enter(page);
+    await shows(page, 'status', 'Add your computer');
+    if (process.env.SHOT_JOIN) await page.screenshot({ path: process.env.SHOT_JOIN });
+    const code = await page.innerText('#join-code');
+    assert(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(code), code);
+    p.stdin.write(`${code.toLowerCase()}\n`);
+    // There is no desktop here, so sharing ends at once. Joining came before that.
+    await until('joined', () => existsSync(toml) && existsSync(join(dir, 'third/name')));
+    await until('the end', () => p.exitCode !== null);
+    assert(Object.keys(JSON.parse(readFileSync(join(dir, 'state/devices.json'), 'utf8'))).includes(readFileSync(join(dir, 'third/name'), 'utf8').trim()));
+
+    await page.click('#back');
+    await shows(page, 'home');
+    assert(!page.url().includes('join'), page.url());
+    const q = start('deskstream', ['--config', join(dir, 'fourth/client.toml'), 'join', URL_]);
+    q.stdin.end(`${code}\n`);
+    await until('the end', () => q.exitCode !== null);
+    assert(q.exitCode !== 0 && q.log.includes('wrong or was already used') && !existsSync(join(dir, 'fourth/client.toml')), q.log);
+    await c.close();
+  });
   if (process.env.V || failed) console.log('--- share log\n' + said().slice(-1500) + '\n--- relay log\n' + relay.log.slice(-800) + '\n--- systemctl\n' + (existsSync(join(dir, 'systemctl.log')) ? readFileSync(join(dir, 'systemctl.log'), 'utf8') : ''));
 } catch (e) { failed++; console.error(e); for (const k of kids) console.error('---', k.spawnfile.split('/').pop(), '\n' + k.log.slice(-1200)); }
 finally {

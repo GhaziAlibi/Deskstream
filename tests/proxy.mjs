@@ -198,7 +198,7 @@ try {
     await plays(page);
   });
   await check('nobody gets around the login at the address for computers', async () => {
-    for (const role of ['viewer', 'find', 'list', 'test']) {
+    for (const role of ['viewer', 'find', 'list', 'test', 'code']) {
       const a = await ask('/computer', role, { host: 'desk', pair: 'x' });
       assert(a && !a.ok && a.error.includes(PUBLIC), `${role}: ${JSON.stringify(a)}`);
     }

@@ -36,7 +36,7 @@ deskstream share start      # now and, on Linux with systemd, after every login
 
 `join` prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
 
-After those 10 minutes no new computer can join until you run `deskstream-server allow`, which does not interrupt anyone.
+After those 10 minutes, a new computer needs a code, if the server has a [login](#login): `join` opens the page in your browser, you log in, and you type the code it shows into the terminal. Without a login, run `deskstream-server allow` on the server first, which does not interrupt anyone.
 
 ### In a container
 
@@ -322,7 +322,7 @@ Other commands, all listed by `deskstream help`: `deskstream share` shares in th
 
 ## Security
 
-- Machines join during the 10 minutes after `deskstream-server start` or `allow`, or with a one-time code from `deskstream-server enroll`; browsers pair with a one-time code or link. Each has its own Ed25519 key. The browser stores its key so that scripts cannot read it.
+- Machines join during the 10 minutes after `deskstream-server start` or `allow`, or with a one-time code, from `deskstream-server enroll` or from the page after logging in; browsers pair with a one-time code or link. Each has its own Ed25519 key. The browser stores its key so that scripts cannot read it.
 - The viewer and the machine agree on keys with X25519, signed by both, then use AES-256-GCM. A pairing link carries the machine's public key, and with a code the machine proves its key to the browser, so the relay cannot pose as the machine.
 - The media key changes whenever somebody joins or leaves.
 - Guests are limited by the machine, not by the page: it ignores their input, voice, clipboard and commands, and refuses them files. Nothing can stop a guest from recording what they see.

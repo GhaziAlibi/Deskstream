@@ -289,19 +289,17 @@ fn pair(cfg: &config::Config, at: Vec<config::Server>) -> Result<()> {
     Ok(())
 }
 
-fn open_browser(url: &str) -> Result<()> {
+fn browser(url: &str) -> std::process::Command {
     #[cfg(windows)]
-    let mut c = {
-        let mut c = std::process::Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", url]);
-        c
-    };
+    let (program, args) = ("rundll32", ["url.dll,FileProtocolHandler", url]);
     #[cfg(not(windows))]
-    let mut c = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    c.spawn().with_context(|| format!("cannot open a browser; go to {url}"))?;
+    let (program, args) = ("xdg-open", [url]);
+    let mut c = std::process::Command::new(program);
+    c.args(args);
+    c
+}
+
+fn open_browser(url: &str) -> Result<()> {
+    browser(url).spawn().with_context(|| format!("cannot open a browser; go to {url}"))?;
     Ok(())
 }

@@ -6,6 +6,8 @@ const $ = (id) => document.getElementById(id);
 const worker = new Worker('worker.js', { type: 'module' });
 const send = (t, d = {}, transfer = []) => worker.postMessage({ t, ...d }, transfer);
 const params = new URLSearchParams(location.search);
+/** `deskstream join` sent this browser here for a code. Not in the hash, which the login of a proxy would lose. */
+let joining = params.has('join');
 let base, view = null;
 
 // Limits this browser asks for: { height, mbps }, 0 meaning none. Applies to every machine.
@@ -50,11 +52,17 @@ function status(title, detail = '', retry = null, busy = false) {
   $('back').hidden = !retry;
   $('retry').onclick = retry;
   $('busy').hidden = !busy;
+  $('join-code').hidden = $('join-copy').hidden = true;
   show('status');
 }
 /** The next try to get back to a machine. */
 let again = 0;
-const home = () => { history.replaceState(null, '', location.pathname + location.search); start(); };
+const home = () => {
+  joining = false;
+  params.delete('join');
+  history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
+  start();
+};
 $('back').onclick = home;
 
 async function start() {
@@ -89,6 +97,10 @@ async function start() {
     if (!base.locked) return status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
   }
   if (base.locked) return askLogin();
+  if (joining) {
+    status('Getting a code', '', null, true);
+    return send('code', base);
+  }
   await showHome();
 }
 
@@ -195,6 +207,18 @@ $('pair').onsubmit = (e) => {
 function onFound({ machine, secret, error }) {
   if (error) { status('This code did not work', error, home); $('back').hidden = true; } else open(machine, secret);
 }
+
+function onCode({ code, error }) {
+  if (error) return status('There is no code', error, start);
+  status('Add your computer', 'Type this code where "deskstream join" asks for it. It works once, for 10 minutes.');
+  $('join-code').textContent = code;
+  $('join-copy').textContent = 'Copy';
+  $('join-code').hidden = $('join-copy').hidden = $('back').hidden = false;
+}
+$('join-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('join-code').textContent); $('join-copy').textContent = 'Copied'; }
+  catch { getSelection().selectAllChildren($('join-code')); }
+};
 
 /** Refresh rate, from the time between frames. */
 const refresh = () => new Promise((ok) => {
@@ -337,6 +361,7 @@ worker.onmessage = async ({ data: d }) => {
   if (d.login && d.t !== 'end') return askLogin(d.error);
   if (d.t === 'list') return onList(d);
   if (d.t === 'found') return onFound(d);
+  if (d.t === 'code') return onCode(d);
   if (d.t === 'testing') { $('test-result').textContent = `Trying ${d.mbps} Mbps`; return; }
   if (d.t === 'tested') return onTested(d);
   if (d.t === 'recording') return recording.hear(d);

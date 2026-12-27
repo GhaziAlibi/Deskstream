@@ -224,7 +224,7 @@ where
     // What a proxy checks, such as a login, must not depend on the way somebody takes.
     let past_the_proxy = p.door == Door::Computers || p.door == Door::Quic && relay.cfg.public_url.is_some();
     let browser = match a.role.as_str() {
-        "viewer" | "find" | "list" => true,
+        "viewer" | "find" | "list" | "code" => true,
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,
     };
@@ -240,7 +240,7 @@ where
     let login_opens = relay.cfg.login_opens && logged_in;
     // Machines have no login; "viewer" is also open to those who have a link.
     let needs = match a.role.as_str() {
-        "find" | "list" => true,
+        "find" | "list" | "code" => true,
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,
     };
@@ -263,12 +263,31 @@ where
             p.w.shutdown().await?;
         }
         "join" => {
-            let r = match relay.store.join(a.host.as_deref().unwrap_or(""), &key_text) {
+            let r = match relay.store.join(a.host.as_deref().unwrap_or(""), &key_text, a.code.as_deref()) {
                 Ok(name) => {
                     eprintln!("{name}: joined, key {}", e2e::fingerprint(&key));
                     AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() }
                 }
+                // The page has a code for whoever can log in there. Only older clients show the first text.
+                Err(_) if relay.login.is_some() && a.code.is_none() => AuthResult {
+                    url: relay.cfg.public_url.clone(),
+                    ..log_in_first("a new machine needs a code from this server's page, which this version of deskstream does not ask for. Update it, then join again.")
+                },
+                Err(e) if relay.login.is_some() => AuthResult { url: relay.cfg.public_url.clone(), ..log_in_first(&e.to_string()) },
                 Err(e) => refuse(e.to_string()),
+            };
+            frame::write_json(&mut p.w, &r).await?;
+            p.w.shutdown().await?;
+        }
+        // For a machine that wants to join: who has the login may let it in.
+        "code" => {
+            let r = if relay.login.is_none() {
+                refuse("This server has no login, so it gives out no codes here. On the server, run: deskstream-server allow")
+            } else {
+                match relay.store.new_join_code() {
+                    Ok(code) => AuthResult { ok: true, code: Some(code), ..Default::default() },
+                    Err(e) => refuse(e.to_string()),
+                }
             };
             frame::write_json(&mut p.w, &r).await?;
             p.w.shutdown().await?;

@@ -48,7 +48,7 @@ fn state() -> Result<PathBuf> {
     Ok(folder()?.join("service"))
 }
 
-fn elevated() -> bool {
+pub fn elevated() -> bool {
     let mut token = HANDLE::default();
     let (mut e, mut n) = (TOKEN_ELEVATION::default(), 0);
     // SAFETY: the buffer has the size that is passed.

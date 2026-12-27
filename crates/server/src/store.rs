@@ -11,6 +11,8 @@ use std::{
 };
 
 const CODE_LIFE: Duration = Duration::from_secs(600);
+/// Stands for the name in a code for `join`, where the machine brings its own. No machine can be called this.
+const ANY: &str = "*";
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Device {
@@ -95,6 +97,26 @@ impl Store {
         if !valid_name(name) {
             bail!("names use a-z, 0-9 and '-', up to 32 characters");
         }
+        self.write_code(name)
+    }
+
+    /// A code with which one machine may `join`, whatever its name.
+    pub fn new_join_code(&self) -> Result<String> {
+        self.forget_old_codes();
+        self.write_code(ANY)
+    }
+
+    /// Every visit to the page for it makes a code, and most are never used.
+    fn forget_old_codes(&self) {
+        for f in std::fs::read_dir(self.dir.join("codes")).into_iter().flatten().flatten() {
+            let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > CODE_LIFE));
+            if old {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+
+    fn write_code(&self, name: &str) -> Result<String> {
         // 12 symbols from 32 = 60 bits
         const A: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         let raw: String = wire::random::<12>().iter().map(|b| A[(b & 31) as usize] as char).collect();
@@ -103,8 +125,8 @@ impl Store {
         Ok([&raw[..4], &raw[4..8], &raw[8..]].join("-"))
     }
 
-    /// Uses up a code and registers `key` under the name it was made for.
-    pub fn redeem(&self, code: &str, key: &str) -> Result<String> {
+    /// Uses up a code and returns the name it was made for.
+    fn take_code(&self, code: &str) -> Result<String> {
         let path = code_file(&self.dir, code);
         // Renaming first means two simultaneous attempts cannot both win.
         let used = path.with_extension("used");
@@ -115,11 +137,20 @@ impl Store {
         if SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() > until.parse()? {
             bail!("this code has expired");
         }
+        Ok(name.into())
+    }
+
+    /// Uses up a code and registers `key` under the name it was made for.
+    pub fn redeem(&self, code: &str, key: &str) -> Result<String> {
+        let name = self.take_code(code)?;
+        if name == ANY {
+            bail!("this code is for `deskstream join`");
+        }
         self.edit(|d| {
             // A new key means a reinstalled machine: old pairings no longer apply.
-            d.insert(name.into(), Device { key: key.into(), ..Default::default() });
+            d.insert(name.clone(), Device { key: key.into(), ..Default::default() });
         })?;
-        Ok(name.into())
+        Ok(name)
     }
 
     /// Lets new machines join without a code for a while.
@@ -134,13 +165,19 @@ impl Store {
     }
 
     /// Registers a machine under the name it asks for, or a similar one if that is taken. A machine
-    /// that is already known keeps its name and may come back at any time.
-    pub fn join(&self, wanted: &str, key: &str) -> Result<String> {
+    /// that is already known keeps its name and may come back at any time. Others need a code from
+    /// `new_join_code`, except for a while after `open_joining`.
+    pub fn join(&self, wanted: &str, key: &str, code: Option<&str>) -> Result<String> {
         if let Some(name) = self.host_named_by_key(key) {
             return Ok(name);
         }
         if !self.joining_open() {
-            bail!("the server is not accepting new machines right now. On the server, run: deskstream-server allow");
+            let Some(code) = code else {
+                bail!("the server is not accepting new machines right now. On the server, run: deskstream-server allow");
+            };
+            if self.take_code(code)? != ANY {
+                bail!("this code is for `deskstream enroll`");
+            }
         }
         let base = if valid_name(wanted) { &wanted[..wanted.len().min(28)] } else { "pc" };
         self.edit(|d| {
@@ -207,14 +244,22 @@ mod tests {
         std::fs::write(code_file(&dir, &old), "1 desk").unwrap();
         assert!(s.redeem(&old, "k3").is_err());
         assert_eq!(s.host_named_by_key("k1").as_deref(), Some("desk"));
-        assert!(s.join("laptop", "j1").is_err());
+        assert!(s.join("laptop", "j1", None).is_err());
         s.open_joining().unwrap();
-        assert_eq!(s.join("laptop", "j1").unwrap(), "laptop");
-        assert_eq!(s.join("laptop", "j2").unwrap(), "laptop-2");
-        assert_eq!(s.join("../Bad", "j3").unwrap(), "pc");
+        assert_eq!(s.join("laptop", "j1", None).unwrap(), "laptop");
+        assert_eq!(s.join("laptop", "j2", None).unwrap(), "laptop-2");
+        assert_eq!(s.join("../Bad", "j3", None).unwrap(), "pc");
         std::fs::write(dir.join("join-until"), "1").unwrap();
-        assert!(s.join("late", "j4").is_err());
-        assert_eq!(s.join("whatever", "j2").unwrap(), "laptop-2");
+        assert!(s.join("late", "j4", None).is_err());
+        assert_eq!(s.join("whatever", "j2", None).unwrap(), "laptop-2");
+        let code = s.new_join_code().unwrap();
+        assert!(s.join("late", "j4", Some("AAAA-AAAA-AAAA")).is_err());
+        assert_eq!(s.join("late", "j4", Some(&code)).unwrap(), "late");
+        assert!(s.join("later", "j5", Some(&code)).is_err(), "it works once");
+        // Neither kind of code does the work of the other.
+        assert!(s.redeem(&s.new_join_code().unwrap(), "j5").is_err());
+        assert!(s.join("later", "j5", Some(&s.new_code("desk").unwrap())).is_err());
+        assert_eq!(s.host_named_by_key("j5"), None);
         s.grant("desk", "v", true).unwrap();
         assert!(s.may_view("desk", "v") && !s.may_view("desk", "w") && !s.may_view("other", "v"));
         s.grant("desk", "v", false).unwrap();

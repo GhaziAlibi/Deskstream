@@ -138,8 +138,6 @@ pub struct Conn {
     pub r: RecvStream,
     domain: String,
     nonce: String,
-    /// What to be called, when joining.
-    pub name: String,
     // Dropping the endpoint would not close the connection, but keeping it makes ownership clear.
     _endpoint: Option<quinn::Endpoint>,
 }
@@ -448,7 +446,7 @@ impl Way {
                 let session = web_transport_quinn::Session::connect(conn, self.url.clone()).await?;
                 let (w, mut r) = session.accept_bi().await?;
                 let c: Challenge = frame::read_json(&mut r).await?;
-                anyhow::Ok(Conn { session: Session::Quic(session), w: Box::new(w), r: Box::new(r), domain: c.domain, nonce: c.nonce, name: String::new(), _endpoint: Some(endpoint) })
+                anyhow::Ok(Conn { session: Session::Quic(session), w: Box::new(w), r: Box::new(r), domain: c.domain, nonce: c.nonce, _endpoint: Some(endpoint) })
             };
             last = Some(match tokio::time::timeout(Duration::from_secs(8), attempt).await {
                 Ok(Ok(c)) => return Ok(c),
@@ -500,7 +498,7 @@ impl Way {
         let mut e = ws::run(stream);
         let c: Challenge = frame::read_json(&mut e.r).await?;
         let session = Ws { out: e.out, datagrams: e.datagrams.into(), ended: e.ended, way: self.clone() };
-        Ok(Conn { session: Session::Ws(Arc::new(session)), w: Box::new(e.w), r: Box::new(e.r), domain: c.domain, nonce: c.nonce, name: String::new(), _endpoint: None })
+        Ok(Conn { session: Session::Ws(Arc::new(session)), w: Box::new(e.w), r: Box::new(e.r), domain: c.domain, nonce: c.nonce, _endpoint: None })
     }
 }
 
@@ -529,8 +527,7 @@ pub struct Extra {
 
 impl Conn {
     pub async fn auth(&mut self, id: &Identity, role: &str, code: Option<&str>) -> Result<AuthResult> {
-        let host = (role == "join").then(|| self.name.clone());
-        let r = self.ask(id, role, Extra { host, code: code.map(Into::into), ..Default::default() }).await?;
+        let r = self.ask(id, role, Extra { code: code.map(Into::into), ..Default::default() }).await?;
         if !r.ok {
             bail!("the relay refused: {}", r.error.as_deref().unwrap_or("no reason given"));
         }

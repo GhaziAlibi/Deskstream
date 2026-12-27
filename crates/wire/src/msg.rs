@@ -12,7 +12,7 @@ pub struct Challenge {
 
 #[derive(Serialize, Deserialize)]
 pub struct Auth {
-    /// "host", "stream", "viewer", "find", "list", "test", "join" or "enroll"
+    /// "host", "stream", "viewer", "find", "list", "test", "code", "join" or "enroll"
     pub role: String,
     pub key: String,
     pub sig: String,
@@ -21,7 +21,7 @@ pub struct Auth {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
-    /// enroll: the code. stream: the token from `HostTell::Open`.
+    /// enroll: the code. join: one from the page, if the server asks for it. stream: the token from `HostTell::Open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// From a browser that has logged in to the relay's page, if that has a login.
@@ -50,7 +50,11 @@ pub struct AuthResult {
     /// For "find": `e2e::host_proof` from the machine in `hosts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
-    /// Refused only because this browser has not logged in.
+    /// For "code": what lets one new machine join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Refused only because this browser has not logged in. For "join": the page gives a code to
+    /// those who log in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub login: bool,
 }

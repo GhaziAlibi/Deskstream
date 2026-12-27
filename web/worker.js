@@ -19,6 +19,8 @@ let live = null, files = null;
 onmessage = async ({ data: m }) => {
   if (m.t === 'list') {
     try { post('list', { hosts: await list(m) }); } catch (e) { post('list', problem(e)); }
+  } else if (m.t === 'code') {
+    try { post('code', await joinCode(m)); } catch (e) { post('code', problem(e)); }
   } else if (m.t === 'find') {
     try { post('found', await find(m)); } catch (e) { post('found', problem(e)); }
   } else if (m.t === 'test') {
@@ -137,6 +139,13 @@ async function connect(m, role, extra = {}) {
   const r = await net.io.readJson();
   if (!r.ok) { net.close(); throw Object.assign(new Error(r.error ?? 'The relay refused.'), { login: r.login }); }
   return [net, r];
+}
+
+/** A code with which a new machine may join. */
+async function joinCode(m) {
+  const [net, { code }] = await connect(m, 'code');
+  net.close();
+  return { code };
 }
 
 /** Finds the machine that made a code. */

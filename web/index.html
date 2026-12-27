@@ -98,6 +98,7 @@
   #unlock-back:hover { background: var(--card); color: var(--fg); }
   #status { text-align: center; }
   #status-detail { margin-top: .6rem; color: var(--dim); overflow-wrap: anywhere; }
+  #join-code { margin-top: 1.5rem; padding: .75rem; font: 600 1.5rem/1.3 ui-monospace, monospace; letter-spacing: .06em; background: var(--card); border: 1px solid var(--line); border-radius: 8px; user-select: all; }
   #status-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: .6rem; margin-top: 1.5rem; }
   #status-acts:not(:has(button:not([hidden]))) { display: none; }
   #busy { height: 3px; width: 8rem; margin: 1.5rem auto 0; overflow: hidden; border-radius: 99px; background: var(--line); }
@@ -285,8 +286,10 @@
 <main id="status" class="narrow">
   <h1 id="status-title" role="status">Loading</h1>
   <p id="status-detail"></p>
+  <p id="join-code" translate="no" hidden></p>
   <div id="busy" aria-hidden="true"></div>
   <div id="status-acts">
+    <button id="join-copy" class="primary" hidden>Copy</button>
     <button id="retry" class="primary" hidden>Try again</button>
     <button id="back" hidden>All machines</button>
   </div>

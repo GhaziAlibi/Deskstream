@@ -1,8 +1,8 @@
 //! `deskstream join SERVER`: everything from nothing to sharing, in one command.
 
 use crate::{config, config::Server, start, trust::Trust};
-use anyhow::{Context, Result};
-use std::path::Path;
+use anyhow::{Context, Result, bail};
+use std::{io::Write, path::Path, process::Stdio};
 use wire::msg::AuthResult;
 
 /// This computer's name in the form the server accepts.
@@ -29,6 +29,43 @@ pub struct Joined {
     pub login_opens: bool,
 }
 
+/// Opens the page that gives a code to whoever logs in there.
+fn send_for_code(page: &str, own: bool) {
+    let url = format!("{page}/?join");
+    println!("This computer is new there. Log in on this page, on any device, to get a code:\n\n  {url}\n");
+    if own {
+        println!("The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n");
+    }
+    if may_open_browser() {
+        // What a browser prints would end up in the question. Without one, the address above does.
+        let _ = crate::browser(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+}
+
+/// Not as root or administrator, and not over SSH, where a browser in the terminal could open.
+fn may_open_browser() -> bool {
+    #[cfg(windows)]
+    return !crate::service::elevated();
+    #[cfg(not(windows))]
+    // SAFETY: only reads the user of this process.
+    return unsafe { libc::geteuid() } != 0
+        && ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+}
+
+fn ask_code() -> Result<String> {
+    loop {
+        print!("Code: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            bail!("no code was given, so this computer has not joined");
+        }
+        if !line.trim().is_empty() {
+            return Ok(line.trim().into());
+        }
+    }
+}
+
 /// Puts this computer on a server and into the config, as `name` if that is free there.
 pub async fn enter(path: &Path, address: &str, name: String) -> Result<Joined> {
     let (server, own) = net::parse(address)?;
@@ -49,10 +86,27 @@ pub async fn enter(path: &Path, address: &str, name: String) -> Result<Joined> {
         None if own => net::connect_first(&server).await.map(|(c, k)| (c, Some(k)))?,
         None => (net::connect(&server, None, 10).await?, None),
     };
-    c.name = name;
-    let r: AuthResult = c.auth(&id, "join", None).await?;
+    let mut code = None;
+    let r = loop {
+        let extra = net::Extra { host: Some(name.clone()), code: code.clone(), ..Default::default() };
+        let r: AuthResult = c.ask(&id, "join", extra).await?;
+        c.session.close("done");
+        if r.ok {
+            break r;
+        }
+        let why = r.error.as_deref().unwrap_or("no reason given");
+        if !r.login {
+            bail!("the relay refused: {why}");
+        }
+        if code.is_none() {
+            send_for_code(r.url.as_deref().filter(|u| u.starts_with("https://")).unwrap_or(&server), own);
+        } else {
+            println!("{why}");
+        }
+        code = Some(ask_code()?);
+        c = net::connect(&server, pin.as_deref(), 10).await?;
+    };
     let name = r.name.context("the server sent no name")?;
-    c.session.close("done");
     place.save(&name, r.url.as_deref())?;
 
     if moved {
