@@ -1,9 +1,12 @@
 //! Screen, sound and input for each operating system, behind one set of types.
 
 pub mod audio;
+mod av1;
 pub mod mic;
 pub mod test_pattern;
 
+#[cfg(target_os = "linux")]
+mod kms;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -24,7 +27,8 @@ pub use wire::packet::Codec;
 /// What to share, from the `[share]` section of the config.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The display to begin with: "primary" or a number, counted from 0. Or "test".
+    /// The display to begin with: "primary" or a number, counted from 0. Or "test". Or "login", for
+    /// the login screen on Linux.
     pub display: String,
     pub fps: u32,
     pub input: bool,

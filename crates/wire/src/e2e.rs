@@ -227,7 +227,7 @@ pub fn viewer_hello(id: &Identity) -> (ViewerPending, Hello) {
 impl ViewerPending {
     pub fn finish(self, id: &Identity, host: &[u8; 32], r: &Reply, secret: Option<&[u8]>) -> Result<(SessionKeys, Finish)> {
         if &k32(&r.id)? != host {
-            bail!("host key changed");
+            bail!("this machine has a new identity; pair with it again");
         }
         let eh = k32(&r.eph)?;
         let t = transcript(&self.eph, &eh, &id.public(), host);

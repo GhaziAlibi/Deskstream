@@ -1,0 +1,43 @@
+[package]
+name = "viewer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "deskstream-view"
+path = "src/main.rs"
+
+[features]
+# Compile these in instead of using the system copies.
+bundled-opus = ["opusic-sys/bundled"]
+bundled-sdl = ["sdl3-sys/build-from-source-static"]
+
+[dependencies]
+wire.workspace = true
+net.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+opusic-sys = { version = "0.7", default-features = false }
+rpassword = "7"
+sdl3-sys = "0.7"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+] }
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+cc = "1"
+pkg-config = "0.3"

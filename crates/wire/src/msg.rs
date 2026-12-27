@@ -127,6 +127,9 @@ pub enum ToViewer {
         record: bool,
         /// This viewer may speak: `ToHost::Mic` and `Voice` are understood.
         mic: bool,
+        /// This viewer may have Ctrl+Alt+Del pressed, with `ToHost::Attention`.
+        #[serde(default)]
+        attention: bool,
     },
     Key { epoch: u8, key: String },
     Clip { text: String },
@@ -169,6 +172,10 @@ pub struct Guest {
 pub enum ToHost {
     Hello {
         codecs: Vec<Codec>,
+        /// Codecs that came later. Apart from the others, because a machine that does not know one
+        /// must skip it, and older ones refuse a list with a name they do not know.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<String>,
         /// From `ToViewer::Unlocked`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock: Option<String>,
@@ -188,6 +195,8 @@ pub enum ToHost {
     Display { id: usize },
     /// Begin or stop to speak. Takes over from another viewer. Owners only.
     Mic { on: bool },
+    /// Press Ctrl+Alt+Del, which Windows does not take from a keyboard that is not real. Owners only.
+    Attention,
     /// Instead of `Hello`: this connection is for files. `FileAsk` and `FileTell` follow. Owners only.
     Files {
         #[serde(default, skip_serializing_if = "Option::is_none")]

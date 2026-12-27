@@ -11,7 +11,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HMODULE, POINT, PROPERTYKEY, RECT},
+        Foundation::{GENERIC_ALL, HMODULE, POINT, PROPERTYKEY, RECT},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::*,
@@ -20,6 +20,7 @@ use windows::{
         Media::Audio::*,
         System::{
             Com::*,
+            StationsAndDesktops::*,
             Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
             Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass},
         },
@@ -121,6 +122,28 @@ fn make_gpu(adapter: &IDXGIAdapter1) -> Result<Gpu> {
         // Capture should win against a game that keeps the GPU full. Needs no special rights at 7.
         let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7);
         Ok(Gpu { video: device.cast()?, vctx: ctx.cast()?, device, ctx })
+    }
+}
+
+thread_local! {
+    static DESKTOP: std::cell::Cell<HDESK> = const { std::cell::Cell::new(HDESK(std::ptr::null_mut())) };
+}
+
+/// Moves this thread to the desktop that is shown. The lock screen and questions about administrator
+/// rights have one of their own, which only the system may enter: for anybody else this does nothing.
+fn follow_desktop() -> bool {
+    // SAFETY: a desktop is closed only once this thread has left it.
+    unsafe {
+        let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(GENERIC_ALL.0)) else { return false };
+        if SetThreadDesktop(d).is_err() {
+            let _ = CloseDesktop(d);
+            return false;
+        }
+        let old = DESKTOP.replace(d);
+        if !old.is_invalid() {
+            let _ = CloseDesktop(old);
+        }
+        true
     }
 }
 
@@ -251,6 +274,7 @@ impl Pipe {
                 std::thread::sleep(timeout.min(s.retry_at - now));
                 return Ok(false);
             }
+            follow_desktop();
             match unsafe { s.output.DuplicateOutput(&self.gpu.device) } {
                 Ok(d) => {
                     s.dup = Some(d);
@@ -296,6 +320,11 @@ impl Pipe {
 
     pub fn size(&self) -> (u32, u32) {
         if self.have_picture { self.size } else { (0, 0) }
+    }
+
+    /// Only Linux has something to say here.
+    pub fn note(&self) -> Option<&'static str> {
+        None
     }
 
     pub fn ready(&self) -> bool {
@@ -530,8 +559,12 @@ impl Injector {
             }
             Input::ReleaseAll => {}
         }
-        // Windows refuses input while a UAC prompt or the lock screen is up. Nothing to do about it.
-        unsafe { SendInput(&out, size_of::<INPUT>() as i32) };
+        // Windows refuses input from another desktop than the one shown, such as that of the lock screen.
+        // This thread can have been on any, as nothing ties this to one thread.
+        let sent = unsafe { SendInput(&out, size_of::<INPUT>() as i32) } as usize;
+        if sent < out.len() && follow_desktop() {
+            unsafe { SendInput(&out[sent..], size_of::<INPUT>() as i32) };
+        }
         Ok(())
     }
 }

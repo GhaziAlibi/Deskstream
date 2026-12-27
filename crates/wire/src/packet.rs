@@ -66,6 +66,14 @@ pub const FRAME_PREFIX: usize = 5;
 pub enum Codec {
     H264 = 1,
     Hevc = 2,
+    Av1 = 3,
+}
+
+impl Codec {
+    /// By its name in configs and messages.
+    pub fn named(name: &str) -> Option<Self> {
+        [("h264", Self::H264), ("hevc", Self::Hevc), ("av1", Self::Av1)].into_iter().find(|c| c.0 == name).map(|c| c.1)
+    }
 }
 
 pub fn frame_prefix(codec: Codec, w: u16, h: u16) -> [u8; FRAME_PREFIX] {

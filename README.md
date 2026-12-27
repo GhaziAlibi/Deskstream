@@ -1,6 +1,6 @@
 # Deskstream
 
-Share a Windows or Linux screen at 120 fps through your own server, and watch it in any current browser. Two small programs, no WebRTC.
+Share a Windows or Linux screen at 120 fps through your own server, and watch it in any current browser or in a [window of its own](#without-a-browser). Small programs, no WebRTC.
 
 ```
 machine (capture, encode, encrypt) ──QUIC──▶ relay on your VPS ──QUIC──▶ browser (decrypt, decode, draw)
@@ -69,8 +69,8 @@ Or download it from the [releases](https://github.com/GhaziAlibi/Deskstream/rele
 | System | File | Also needs |
 |---|---|---|
 | Windows | `deskstream-windows-x86_64-setup.exe`, or the `.zip` without an installer | |
-| Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus` |
-| Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0` |
+| Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus libdrm libva sdl3` |
+| Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0 libdrm2 libva2` |
 
 The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and in the Start menu, and can start sharing at login. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
 
@@ -79,19 +79,37 @@ The Linux files fit only the FFmpeg version of that system. If yours says that `
 **Compile it** on Linux (Arch, CachyOS):
 
 ```sh
-sudo pacman -S --needed base-devel ffmpeg pipewire opus      # and rust, if you do not use rustup
-cargo build --release -p client
-sudo install -m755 target/release/deskstream /usr/local/bin/
+sudo pacman -S --needed base-devel ffmpeg pipewire opus libdrm libglvnd libva sdl3      # and rust, if you do not use rustup
+cargo build --release -p client -p viewer
+sudo install -m755 target/release/deskstream target/release/deskstream-view /usr/local/bin/
 ```
+
+Where SDL 3.4 is missing, as on Ubuntu 24.04, add `--features viewer/bundled-sdl`, or leave out `-p viewer`.
 
 Windows, compiled on Linux with MinGW-w64 and CMake:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
-cargo build --release -p client --features bundled-opus --target x86_64-pc-windows-gnu
+cargo build --release -p client -p viewer --features client/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
 ```
 
 **Start sharing at login:** on Linux with systemd, `join` and `share start` set it up, and `share stop` takes it back. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
+
+## Without a browser
+
+`deskstream-view`, which comes with `deskstream`, shows a machine in a window of its own:
+
+```sh
+deskstream-view SERVER_IP                    # choose a machine, or pair with a code
+deskstream-view pair SERVER_IP CODE          # see `deskstream-view --help` for all of it
+deskstream-view 'https://SERVER_IP:8443/#pair=...'
+```
+
+It asks for the login, the code and the PIN in the terminal, remembers the server and the machines, and later needs no address. Picture, sound, mouse, keyboard, clipboard and switching displays work. Files, recording, the microphone and sharing with guests still need the browser, and so do servers behind a proxy with a login of its own, such as Cloudflare Access.
+
+In the window, hold Ctrl+Alt and press **F** for full screen, **G** to capture the mouse, **D** for the next display, **S** for statistics, **End** for Ctrl+Alt+Del on the machine, or **Q** to leave. In full screen, shortcuts of your own desktop go to the machine too, where the desktop allows that.
+
+It decodes on the graphics card. If the picture is wrong, `DESKSTREAM_SOFTWARE=1` uses the processor. On Windows, HEVC and AV1 need Microsoft's video extensions from its store; without them it plays H.264.
 
 ## Two ways to host it on a VPS
 
@@ -208,6 +226,36 @@ gpu = ""                # Linux: "/dev/dri/renderD129" with more than one GPU
 zero_copy = false       # Linux, AMD/Intel: skip the copy through memory. Experimental
 ```
 
+### AV1
+
+AV1 looks better at the same bitrate, and needs a graphics card that encodes it. To use it wherever a viewer can decode it:
+
+```toml
+codecs = ["av1", "hevc", "h264"]
+```
+
+`deskstream tune` measures it too. A viewer says that it can only if its graphics card decodes AV1.
+
+### Login screens, and administrator prompts on Windows
+
+Ordinary programs can neither see nor use these. A second, separate machine on your server can: it has its own name, its own paired browsers and always a PIN.
+
+**Linux**, with systemd. It shows the login screen, and a black picture while somebody is logged in:
+
+```sh
+deskstream login-screen on        # `pair` for one more browser, `off` to remove it
+```
+
+It asks for your password, as it runs as root. It reads the screen from the graphics card and types through a virtual keyboard. Your own session is never shown or controlled this way: use the usual machine for that.
+
+**Windows**, in a terminal opened with "Run as administrator". It shows the whole computer, with the login and lock screens and questions about administrator rights:
+
+```sh
+deskstream service on             # `pair` for one more browser, `off` to remove it
+```
+
+The viewer then has a button for Ctrl+Alt+Del. This machine can do anything on the computer, so choose the PIN well. Files cannot be sent to it.
+
 ### Several servers
 
 `deskstream join` with another address adds that server and keeps the first, for example one at home and one on a VPS. The machine is then online at all of them, and `deskstream pair` prints a link for each. Settings, paired browsers and the PIN are shared.
@@ -291,12 +339,14 @@ node tests/vectors.mjs                                  # JavaScript against Rus
 node tests/record.mjs                                   # recordings, checked with FFmpeg
 cargo build --release --bins --examples
 node tests/e2e.mjs                                      # relay, client and Chrome; needs playwright
+node tests/view.mjs                                     # deskstream-view: pairing, login, PIN, codecs
 node tests/servers.mjs                                  # one machine at two relays
 node tests/proxy.mjs                                    # a computer that shares through an HTTP proxy
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
 node tests/start.mjs                                    # join, share start and stop, and login instead of pairing
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
+tests/portal/desktop.sh node tests/window.mjs           # the window of deskstream-view: mouse, keys, sound
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps
 ```
 
@@ -308,17 +358,17 @@ After a release, the two AUR packages in `deploy/aur` are built from it and upda
 
 ## Not there yet
 
-- A native viewer. The browser is the only one; `deskstream view NAME` opens it.
-- On Windows, UAC prompts and the lock screen are not visible, which would take a service running as SYSTEM.
-- On Linux, the login screen is not reachable, because Wayland gives access only inside a session.
-- AV1.
+- In `deskstream-view`: files, recording, the microphone, guests, and servers behind Cloudflare Access.
+- On Linux, the lock screen of a session that is not shared.
 
 ## Layout
 
 ```
 crates/wire      packets, error correction, encryption, messages
-crates/media     capture, encoding, sound, input; linux.c is the PipeWire and FFmpeg part
+crates/media     capture, encoding, sound, input; linux.c is the PipeWire and FFmpeg part, kms.c the login screen
+crates/net       connections to the relay, for the two below
 crates/client    deskstream
+crates/viewer    deskstream-view; decode.c is the FFmpeg part, decode_windows.rs the one for Windows
 crates/server    deskstream-server
 web/             the viewer: plain JavaScript, no build step, compiled into the relay
 ```

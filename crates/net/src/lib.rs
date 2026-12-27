@@ -1,3 +1,5 @@
+//! Connections to a relay, for the machines that share and for the native viewer.
+
 use anyhow::{Context, Result, bail};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -13,7 +15,7 @@ use std::{
 };
 use bytes::Bytes;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
 };
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
@@ -21,7 +23,7 @@ use wire::{
     e2e::{self, Identity},
     frame,
     msg::{Auth, AuthResult, Challenge, HostTell},
-    ws,
+    DEFAULT_PORT, ws,
 };
 
 pub type SendStream = Box<dyn AsyncWrite + Unpin + Send>;
@@ -136,6 +138,8 @@ pub struct Conn {
     pub r: RecvStream,
     domain: String,
     nonce: String,
+    /// What to be called, when joining.
+    pub name: String,
     // Dropping the endpoint would not close the connection, but keeping it makes ownership clear.
     _endpoint: Option<quinn::Endpoint>,
 }
@@ -184,6 +188,21 @@ pub async fn connect_first(server: &str) -> Result<(Conn, String)> {
     Ok((c, key))
 }
 
+/// "1.2.3.4", "1.2.3.4:9000", "name.example.com" or a full https address, to a full address.
+/// The flag says whether to expect a self-signed certificate.
+pub fn parse(address: &str) -> Result<(String, bool)> {
+    let given = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
+    let u: url::Url = given.parse().with_context(|| format!("{address} is not an address"))?;
+    if u.scheme() != "https" {
+        bail!("the address must start with https:// or be just an IP or a name");
+    }
+    let host = u.host_str().context("the address has no host")?;
+    // A public name can have a real certificate, so a bad one there is a warning sign.
+    let own = !matches!(u.host(), Some(url::Host::Domain(d)) if d.contains('.') && !d.ends_with(".local") && !d.ends_with(".lan"));
+    let port = u.port().unwrap_or(if own && !address.contains("://") { DEFAULT_PORT } else { 443 });
+    Ok((if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }, own))
+}
+
 pub async fn connect(server: &str, pin: Option<&str>, max_mbps: u32) -> Result<Conn> {
     let pin = match pin {
         Some(p) => Some(Pin::Known(wire::unb64_32(p).context("server_key is malformed")?.to_vec())),
@@ -192,8 +211,134 @@ pub async fn connect(server: &str, pin: Option<&str>, max_mbps: u32) -> Result<C
     open(server, pin, max_mbps).await
 }
 
+/// How a server is known.
+#[derive(Clone)]
+pub enum Known {
+    /// By a certificate from an authority.
+    Public,
+    /// By this key.
+    Key(String),
+    /// Not at all: whatever key it shows is accepted, and to be remembered.
+    New(Arc<Mutex<Option<String>>>),
+}
+
+impl Known {
+    fn pin(&self) -> Result<Option<Pin>> {
+        Ok(match self {
+            Self::Public => None,
+            Self::Key(k) => Some(Pin::Known(wire::unb64_32(k).context("the server's key is malformed")?.to_vec())),
+            Self::New(slot) => Some(Pin::Learn(slot.clone())),
+        })
+    }
+}
+
+/// Connects the way browsers do, which is what the relay wants from those who watch.
+pub async fn connect_to_page(server: &str, known: &Known, over_tcp: bool) -> Result<Conn> {
+    let pin = known.pin()?;
+    let pinned = pin.is_some();
+    let mut way = way(server, pin, 10).await?;
+    way.page = true;
+    let way = Arc::new(way);
+    checked(if over_tcp { way.tcp().await? } else { way.connect().await? }, &way, pinned)
+}
+
+/// What the page's server answered.
+pub struct Answer {
+    pub status: u16,
+    head: String,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    }
+}
+
+/// One request to the page's server.
+pub async fn request(server: &str, known: &Known, path: &str, cookie: Option<&str>, json: Option<String>) -> Result<Answer> {
+    let way = way(server, known.pin()?, 10).await?;
+    let work = async {
+        let mut tls = way.tls.clone();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(way.addrs.as_slice()).await?;
+        let name = ServerName::try_from(way.bare.clone())?;
+        let mut s = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await?;
+        let mut q = format!("{} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: deskstream\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            if json.is_some() { "POST" } else { "GET" }, way.host, way.port);
+        if let Some(c) = cookie {
+            q += &format!("Cookie: {c}\r\n");
+        }
+        if let Some(j) = &json {
+            q += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", j.len());
+        }
+        q += "\r\n";
+        q += json.as_deref().unwrap_or("");
+        s.write_all(q.as_bytes()).await?;
+        s.flush().await?;
+        let mut got = vec![];
+        loop {
+            if let Some(a) = answer(&got, false)? {
+                return Ok(a);
+            }
+            if got.len() > 1 << 20 {
+                bail!("the server's answer is too long");
+            }
+            match s.read_buf(&mut got).await {
+                Ok(n) if n > 0 => {}
+                // Not every server says goodbye properly.
+                _ => return answer(&got, true)?.context("the server's answer is incomplete"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), work).await.map_err(|_| anyhow::anyhow!("no answer from {}", way.host))?
+}
+
+/// Reads an answer, if all of it is there. `ended`: no more will come.
+fn answer(got: &[u8], ended: bool) -> Result<Option<Answer>> {
+    let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(None) };
+    let head = String::from_utf8_lossy(&got[..end]).into_owned();
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).context("the server's answer is not HTTP")?;
+    let mut a = Answer { status, head, body: vec![] };
+    let mut rest = &got[end + 4..];
+    if a.header("transfer-encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")) {
+        loop {
+            let Some(at) = rest.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
+            let size = std::str::from_utf8(&rest[..at])?.split(';').next().unwrap().trim();
+            let n = usize::from_str_radix(size, 16).context("bad chunk")?;
+            if n == 0 {
+                return Ok(Some(a));
+            }
+            let Some(part) = n.checked_add(at + 4).and_then(|_| rest.get(at + 2..at + 2 + n)) else { return Ok(None) };
+            a.body.extend(part);
+            let Some(next) = rest.get(at + 4 + n..) else { return Ok(None) };
+            rest = next;
+        }
+    }
+    a.body = match a.header("content-length").and_then(|l| l.parse::<usize>().ok()) {
+        _ if status == 204 => vec![],
+        Some(n) if rest.len() >= n => rest[..n].to_vec(),
+        None if ended => rest.to_vec(),
+        _ => return Ok(None),
+    };
+    Ok(Some(a))
+}
+
 async fn open(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Conn> {
     let pinned = pin.is_some();
+    let way = Arc::new(way(server, pin, max_mbps).await?);
+    checked(way.connect().await?, &way, pinned)
+}
+
+/// Signing for another domain would let one relay log in to another in our name.
+fn checked(c: Conn, way: &Way, pinned: bool) -> Result<Conn> {
+    if !pinned && !c.domain.eq_ignore_ascii_case(&way.host) {
+        bail!("the relay at {} calls itself {}; fix `domain` in server.toml", way.host, c.domain);
+    }
+    Ok(c)
+}
+
+async fn way(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Way> {
     let url: url::Url = server.parse().context("server must look like https://stream.example.com")?;
     if url.scheme() != "https" {
         bail!("server must start with https://");
@@ -219,13 +364,7 @@ async fn open(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Conn> {
     if addrs.is_empty() {
         bail!("{host} has no address");
     }
-    let way = Arc::new(Way { url, host, bare, port, addrs, tls, max_mbps });
-    let c = way.connect().await?;
-    // Signing for another domain would let one relay log in to another in our name.
-    if !pinned && !c.domain.eq_ignore_ascii_case(&way.host) {
-        bail!("the relay at {} calls itself {}; fix `domain` in server.toml", way.host, c.domain);
-    }
-    Ok(c)
+    Ok(Way { url, host, bare, port, addrs, tls, max_mbps, page: false })
 }
 
 /// How to reach a relay.
@@ -238,6 +377,8 @@ struct Way {
     addrs: Vec<SocketAddr>,
     tls: rustls::ClientConfig,
     max_mbps: u32,
+    /// Whether to connect where the page does.
+    page: bool,
 }
 
 /// The proxy in front of the relay wants a login, which no other way would change.
@@ -307,7 +448,7 @@ impl Way {
                 let session = web_transport_quinn::Session::connect(conn, self.url.clone()).await?;
                 let (w, mut r) = session.accept_bi().await?;
                 let c: Challenge = frame::read_json(&mut r).await?;
-                anyhow::Ok(Conn { session: Session::Quic(session), w: Box::new(w), r: Box::new(r), domain: c.domain, nonce: c.nonce, _endpoint: Some(endpoint) })
+                anyhow::Ok(Conn { session: Session::Quic(session), w: Box::new(w), r: Box::new(r), domain: c.domain, nonce: c.nonce, name: String::new(), _endpoint: Some(endpoint) })
             };
             last = Some(match tokio::time::timeout(Duration::from_secs(8), attempt).await {
                 Ok(Ok(c)) => return Ok(c),
@@ -338,14 +479,20 @@ impl Way {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let name = ServerName::try_from(self.bare.clone())?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await?;
-        let mut ask = format!("wss://{}:{}{}", self.host, self.port, ws::COMPUTERS).into_client_request()?;
+        let path = if self.page { ws::PAGE } else { ws::COMPUTERS };
+        let mut ask = format!("wss://{}:{}{path}", self.host, self.port).into_client_request()?;
+        if self.page {
+            // Only a page may come this way, and it says which one it is.
+            ask.headers_mut().insert("origin", HeaderValue::from_str(&self.url.origin().ascii_serialization())?);
+        }
         // Cloudflare turns away what does not say what it is.
         ask.headers_mut().insert("user-agent", HeaderValue::from_static("deskstream"));
         let stream = match tokio_tungstenite::client_async_with_config(ask, tls, Some(ws::config())).await {
             Ok((s, _)) => s,
             Err(tungstenite::Error::Http(r)) => match r.status().as_u16() {
+                300..=399 | 401 | 403 if self.page => bail!("the proxy in front of {} asks for a login of its own, which only works in a browser", self.host),
                 300..=399 | 401 | 403 => return Err(Locked(self.host.clone()).into()),
-                404 => bail!("the server does not know {}; it may be too old for this", ws::COMPUTERS),
+                404 => bail!("the server does not know {path}; it may be too old for this"),
                 n => bail!("the server answered with error {n}"),
             },
             Err(e) => return Err(e.into()),
@@ -353,7 +500,7 @@ impl Way {
         let mut e = ws::run(stream);
         let c: Challenge = frame::read_json(&mut e.r).await?;
         let session = Ws { out: e.out, datagrams: e.datagrams.into(), ended: e.ended, way: self.clone() };
-        Ok(Conn { session: Session::Ws(Arc::new(session)), w: Box::new(e.w), r: Box::new(e.r), domain: c.domain, nonce: c.nonce, _endpoint: None })
+        Ok(Conn { session: Session::Ws(Arc::new(session)), w: Box::new(e.w), r: Box::new(e.r), domain: c.domain, nonce: c.nonce, name: String::new(), _endpoint: None })
     }
 }
 
@@ -371,24 +518,75 @@ fn keep_queue_short(_s: &tokio::net::TcpStream) {
     }
 }
 
+/// What goes along with some roles, see `Auth`.
+#[derive(Default)]
+pub struct Extra {
+    pub host: Option<String>,
+    pub pair: Option<String>,
+    pub code: Option<String>,
+    pub login: Option<String>,
+}
+
 impl Conn {
     pub async fn auth(&mut self, id: &Identity, role: &str, code: Option<&str>) -> Result<AuthResult> {
+        let host = (role == "join").then(|| self.name.clone());
+        let r = self.ask(id, role, Extra { host, code: code.map(Into::into), ..Default::default() }).await?;
+        if !r.ok {
+            bail!("the relay refused: {}", r.error.as_deref().unwrap_or("no reason given"));
+        }
+        Ok(r)
+    }
+
+    /// Like `auth`, but returns a refusal as well.
+    pub async fn ask(&mut self, id: &Identity, role: &str, extra: Extra) -> Result<AuthResult> {
         let nonce = wire::unb64(&self.nonce).context("bad challenge")?;
         let sig = id.sign(e2e::RELAY_LABEL, &e2e::relay_challenge(&self.domain, role, &nonce));
         let a = Auth {
             role: role.into(),
             key: wire::b64(&id.public()),
             sig: wire::b64(&sig),
-            host: (role == "join").then(|| crate::join::hostname()),
-            pair: None,
-            code: code.map(Into::into),
-            login: None,
+            host: extra.host,
+            pair: extra.pair,
+            code: extra.code,
+            login: extra.login,
         };
         frame::write_json(&mut self.w, &a).await?;
-        let r: AuthResult = tokio::time::timeout(Duration::from_secs(8), frame::read_json(&mut self.r)).await??;
-        if !r.ok {
-            bail!("the relay refused: {}", r.error.as_deref().unwrap_or("no reason given"));
+        Ok(tokio::time::timeout(Duration::from_secs(8), frame::read_json(&mut self.r)).await??)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers() {
+        let ok = |t: &str, ended| answer(t.as_bytes(), ended).unwrap();
+        let a = ok("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nset-cookie: a=b; Path=/\r\n\r\nhi and more", false).unwrap();
+        assert_eq!((a.status, a.header("Set-Cookie"), &a.body[..]), (200, Some("a=b; Path=/"), &b"hi"[..]));
+        let chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n";
+        assert_eq!(ok(chunks, false).unwrap().body, b"abcde");
+        for n in 0..chunks.len() - 4 {
+            assert!(ok(&chunks[..n], false).is_none(), "{n}");
         }
-        Ok(r)
+        assert!(ok("HTTP/1.1 204 No Content\r\n\r\n", false).unwrap().body.is_empty());
+        assert!(ok("HTTP/1.1 200 OK\r\n\r\nall", false).is_none());
+        assert_eq!(ok("HTTP/1.1 200 OK\r\n\r\nall", true).unwrap().body, b"all");
+        assert!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn addresses() {
+        for (a, url, own) in [
+            ("51.2.3.4", "https://51.2.3.4:8443", true),
+            ("51.2.3.4:9000", "https://51.2.3.4:9000", true),
+            ("https://51.2.3.4:8443", "https://51.2.3.4:8443", true),
+            ("myserver", "https://myserver:8443", true),
+            ("stream.example.com", "https://stream.example.com", false),
+            ("[2001:db8::1]", "https://[2001:db8::1]:8443", true),
+        ] {
+            assert_eq!(parse(a).unwrap(), (url.to_string(), own), "{a}");
+        }
+        assert!(parse("http://x").is_err());
     }
 }

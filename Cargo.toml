@@ -9,6 +9,7 @@ edition = "2024"
 [workspace.dependencies]
 wire = { path = "crates/wire" }
 media = { path = "crates/media" }
+net = { path = "crates/net" }
 anyhow = "1"
 bytes = "1"
 ring = "0.17"

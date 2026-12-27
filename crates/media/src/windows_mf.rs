@@ -1,7 +1,7 @@
 //! Hardware video encoding through Media Foundation, which every GPU vendor's driver plugs into.
 #![allow(non_upper_case_globals)] // constant names come from the Windows SDK
 
-use crate::EncoderConfig;
+use crate::{EncoderConfig, av1};
 use anyhow::{Context, Result, bail};
 use std::{
     mem::ManuallyDrop,
@@ -58,6 +58,7 @@ impl Encoder {
             let subtype = match cfg.codec {
                 Codec::H264 => MFVideoFormat_H264,
                 Codec::Hevc => MFVideoFormat_HEVC,
+                Codec::Av1 => MFVideoFormat_AV1,
             };
             let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
             let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
@@ -131,6 +132,7 @@ impl Encoder {
             let profile = match cfg.codec {
                 Codec::H264 => eAVEncH264VProfile_High.0,
                 Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+                Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0,
             };
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
             mft.SetOutputType(0, &out, 0).context("size, rate or profile not supported")?;
@@ -260,7 +262,7 @@ impl Encoder {
             let t = self.mft.GetOutputCurrentType(0)?;
             let mut v = vec![0; t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)? as usize];
             t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None)?;
-            Ok(v)
+            Ok(if self.codec == Codec::Av1 { av1::sequence_header(&v).to_vec() } else { v })
         }
     }
 
@@ -295,13 +297,17 @@ unsafe fn name_of(a: &IMFActivate) -> String {
     }
 }
 
-/// Whether Annex B data carries an SPS.
+/// Whether a frame carries what a decoder needs to start: an SPS, or the sequence header of AV1.
 fn has_parameter_sets(codec: Codec, d: &[u8]) -> bool {
+    if codec == Codec::Av1 {
+        return av1::has_sequence_header(d);
+    }
     d.windows(4).take(512).any(|w| {
         w[..3] == [0, 0, 1]
             && match codec {
                 Codec::H264 => w[3] & 0x1f == 7,
                 Codec::Hevc => w[3] >> 1 & 0x3f == 33,
+                Codec::Av1 => false,
             }
     })
 }

@@ -273,6 +273,7 @@ function open(m, secret) {
   side.offer([]);
   $('record').hidden = true;
   $('mic').hidden = true;
+  $('attention').hidden = true;
   lastStats = null;
   if (files.of !== m.name) files.reset();
   view = { m, secret, canvas, w: 16, h: 9, held: new Set(), chain: Promise.resolve(), input: false };
@@ -358,6 +359,7 @@ worker.onmessage = async ({ data: d }) => {
     if (!d.files) files.reset();
     $('record').hidden = !d.record;
     $('mic').hidden = !d.mic;
+    $('attention').hidden = !d.attention;
     side.offer([...(d.share ? ['share', 'members'] : []), ...(d.files ? ['files'] : []), ...(d.record ? ['rec'] : []), ...(d.guest ? [] : ['stats'])]);
     if (view.muted) notice('The connection was lost, so your microphone is off.');
     if (view.rerecord && d.record) recording.start();
@@ -431,7 +433,7 @@ for (const t of ['pointerdown', 'keydown']) addEventListener(t, () => { if (view
 function figures(s) {
   const n = (x, d = 0) => x.toFixed(d), { sound } = s;
   const groups = {
-    Picture: { 'Frames per second': n(s.fps), Size: s.size.replace('x', ' × '), Codec: { h264: 'H.264', hevc: 'HEVC' }[s.codec] ?? s.codec, 'Decoding time': `${n(s.decode, 1)} ms`, 'Frames repaired': s.repaired, 'Frames lost': s.lost },
+    Picture: { 'Frames per second': n(s.fps), Size: s.size.replace('x', ' × '), Codec: { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' }[s.codec] ?? s.codec, 'Decoding time': `${n(s.decode, 1)} ms`, 'Frames repaired': s.repaired, 'Frames lost': s.lost },
     Connection: { Via: s.via, 'Data rate': `${n(s.mbps, 1)} Mbps`, 'Round trip': `${n(s.rtt)} ms`, Queue: `${n(s.delay)} ms` },
     ...(sound ? { Sound: { Buffer: `${sound.held} ms`, Output: `${n(sound.output)} ms`, 'Packets lost': s.soundLost ?? 0, Gaps: sound.dry } } : {}),
   };
@@ -855,6 +857,7 @@ const mic = {
     $('mic-badge').hidden = !this.on;
   },
 };
+$('attention').onclick = () => send('attention');
 $('mic').onclick = () => { if (mic.on) mic.stop(); else mic.start(); };
 
 // ---------------------------------------------------------------- recording

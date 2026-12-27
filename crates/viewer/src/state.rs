@@ -1,0 +1,91 @@
+//! What this viewer remembers: its own key, servers, logins and the keys of machines.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use wire::e2e::Identity;
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+pub struct Server {
+    /// The key it had the first time, if its certificate is its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// From logging in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    /// Keys of the machines that were opened there, by name.
+    #[serde(default)]
+    pub machines: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct State {
+    seed: String,
+    #[serde(default)]
+    pub servers: BTreeMap<String, Server>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl State {
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let mut s = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} is damaged; delete it to start over", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self { seed: wire::b64(&wire::random::<32>()), servers: BTreeMap::new(), path: PathBuf::new() },
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        s.path = path;
+        Ok(s)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        write_private(&self.path, &serde_json::to_vec_pretty(self)?).with_context(|| format!("cannot write {}", self.path.display()))
+    }
+
+    pub fn identity(&self) -> Result<Identity> {
+        Ok(Identity::from_seed(&wire::unb64_32(&self.seed).context("the key in the state file is damaged")?))
+    }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().context("no folder")?)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let tmp = path.with_extension("tmp");
+    o.open(&tmp)?.write_all(data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The file, unless one is given.
+pub fn usual() -> Result<PathBuf> {
+    let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) { var("APPDATA") } else { var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))) };
+    Ok(base.context("no home folder")?.join("deskstream/viewer.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_saved_comes_back() {
+        let dir = std::env::temp_dir().join(format!("deskstream-view-{}", std::process::id()));
+        let path = dir.join("a/viewer.json");
+        let mut s = State::load(path.clone()).unwrap();
+        s.servers.entry("https://x".into()).or_default().machines.insert("desk".into(), "k".into());
+        s.save().unwrap();
+        let t = State::load(path.clone()).unwrap();
+        assert_eq!(t.identity().unwrap().public(), s.identity().unwrap().public());
+        assert_eq!(t.servers["https://x"].machines["desk"], "k");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

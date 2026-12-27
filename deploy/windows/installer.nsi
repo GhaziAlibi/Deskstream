@@ -1,5 +1,5 @@
 ; Installs `deskstream` for the current user, without administrator rights. From the top folder:
-;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
+;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DVIEW=/full/path/deskstream-view.exe -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
 ; Silent: setup.exe /S, and with another folder: /D=C:\folder
 Unicode true
 !include MUI2.nsh
@@ -48,21 +48,25 @@ Function .onInit
 FunctionEnd
 
 ; Windows does not let go of a program while it runs.
-!macro WAIT_UNTIL_CLOSED
+!macro WAIT_UNTIL_CLOSED FILE TEXT
   ${Do}
-    ${IfNot} ${FileExists} "$INSTDIR\deskstream.exe"
+    ${IfNot} ${FileExists} "$INSTDIR\${FILE}"
       ${ExitDo}
     ${EndIf}
     ClearErrors
-    FileOpen $0 "$INSTDIR\deskstream.exe" a
+    FileOpen $0 "$INSTDIR\${FILE}" a
     ${IfNot} ${Errors}
       FileClose $0
       ${ExitDo}
     ${EndIf}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Deskstream is running. Stop sharing, close its window, and try again." /SD IDCANCEL IDRETRY +3
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${TEXT}" /SD IDCANCEL IDRETRY +3
     SetErrorLevel 2
     Quit
   ${Loop}
+!macroend
+!macro WAIT_FOR_BOTH
+  !insertmacro WAIT_UNTIL_CLOSED "deskstream.exe" "Deskstream is running. Stop sharing, close its window, and try again."
+  !insertmacro WAIT_UNTIL_CLOSED "deskstream-view.exe" "A shared machine is open. Close its window, and try again."
 !macroend
 
 ; NSIS cuts texts at 1024 characters, which would damage a longer PATH. PowerShell does not.
@@ -78,9 +82,10 @@ FunctionEnd
 
 Section "Deskstream" main
   SectionIn RO
-  !insertmacro WAIT_UNTIL_CLOSED
+  !insertmacro WAIT_FOR_BOTH
   SetOutPath "$INSTDIR"
   File "/oname=deskstream.exe" "${EXE}"
+  File "/oname=deskstream-view.exe" "${VIEW}"
   File "path.ps1"
   File "/oname=LICENSE.txt" "../../LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -107,15 +112,16 @@ Section /o "Share this screen at login" login
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${main} "The deskstream command."
+  !insertmacro MUI_DESCRIPTION_TEXT ${main} "The deskstream and deskstream-view commands."
   !insertmacro MUI_DESCRIPTION_TEXT ${login} "Works once this computer has joined a server."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
-  !insertmacro WAIT_UNTIL_CLOSED
+  !insertmacro WAIT_FOR_BOTH
   !insertmacro PATH remove
   ; Only what was installed: the folder may hold other things.
   Delete "$INSTDIR\deskstream.exe"
+  Delete "$INSTDIR\deskstream-view.exe"
   Delete "$INSTDIR\path.ps1"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"

@@ -15,7 +15,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::{AbortHandle, JoinSet},
 };
-use crate::net::{RecvStream, SendStream};
+use net::{RecvStream, SendStream};
 use wire::{e2e::SessionKeys, frame, msg::{FileAsk, FileEntry, FileTell}};
 
 /// First byte of a message that carries a piece of a file. Then the transfer's number, 4 bytes.

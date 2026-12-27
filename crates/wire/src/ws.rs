@@ -18,6 +18,8 @@ use tokio_tungstenite::{
 /// Where computers connect. Apart from `/ws`, which is for browsers, so that a proxy can ask only
 /// those for a login.
 pub const COMPUTERS: &str = "/computer";
+/// The same for the page.
+pub const PAGE: &str = "/ws";
 const PING: Duration = Duration::from_secs(4);
 /// Pings are answered, so nothing at all for this long means that the other side is gone.
 const SILENCE: Duration = Duration::from_secs(20);

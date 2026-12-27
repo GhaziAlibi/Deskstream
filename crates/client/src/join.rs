@@ -1,9 +1,9 @@
 //! `deskstream join SERVER`: everything from nothing to sharing, in one command.
 
-use crate::{config, config::Server, net, start, trust::Trust};
-use anyhow::{Context, Result, bail};
+use crate::{config, config::Server, start, trust::Trust};
+use anyhow::{Context, Result};
 use std::path::Path;
-use wire::{DEFAULT_PORT, msg::AuthResult};
+use wire::msg::AuthResult;
 
 /// This computer's name in the form the server accepts.
 pub fn hostname() -> String {
@@ -17,23 +17,21 @@ pub fn hostname() -> String {
     if name.is_empty() { "pc".into() } else { name.into() }
 }
 
-/// "1.2.3.4", "1.2.3.4:9000", "name.example.com" or a full https address, to a full address.
-/// The flag says whether to expect a self-signed certificate.
-pub fn parse(address: &str) -> Result<(String, bool)> {
-    let given = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
-    let u: url::Url = given.parse().with_context(|| format!("{address} is not an address"))?;
-    if u.scheme() != "https" {
-        bail!("the address must start with https:// or be just an IP or a name");
-    }
-    let host = u.host_str().context("the address has no host")?;
-    // A public name can have a real certificate, so a bad one there is a warning sign.
-    let own = !matches!(u.host(), Some(url::Host::Domain(d)) if d.contains('.') && !d.ends_with(".local") && !d.ends_with(".lan"));
-    let port = u.port().unwrap_or(if own && !address.contains("://") { DEFAULT_PORT } else { 443 });
-    Ok((if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }, own))
+/// What came of joining.
+pub struct Joined {
+    pub name: String,
+    pub place: Server,
+    /// Whether the certificate is one the server made itself.
+    pub own: bool,
+    /// Whether this computer was not on that server before.
+    pub new: bool,
+    /// Whether logging in there is enough to open this computer.
+    pub login_opens: bool,
 }
 
-pub async fn run(path: &Path, address: &str) -> Result<()> {
-    let (server, own) = parse(address)?;
+/// Puts this computer on a server and into the config, as `name` if that is free there.
+pub async fn enter(path: &Path, address: &str, name: String) -> Result<Joined> {
+    let (server, own) = net::parse(address)?;
     let path = &std::path::absolute(path)?;
     let dir = path.parent().context("bad config path")?;
     std::fs::create_dir_all(dir)?;
@@ -51,6 +49,7 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
         None if own => net::connect_first(&server).await.map(|(c, k)| (c, Some(k)))?,
         None => (net::connect(&server, None, 10).await?, None),
     };
+    c.name = name;
     let r: AuthResult = c.auth(&id, "join", None).await?;
     let name = r.name.context("the server sent no name")?;
     c.session.close("done");
@@ -71,11 +70,53 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     };
     std::fs::write(path, text)?;
     let login_opens = start::agree(path, &server, r.login_opens)?;
+    let own = own && server == place.page();
+    Ok(Joined { name, place, own, new, login_opens })
+}
+
+/// This computer's name with something behind it. The server cuts names at 28 characters, which
+/// would lose the end.
+pub fn name_with(end: &str) -> String {
+    let host: String = hostname().chars().take(28 - end.len()).collect();
+    format!("{}{end}", host.trim_end_matches('-'))
+}
+
+/// Waits until a service that shares with this config is online.
+pub async fn came_online(cfg: &config::Config) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while !cfg.servers().iter().any(|s| matches!(s.state(), Some(Ok(())))) {
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    true
+}
+
+/// How to open what a service shares. `command` is the one that manages it.
+pub fn tell(cfg: &config::Config, joined: Option<Joined>, command: &str) -> Result<()> {
+    let t = Trust::new(&cfg.dir);
+    match joined {
+        Some(j) if j.login_opens => println!("Open {}, log in, and choose {}.", j.place.page(), j.name),
+        Some(j) if j.new || t.all().is_empty() => {
+            let (code, secret) = t.offer()?;
+            println!("{}\nThe code and the link work once, for 5 minutes.", crate::pair_text(&[j.place], &code, &secret)?);
+        }
+        Some(j) => println!("To watch, open {} in a browser you paired with {} before.", j.place.page(), j.name),
+        None => {}
+    }
+    println!("\nFor one more browser: deskstream {command} pair\nTo stop: deskstream {command} off");
+    Ok(())
+}
+
+pub async fn run(path: &Path, address: &str) -> Result<()> {
+    let path = &std::path::absolute(path)?;
+    let Joined { name, place, own, new, login_opens } = enter(path, address, hostname()).await?;
     let cfg = config::load(path)?;
 
     let can = if cfg.share.allow_input { "see and use" } else { "see" };
     let mut said = format!("Joined as {name}. Sharing this screen.\n");
-    let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&server)).map(|s| s.page()).collect();
+    let others: Vec<String> = cfg.servers().into_iter().filter(|s| !s.is(&place.url)).map(|s| s.page()).collect();
     if !others.is_empty() {
         said += &format!("\nAlso online at {}. While somebody watches through one server, the others say it is busy.\n", others.join(", "));
     }
@@ -89,7 +130,7 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     } else {
         said += &format!("\nTo watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
     }
-    if own && place.page() == server {
+    if own {
         said += "\nThe browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n";
     }
     start::start(path, Some(said.trim_end().into())).await
@@ -100,18 +141,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn addresses() {
-        for (a, url, own) in [
-            ("51.2.3.4", "https://51.2.3.4:8443", true),
-            ("51.2.3.4:9000", "https://51.2.3.4:9000", true),
-            ("https://51.2.3.4:8443", "https://51.2.3.4:8443", true),
-            ("myserver", "https://myserver:8443", true),
-            ("stream.example.com", "https://stream.example.com", false),
-            ("[2001:db8::1]", "https://[2001:db8::1]:8443", true),
-        ] {
-            assert_eq!(parse(a).unwrap(), (url.to_string(), own), "{a}");
-        }
-        assert!(parse("http://x").is_err());
+    fn names() {
+        assert!(name_with("-login").ends_with("-login") && name_with("-login").len() <= 28);
         let h = hostname();
         assert!(!h.is_empty() && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
     }

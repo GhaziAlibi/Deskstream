@@ -486,11 +486,12 @@ static void set_rate(AVCodecContext *c, int64_t bps, int fps) {
     c->rc_buffer_size = bps * 2 / fps;
 }
 
-ds_enc *ds_enc_open(int kind, int hevc, const char *gpu, const ds_img *img, int w, int h, int fps,
+// `which`: 0 for H.264, 1 for HEVC, 2 for AV1.
+ds_enc *ds_enc_open(int kind, int which, const char *gpu, const ds_img *img, int w, int h, int fps,
                     int64_t bps, char *err, int en) {
-    static const char *names[][2] = {{"h264_nvenc", "hevc_nvenc"}, {"h264_vaapi", "hevc_vaapi"},
-        {"h264_vaapi", "hevc_vaapi"}, {"h264_vulkan", "hevc_vulkan"}, {"libx264", NULL}};
-    const char *name = names[kind][hevc];
+    static const char *names[][3] = {{"h264_nvenc", "hevc_nvenc", "av1_nvenc"}, {"h264_vaapi", "hevc_vaapi", "av1_vaapi"},
+        {"h264_vaapi", "hevc_vaapi", "av1_vaapi"}, {"h264_vulkan", "hevc_vulkan", "av1_vulkan"}, {"libx264", NULL, NULL}};
+    const char *name = names[kind][which];
     const AVCodec *codec = name ? avcodec_find_encoder_by_name(name) : NULL;
     if (!codec) {
         snprintf(err, en, "not in this FFmpeg build");

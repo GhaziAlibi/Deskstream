@@ -1,6 +1,6 @@
 //! The sharing side: media thread, sender thread, and one task per viewer.
 
-use crate::{clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, net, pin, rate, rate::Rate, trust::{Role, Trust}};
+use crate::{clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, pin, rate, rate::Rate, trust::{Role, Trust}};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use media::{EncoderConfig, Pipe};
@@ -177,6 +177,8 @@ struct Shared {
     trust: Trust,
     /// What the encoder produces now. Locked after `viewers`.
     codec: Mutex<Option<Codec>>,
+    /// Why there is nothing to see although all is well.
+    note: Mutex<Option<&'static str>>,
     guest_idr: Mutex<Option<Instant>>,
     /// Locked after `viewers`.
     screens: Mutex<Screens>,
@@ -447,6 +449,10 @@ impl Shared {
         if !v.guest() {
             let _ = v.out.try_send(self.displays());
         }
+        // The first one hears it from the media thread.
+        if !viewers.is_empty() && let Some(text) = *self.note.lock().unwrap() {
+            let _ = v.out.try_send(ToViewer::Error { text: text.into() });
+        }
         self.active.store(link_of(id), Relaxed);
         viewers.insert(id, v);
         self.rekey(&viewers);
@@ -565,6 +571,7 @@ fn cannot_play(codec: Codec) -> String {
     let name = match codec {
         Codec::Hevc => "HEVC",
         Codec::H264 => "H.264",
+        Codec::Av1 => "AV1",
     };
     format!("This browser cannot play the shared video, which is {name}. Ask for a new link and open it in another browser.")
 }
@@ -580,6 +587,7 @@ fn owners_only(m: &ToHost) -> Option<&'static str> {
         ToHost::Display { .. } => Some("display"),
         ToHost::Files { .. } => Some("files"),
         ToHost::Mic { .. } => Some("microphone"),
+        ToHost::Attention => Some("Ctrl+Alt+Del"),
         ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Idr { .. } | ToHost::Ping { .. } => None,
     }
 }
@@ -647,6 +655,7 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
         pipe.close_encoder();
         pipe.set_active(false);
         *sh.codec.lock().unwrap() = None;
+        *sh.note.lock().unwrap() = None;
         {
             let mut v = sh.viewers.lock().unwrap();
             while v.is_empty() {
@@ -664,10 +673,20 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
         let (mut opened, mut scaled_at) = (Instant::now(), Instant::now());
         let mut waited = Instant::now();
         let mut counted = (0u32, 0u32, Instant::now());
+        let mut noted = None;
 
         while sh.watched() {
             if sh.stopped.load(Relaxed) {
                 return Ok(());
+            }
+            let note = pipe.note();
+            if note != noted {
+                noted = note;
+                let v = sh.viewers.lock().unwrap();
+                *sh.note.lock().unwrap() = note;
+                for v in v.values().filter(|_| note.is_some()) {
+                    let _ = v.out.try_send(ToViewer::Error { text: note.unwrap().into() });
+                }
             }
             let to = sh.screens.lock().unwrap().want;
             if to != pipe.display() {
@@ -978,6 +997,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         sharing: Mutex::new(None),
         trust,
         codec: Mutex::new(None),
+        note: Mutex::new(None),
         guest_idr: Mutex::new(None),
         screens: Default::default(),
         shown: AtomicUsize::new(0),
@@ -1328,7 +1348,10 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
     // Guests have no PIN: what they may do is little, and only while an owner shares.
     let lock = pin::stored(&sh.cfg.dir).filter(|_| !guest);
     let (codecs, unlock) = match serde_json::from_slice(&read(&mut r).await?)? {
-        ToHost::Hello { codecs, unlock } => (codecs, unlock),
+        ToHost::Hello { mut codecs, more, unlock } => {
+            codecs.extend(more.iter().filter_map(|c| Codec::named(c)));
+            (codecs, unlock)
+        }
         ToHost::Files { unlock } => {
             let visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
             let locked = lock.is_some() && visit.is_none();
@@ -1397,6 +1420,10 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         files: !guest && sh.folder.is_some(),
         record: !guest,
         mic: !guest && sh.mic.is_some(),
+        #[cfg(windows)]
+        attention: !guest && sh.has_input.load(Relaxed) && crate::service::has_keys(),
+        #[cfg(not(windows))]
+        attention: false,
     };
 
     let (out, mut outbox) = mpsc::channel(64);
@@ -1488,6 +1515,12 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                 }
                 ToHost::Display { id } => sh.choose_display(&sh.viewers.lock().unwrap(), id),
                 ToHost::Mic { on } => sh.speak(&sh.viewers.lock().unwrap(), vid, on),
+                ToHost::Attention => {
+                    #[cfg(windows)]
+                    if sh.has_input.load(Relaxed) {
+                        crate::service::press_keys();
+                    }
+                }
                 ToHost::Kick { guest } => sh.kick(&mut sh.viewers.lock().unwrap(), &guest)?,
                 ToHost::Ping { id } => {
                     if let Some(v) = sh.viewers.lock().unwrap().get(&vid) {
@@ -1569,6 +1602,7 @@ mod tests {
             sharing: Mutex::new(None),
             trust: Trust::new(&cfg.dir),
             codec: Mutex::new(None),
+        note: Mutex::new(None),
             guest_idr: Mutex::new(None),
             screens: Default::default(),
             shown: AtomicUsize::new(0),

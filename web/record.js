@@ -40,10 +40,54 @@ export function units(b) {
   return out.map((u) => { let n = u.length; while (n && !u[n - 1]) n--; return u.subarray(0, n); }).filter((u) => u.length);
 }
 
+/** Splits AV1 into its units (OBUs), which carry their own length. */
+export function obus(b) {
+  const out = [];
+  for (let at = 0; at < b.length;) {
+    let i = at + 1 + (b[at] >> 2 & 1), n = b.length - i;
+    if (b[at] & 2) {
+      n = 0;
+      for (let k = 0; k < 8; k++) { const x = b[i++]; n += (x & 127) * 2 ** (7 * k); if (!(x & 128)) break; }
+    }
+    out.push(b.subarray(at, at = i + n));
+  }
+  return out;
+}
+
 const CODECS = {
-  h264: { kind: (u) => u[0] & 31, sets: [7, 8], delimiter: 9 },
-  hevc: { kind: (u) => u[0] >> 1 & 63, sets: [32, 33, 34], delimiter: 35 },
+  h264: { split: units, kind: (u) => u[0] & 31, sets: [7, 8], delimiter: 9 },
+  hevc: { split: units, kind: (u) => u[0] >> 1 & 63, sets: [32, 33, 34], delimiter: 35 },
+  av1: { split: obus, kind: (u) => u[0] >> 3 & 15, sets: [1], delimiter: 2 },
 };
+
+/** What an AV1 sequence header says about the pictures. Their size can be larger than asked for. */
+export function av1(u) {
+  let from = 1 + (u[0] >> 2 & 1);
+  if (u[0] & 2) while (u[from++] & 128);
+  let at = from * 8;
+  const f = (n) => { let v = 0; for (; n > 0; n--, at++) v = v * 2 + (u[at >> 3] >> 7 - (at & 7) & 1); return v; };
+  const out = { profile: f(3), tier: 0 };
+  f(1);
+  if (f(1)) out.level = f(5);
+  else {
+    let delays = 0;
+    if (f(1)) {
+      f(64);
+      if (f(1)) { let z = 0; while (!f(1)) z++; f(z); }
+      if (f(1)) { delays = f(5) + 1; f(42); }
+    }
+    const display = f(1);
+    for (let i = 0, n = f(5); i <= n; i++) {
+      f(12);
+      const level = f(5), tier = level > 7 ? f(1) : 0;
+      if (!i) Object.assign(out, { level, tier });
+      if (delays && f(1)) f(2 * delays + 1);
+      if (display && f(1)) f(4);
+    }
+  }
+  const w = f(4) + 1, h = f(4) + 1;
+  return { ...out, w: f(w) + 1, h: f(h) + 1 };
+}
 
 /** Without the bytes put in to keep start codes unique. */
 function unescape(u) {
@@ -72,8 +116,14 @@ function colors(c) {
 function describe(codec, w, h, sets, color) {
   const sized = (u) => concat(u16(u.length), u);
   const of = (k) => sets.filter((u) => CODECS[codec].kind(u) === k);
-  let config;
-  if (codec === 'h264') {
+  let config, crop = zeros(0), size = [w, h];
+  if (codec === 'av1') {
+    const s = av1(sets[0]);
+    size = [s.w, s.h];
+    config = box('av1C', bytes(0x81, s.profile << 5 | s.level, s.tier << 7 | 0x0c, 0), sets[0]);
+    // Some encoders round the size up. The part to show begins at the top left.
+    if (s.w !== w || s.h !== h) crop = box('clap', u32(w, 1, h, 1, w - s.w, 2, h - s.h, 2));
+  } else if (codec === 'h264') {
     const sps = of(7), pps = of(8), [, profile, compatible, level] = sps[0];
     config = box('avcC', bytes(1, profile, compatible, level, 0xff, 0xe0 | sps.length), ...sps.map(sized), bytes(pps.length), ...pps.map(sized),
       [66, 77, 88].includes(profile) ? zeros(0) : bytes(0xfd, 0xf8, 0xf8, 0));
@@ -82,7 +132,7 @@ function describe(codec, w, h, sets, color) {
     config = box('hvcC', bytes(1), profile, bytes(0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3),
       ...[32, 33, 34].map((k) => concat(bytes(0x80 | k), u16(of(k).length), ...of(k).map(sized))));
   }
-  return box(codec === 'h264' ? 'avc1' : 'hvc1', zeros(6), u16(1), zeros(16), u16(w, h), u32(0x480000, 0x480000, 0), u16(1), zeros(32), u16(24, 0xffff), config, colors(color));
+  return box({ h264: 'avc1', hevc: 'hvc1', av1: 'av01' }[codec], zeros(6), u16(1), zeros(16), u16(...size), u32(0x480000, 0x480000, 0), u16(1), zeros(32), u16(24, 0xffff), config, crop, colors(color));
 }
 
 /** The start of a file. Its length does not depend on `secs`, so it can be replaced at the end. */
@@ -277,7 +327,7 @@ export class Recorder {
       if (m && !m.plausible(ts)) { this.end(); m = null; this.ask(); }
       if (performance.now() - this.asked > KEY_EVERY) this.ask();
       if (!m && !key) return;
-      const c = CODECS[codec], all = units(data).filter((u) => c.kind(u) !== c.delimiter);
+      const c = CODECS[codec], all = c.split(data).filter((u) => c.kind(u) !== c.delimiter);
       const sets = all.filter((u) => c.sets.includes(c.kind(u)));
       if (key) this.asked = performance.now();
       if (key && (!m || m.codec !== codec || m.w !== w || m.h !== h)) {
@@ -285,6 +335,7 @@ export class Recorder {
         return this.begin({ codec, w, h, sets, sound: this.sound, ts, color }, () => this.video({ key, ts }, codec, w, h, data, color));
       }
       // A changed bitrate can change these too. They then stay in the stream, where decoders look as well.
+      if (codec === 'av1') return m.frame(concat(...all), ts, key);
       const known = sets.every((s) => m.sets.some((k) => k.length === s.length && k.every((x, i) => x === s[i])));
       const kept = known ? all.filter((u) => !sets.includes(u)) : all;
       m.frame(concat(...kept.flatMap((u) => [u32(u.length), u])), ts, key);
@@ -388,20 +439,20 @@ export class Shrinker {
     this.encoder.configure(this.config);
   }
 
-  /** `ts` is the machine's clock in ms. */
-  picture(frame, ts) {
+  /** `ts` is the machine's clock in ms, and `area` the part to show: x, y, width and height. */
+  picture(frame, ts, area) {
     if (this.encoder.state !== 'configured' || ts < this.due - 4) return;
     this.due = Math.max(this.due ?? ts, ts - this.period) + this.period;
     // This device encodes too slowly. The picture before stays a little longer.
     if (this.encoder.encodeQueueSize > 8) return;
     // The file keeps its size when the picture changes its own, with a border if the shape differs.
-    const { width, height } = this.canvas, { displayWidth: w, displayHeight: h } = frame;
+    const { width, height } = this.canvas, [x, y, w, h] = area;
     const k = Math.min(width / w, height / h);
     let dw = Math.round(w * k), dh = Math.round(h * k);
     if (width - dw < 4) dw = width;
     if (height - dh < 4) dh = height;
     if (dw < width || dh < height) this.g.fillRect(0, 0, width, height);
-    this.g.drawImage(frame, (width - dw) >> 1, (height - dh) >> 1, dw, dh);
+    this.g.drawImage(frame, x, y, w, h, (width - dw) >> 1, (height - dh) >> 1, dw, dh);
     const key = !(ts - this.keyAt < OWN_KEY_EVERY);
     if (key) this.keyAt = ts;
     const f = new VideoFrame(this.canvas, { timestamp: ts * 1000 });

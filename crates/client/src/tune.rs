@@ -1,7 +1,7 @@
 //! `deskstream tune`: measures the link to the relay and the video encoder, then picks settings.
 //! The frame rate comes first: resolution and bitrate are what gets adjusted.
 
-use crate::{config, config::Config, net};
+use crate::{config, config::Config};
 use anyhow::{Context, Result};
 use media::{Codec, EncoderConfig};
 use std::{
@@ -108,7 +108,11 @@ async fn encoder(cfg: &Config) -> Result<Vec<Speed>> {
         // Faster than any encoder, so that the source is never what limits the result.
         opt.fps = 2000;
         let (mut pipe, _) = media::open(&opt).await?;
-        let (codecs, fps, mbps) = (cfg.share.codecs.clone(), cfg.share.fps, cfg.share.max_mbps);
+        let (mut codecs, fps, mbps) = (cfg.share.codecs.clone(), cfg.share.fps, cfg.share.max_mbps);
+        // Not in configs unless somebody put it there, but worth suggesting.
+        if !codecs.contains(&Codec::Av1) {
+            codecs.push(Codec::Av1);
+        }
         let mut found = tokio::task::spawn_blocking(move || {
             let mut out = vec![];
             pipe.wait(Duration::from_millis(100))?;
@@ -147,6 +151,7 @@ fn wanted(codec: Codec, height: u32, fps: u32) -> f64 {
     let per_pixel = match codec {
         Codec::H264 => 0.11,
         Codec::Hevc => 0.075,
+        Codec::Av1 => 0.065,
     };
     (width(height) * height * fps) as f64 * per_pixel / 1e6
 }
@@ -157,6 +162,15 @@ struct Pick {
     height: u32,
     fps: u32,
     max_mbps: u32,
+}
+
+/// Codecs from the most to the least data for the same picture.
+fn thrift(codec: Codec) -> u8 {
+    match codec {
+        Codec::H264 => 0,
+        Codec::Hevc => 1,
+        Codec::Av1 => 2,
+    }
 }
 
 /// Largest picture that both the encoder and the link can take at the asked frame rate; a lower
@@ -171,9 +185,9 @@ fn pick(speeds: &[(Codec, u32, f64)], up_mbps: u32, loss_pct: f32, fps: u32) -> 
         let able: Vec<_> = speeds.iter().filter(|s| s.2 >= fps as f64 * 1.25).collect();
         let fits = able.iter().filter(|s| wanted(s.0, s.1, fps) <= video);
         // Same size: the codec that needs less.
-        let best = fits.max_by_key(|s| (s.1, s.0 == Codec::Hevc));
+        let best = fits.max_by_key(|s| (s.1, thrift(s.0)));
         // Too little bandwidth even for the smallest: take it anyway, it will be soft.
-        let least = able.iter().min_by_key(|s| (s.1, s.0 != Codec::Hevc));
+        let least = able.iter().min_by_key(|s| (s.1, 2 - thrift(s.0)));
         if let Some(&&(codec, height, _)) = best.or(least) {
             // More than twice the bitrate for a clean picture changes nothing anyone can see.
             let useful = wanted(codec, height, fps) * 2.0 * 1.2;
@@ -215,6 +229,9 @@ pub async fn run(cfg: Config, path: &Path, apply: bool) -> Result<()> {
     // Say what is in the way of something better, if anything.
     println!("\nBest settings for this machine and link:\n");
     let mut codecs = s.codecs.clone();
+    if !codecs.contains(&p.codec) {
+        codecs.push(p.codec);
+    }
     codecs.sort_by_key(|c| *c != p.codec);
     let codecs: Vec<String> = codecs.iter().map(|c| format!("{:?}", format!("{c:?}").to_lowercase())).collect();
     let resolution = if p.height == HEIGHTS[0] { "native".into() } else { format!("{}p", p.height) };
@@ -277,5 +294,8 @@ mod tests {
         assert_eq!(pick(&slow, 100, 0.0, 120).unwrap().fps, 60);
         assert_eq!(pick(&slow, 100, 0.0, 120).unwrap().height, 720);
         assert_eq!(pick(&[], 100, 0.0, 120), None);
+        let mut newer = gpu.clone();
+        newer.push((Av1, 1440, 300.0));
+        assert_eq!(pick(&newer, 200, 0.0, 120).unwrap().codec, Av1);
     }
 }

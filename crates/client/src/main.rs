@@ -5,9 +5,12 @@ mod clipboard;
 mod files;
 mod config;
 mod join;
-mod net;
+#[cfg(target_os = "linux")]
+mod login_screen;
 mod pin;
 mod rate;
+#[cfg(windows)]
+mod service;
 mod share;
 mod start;
 mod trust;
@@ -38,6 +41,13 @@ More commands, all with [--config FILE]:
   password USER       print the login for the server's page, to put in the server's config
   invite              print a link that lets one guest watch, while sharing with guests is on
   kick FINGERPRINT    remove a guest
+  login-screen on [SERVER]
+                      also share the login screen of this Linux computer. Asks for root and a PIN
+  login-screen pair   let one more browser see it; `login-screen off` stops it
+  service on [SERVER]
+                      share this Windows computer from a service, with its login and lock screens and
+                      questions about administrator rights. Asks for a PIN; needs an administrator
+  service pair        let one more browser open it; `service off` stops it
   view NAME [SERVER]  open another machine in the browser
   tune [--apply]      test the network and this machine, and suggest the best settings
   bench [SECONDS]     measure capture and encoding of the real screen
@@ -61,7 +71,8 @@ fn main() -> Result<()> {
         args.remove(i);
         Ok(Some(args.remove(i)))
     };
-    let path = take("--config")?.map(Into::into).unwrap_or_else(config::default_path);
+    let given: Option<std::path::PathBuf> = take("--config")?.map(Into::into);
+    let path = given.clone().unwrap_or_else(config::default_path);
     let pin = take("--server-key")?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let rt = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
@@ -86,6 +97,28 @@ fn main() -> Result<()> {
             }
             rt()?.block_on(share::run(cfg))
         }
+        #[cfg(target_os = "linux")]
+        ["login-screen", "on"] => rt()?.block_on(login_screen::on(None)),
+        #[cfg(target_os = "linux")]
+        ["login-screen", "on", address] => rt()?.block_on(login_screen::on(Some(address))),
+        #[cfg(target_os = "linux")]
+        ["login-screen", "pair"] => login_screen::pair(),
+        #[cfg(target_os = "linux")]
+        ["login-screen", "off"] => login_screen::off(),
+        #[cfg(target_os = "linux")]
+        ["login-screen", "run"] => rt()?.block_on(login_screen::run(given)),
+        #[cfg(windows)]
+        ["service", "on"] => rt()?.block_on(service::on(None)),
+        #[cfg(windows)]
+        ["service", "on", address] => rt()?.block_on(service::on(Some(address))),
+        #[cfg(windows)]
+        ["service", "pair"] => service::pair(),
+        #[cfg(windows)]
+        ["service", "off"] => service::off(),
+        #[cfg(windows)]
+        ["service", "main"] => service::main(),
+        #[cfg(windows)]
+        ["service", "work", keys] => rt()?.block_on(service::work(keys)),
         ["pair"] => {
             let cfg = config::load(&path)?;
             let mut at = cfg.servers();
@@ -178,7 +211,7 @@ fn main() -> Result<()> {
 fn known(cfg: &config::Config, server: &str) -> Result<config::Server> {
     let found = match server.parse::<usize>() {
         Ok(n) => n.checked_sub(1).and_then(|i| cfg.servers().into_iter().nth(i)),
-        Err(_) => cfg.find(server).or_else(|| cfg.find(&join::parse(server).ok()?.0)),
+        Err(_) => cfg.find(server).or_else(|| cfg.find(&net::parse(server).ok()?.0)),
     };
     found.with_context(|| format!("{server} is not in `deskstream list`"))
 }

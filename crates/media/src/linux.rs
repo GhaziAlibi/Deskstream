@@ -1,4 +1,4 @@
-use crate::{Display, EncoderConfig, Options, mic::Player, portal, test_pattern::Pattern};
+use crate::{Display, EncoderConfig, Options, kms, mic::Player, portal, test_pattern::Pattern};
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -6,16 +6,16 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-pub use portal::{Injector, stopped_by_user};
-use wire::packet::Codec;
+pub use portal::stopped_by_user;
+use wire::msg::Input;
 
 #[repr(C)]
-struct Img {
-    w: c_int,
-    h: c_int,
-    stride: c_int,
-    pixfmt: c_int,
-    data: *const u8,
+pub(crate) struct Img {
+    pub w: c_int,
+    pub h: c_int,
+    pub stride: c_int,
+    pub pixfmt: c_int,
+    pub data: *const u8,
     fd: c_int,
     offset: u32,
     size: usize,
@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn ds_cap_wait(c: *mut RawCap, timeout_us: i64, out: *mut Img) -> c_int;
     fn ds_cap_release(c: *mut RawCap);
     fn ds_cap_error(c: *mut RawCap) -> *const c_char;
-    fn ds_enc_open(kind: c_int, hevc: c_int, gpu: *const c_char, img: *const Img, w: c_int, h: c_int, fps: c_int,
+    fn ds_enc_open(kind: c_int, which: c_int, gpu: *const c_char, img: *const Img, w: c_int, h: c_int, fps: c_int,
         bps: i64, err: *mut c_char, err_len: c_int) -> *mut RawEnc;
     fn ds_enc_close(e: *mut RawEnc);
     fn ds_enc_load(e: *mut RawEnc, img: *const Img) -> c_int;
@@ -48,7 +48,7 @@ unsafe extern "C" {
     fn ds_audio_close(a: *mut RawAudio);
     fn ds_mic_open(cb: extern "C" fn(*mut c_void, *mut f32, c_int), user: *mut c_void) -> *mut RawMic;
     fn ds_mic_close(m: *mut RawMic);
-    fn av_get_pix_fmt(name: *const c_char) -> c_int;
+    pub(crate) fn av_get_pix_fmt(name: *const c_char) -> c_int;
 }
 
 /// (kind passed to C, name in the config)
@@ -57,7 +57,30 @@ const KINDS: [(c_int, &str); 5] = [(0, "nvenc"), (1, "vaapi"), (2, "vaapi"), (3,
 enum Source {
     /// With the PipeWire node of each display.
     Screen(*mut RawCap, Vec<u32>),
+    Login(kms::Screen),
     Test(Vec<Pattern>),
+}
+
+/// The mouse and keyboard, by whichever way there is.
+pub enum Injector {
+    Portal(portal::Injector),
+    Login(kms::Injector),
+}
+
+impl Injector {
+    /// Positions refer to this display from now on.
+    pub fn select(&mut self, display: usize) {
+        if let Self::Portal(i) = self {
+            i.select(display);
+        }
+    }
+
+    pub async fn apply(&mut self, ev: Input) -> Result<()> {
+        match self {
+            Self::Portal(i) => i.apply(ev).await,
+            Self::Login(i) => i.apply(ev),
+        }
+    }
 }
 
 pub struct Pipe {
@@ -84,6 +107,9 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
     let (source, displays, at, inj) = if let Some(p) = Pattern::all(&opt.display, opt.fps) {
         let sizes = p.iter().map(|p| Display { width: p.w as u32, height: p.h as u32 }).collect();
         (Source::Test(p), sizes, 0, None)
+    } else if opt.display == "login" {
+        let (s, displays, inj) = kms::open(opt.fps, opt.input).await?;
+        (Source::Login(s), displays, 0, inj.map(Injector::Login))
     } else {
         let s = portal::open(opt).await?;
         // The portal does not say which one is the primary. KDE puts it first.
@@ -93,7 +119,7 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
         if c.is_null() {
             bail!("PipeWire refused the screen stream");
         }
-        (Source::Screen(c, s.nodes), s.displays, at, s.injector)
+        (Source::Screen(c, s.nodes), s.displays, at, s.injector.map(Injector::Portal))
     };
     let pipe = Pipe { source, displays, at, enc: std::ptr::null_mut(), cfg: None, opt: opt.clone(), size: (0, 0), good: None, loaded: false };
     Ok((pipe, inj))
@@ -117,6 +143,9 @@ impl Pipe {
         self.size = (0, 0);
         self.at = to;
         let d = self.displays[to];
+        if let Source::Login(s) = &mut self.source {
+            s.close();
+        }
         if let Source::Screen(c, nodes) = &self.source
             && unsafe { ds_cap_switch(*c, nodes[to], d.width as c_int, d.height as c_int) } == 0
         {
@@ -164,6 +193,13 @@ impl Pipe {
                 unsafe { ds_cap_release(*c) };
                 r.map(Some)
             }
+            Source::Login(s) => {
+                if !s.grab(self.at, timeout, &mut img)? {
+                    return Ok(None);
+                }
+                self.size = (img.w as u32, img.h as u32);
+                f(&img).map(Some)
+            }
             Source::Test(all) => {
                 let p = &mut all[self.at];
                 if timeout.is_some_and(|t| !p.wait(t)) {
@@ -184,7 +220,17 @@ impl Pipe {
         self.size
     }
 
+    /// Why there is no picture although all is well, for the people who watch.
+    pub fn note(&self) -> Option<&'static str> {
+        if let Source::Login(_) = &self.source { kms::note() } else { None }
+    }
+
     pub fn set_active(&mut self, on: bool) {
+        if let Source::Login(s) = &mut self.source
+            && !on
+        {
+            s.close();
+        }
         if let Source::Screen(c, _) = &self.source {
             unsafe { ds_cap_active(*c, on as c_int) };
         }
@@ -209,7 +255,7 @@ impl Pipe {
                 for &i in &order {
                     let mut err = [0 as c_char; 256];
                     let e = unsafe {
-                        ds_enc_open(KINDS[i].0, (cfg.codec == Codec::Hevc) as c_int, gpu.as_ptr(), img, cfg.width as c_int,
+                        ds_enc_open(KINDS[i].0, cfg.codec as c_int - 1, gpu.as_ptr(), img, cfg.width as c_int,
                             cfg.height as c_int, cfg.fps as c_int, cfg.bitrate as i64, err.as_mut_ptr(), 256)
                     };
                     if e.is_null() {

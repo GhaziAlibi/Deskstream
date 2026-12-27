@@ -6,7 +6,7 @@ pkgdesc='Share your screen to a browser at a high frame rate, through your own s
 arch=('x86_64')
 url='https://github.com/GhaziAlibi/Deskstream'
 license=('MIT')
-depends=('ffmpeg' 'glibc' 'libgcc' 'libpipewire' 'opus' 'pipewire')
+depends=('ffmpeg' 'glibc' 'libdrm' 'libgcc' 'libpipewire' 'libva' 'opus' 'pipewire' 'sdl3')
 optdepends=('xdg-desktop-portal: capture the screen on Wayland, with the backend of your desktop'
             'xdg-utils: open another machine with "deskstream view"')
 provides=("deskstream=$pkgver")
@@ -17,7 +17,7 @@ sha256sums=('20304ba655a5b0e4d68eff97d034191077144c2a5a578c686f8b246afee8a704')
 
 package() {
   cd deskstream-linux-arch-x86_64
-  install -Dm755 deskstream -t "$pkgdir/usr/bin/"
+  install -Dm755 deskstream deskstream-view -t "$pkgdir/usr/bin/"
   sed 's|/usr/local/bin/|/usr/bin/|; /^# systemd user unit/d' deskstream.service |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/deskstream.service"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"

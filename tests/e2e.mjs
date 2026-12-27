@@ -797,6 +797,37 @@ try {
     if (codec === 'hevc') await withSound(); // for the checks that follow
     return said;
   });
+  await check('AV1 from the graphics card: exact size, and recorded as received', async () => {
+    // AMD's encoder makes these 1408x768.
+    const was = readFileSync(clientToml, 'utf8');
+    if (share.exitCode === null) share.kill('SIGTERM');
+    edit((t) => t.replace('audio = false', 'audio = true').replace(/codecs = .*/, 'codecs = ["av1", "h264"]').replace('"software"', '"auto"').replace(/"test:.*?"/, '"test:1366x768"'));
+    share = startShare();
+    await until('share online', () => share.log.includes('sharing as desk'));
+    const back = async () => { share.kill('SIGTERM'); writeFileSync(clientToml, was); share = startShare(); await until('share online', () => share.log.includes('sharing as desk')); };
+    const p = await fresh('#view=desk');
+    const s = await watch(p, 3);
+    if (/no Av1 encoder works/.test(share.log)) { await p.close(); await back(); return 'skipped: no graphics card here encodes AV1'; }
+    const canvas = await p.evaluate(() => { const c = document.getElementById('screen'); return c.style.width && [c.getBoundingClientRect().width, c.getBoundingClientRect().height]; });
+    assert(s.codec === 'av1' && s.size === '1366x768' && s.fps > 110, line(s));
+    assert(Math.abs(canvas[0] / canvas[1] - 1366 / 768) < 0.005, `shown at ${canvas}`);
+    await recordAs(p, 0);
+    await record(p);
+    await sleep(6000);
+    const got = p.waitForEvent('download', { timeout: 10000 });
+    await record(p);
+    const f = await (await got).path(), r = inspect(f), worst = Math.max(...r.off.map(Math.abs));
+    keep(f, 'av1.mp4');
+    const shown = tool('ffmpeg', '-v', 'error', '-i', f, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-').length;
+    assert(r.v.codec_name === 'av1' && shown === 1366 * 768 && r.times.length / r.secs > 110 && worst < 25, `${r.v.codec_name}, ${shown} pixels, ${r.times.length / r.secs} fps, off by ${r.off}`);
+    const del = p.locator('#rec-panel [aria-label^="Delete"]').first();
+    await del.click(); await del.click();
+    await recordAs(p, 720);
+    assert.deepEqual(p.errors, []);
+    await p.close();
+    await back();
+    return line(s);
+  });
   await check('home page lists the machine as online', async () => {
     const p = await fresh('');
     await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'Online'));

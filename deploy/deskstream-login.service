@@ -1,0 +1,30 @@
+# systemd system unit, written by `deskstream login-screen on`
+[Unit]
+Description=Share the login screen with Deskstream
+After=network-online.target systemd-logind.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/deskstream login-screen run
+# There is no home to keep them in.
+Environment=MESA_SHADER_CACHE_DISABLE=true
+Restart=always
+RestartSec=5
+# Root, for the picture on the graphics card and for input, and as little else as possible.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=true
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/uinput rw
+DeviceAllow=char-nvidia* rw
+ProtectSystem=strict
+ReadWritePaths=/etc/deskstream/login
+ProtectHome=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+
+[Install]
+WantedBy=multi-user.target

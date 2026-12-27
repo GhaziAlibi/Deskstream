@@ -157,16 +157,22 @@ async function list(m) {
 
 // ---------------------------------------------------------------- codecs
 
-const CODECS = { h264: 'avc1.640034', hevc: 'hev1.1.6.L156.B0' };
-const CODEC_BY_ID = { 1: 'h264', 2: 'hevc' };
+const CODECS = { h264: 'avc1.640034', hevc: 'hev1.1.6.L156.B0', av1: 'av01.0.14M.08' };
+const CODEC_BY_ID = { 1: 'h264', 2: 'hevc', 3: 'av1' };
 const videoConfig = (name, w, h) => ({ codec: CODECS[name], codedWidth: w, codedHeight: h, optimizeForLatency: true });
 
 async function playable() {
-  const out = [];
-  for (const name of ['hevc', 'h264']) {
-    try { if ((await VideoDecoder.isConfigSupported(videoConfig(name, 1920, 1080))).supported) out.push(name); } catch {}
-  }
-  return out;
+  const can = async (name, more) => {
+    try { return (await VideoDecoder.isConfigSupported({ ...videoConfig(name, 1920, 1080), ...more })).supported; } catch { return false; }
+  };
+  const those = async (names, more) => { const out = []; for (const n of names) if (await can(n, more)) out.push(n); return out; };
+  // Decoding AV1 on the processor is too slow where the graphics card can do another one instead.
+  const quick = await those(['av1', 'hevc', 'h264'], { hardwareAcceleration: 'prefer-hardware' });
+  return {
+    codecs: await those(['hevc', 'h264']),
+    // Apart, as machines that do not know AV1 would refuse the whole list.
+    more: quick.includes('av1') || !quick.length ? await those(['av1']) : [],
+  };
 }
 
 // ---------------------------------------------------------------- viewer
@@ -205,7 +211,7 @@ class Viewer {
     const [net] = await connect(m, 'viewer', { host: m.name, pair: secret && await pairId(secret) });
     this.net = net;
     this.k = await handshake(net.io, m.identity, unb64(m.hostKey), secret);
-    await this.send({ t: 'hello', codecs: await playable(), unlock: m.unlock });
+    await this.send({ t: 'hello', ...await playable(), unlock: m.unlock });
     this.quality(m.quality);
     this.stats.via = net.kind;
     const every = (ms, f) => this.timers.push(setInterval(f, ms));
@@ -272,6 +278,7 @@ class Viewer {
     else if (m.t === 'share') this.send({ t: 'share', on: m.on });
     else if (m.t === 'invite') this.send({ t: 'invite' });
     else if (m.t === 'display') this.send({ t: 'display', id: m.id });
+    else if (m.t === 'attention') this.send({ t: 'attention' });
     else if (m.t === 'record') this.record(m);
     else if (m.t === 'mic') this.speak(m);
     else if (m.t === 'kick') this.send({ t: 'kick', guest: m.guest });
@@ -428,6 +435,7 @@ class Viewer {
       this.decoder = new VideoDecoder({ output: (f) => this.show(f), error: (e) => { console.warn(e); this.lost(); } });
       this.decoder.configure(videoConfig(codec, w, ht));
       this.config = id;
+      this.size = [w, ht];
       this.stats.codec = codec;
       this.stats.size = `${w}x${ht}`;
       this.decodeStart.clear();
@@ -443,18 +451,20 @@ class Viewer {
   }
 
   show(f) {
+    // Some AV1 encoders round the size up, and put nothing useful in the rest.
+    const [w, h] = this.size, r = f.visibleRect;
+    const area = [0, 0, Math.min(1, w / r.width) * f.displayWidth, Math.min(1, h / r.height) * f.displayHeight].map(Math.round);
     const t = this.decodeStart.get(f.timestamp);
     if (t) this.stats.decode += (performance.now() - t.at - this.stats.decode) / 16;
     // A mistake here must not cost the picture.
-    if (t && this.shrinker) try { this.shrinker.picture(f, t.ts); } catch (e) { this.recorder.fail(e); }
+    if (t && this.shrinker) try { this.shrinker.picture(f, t.ts, area); } catch (e) { this.recorder.fail(e); }
     for (const k of this.decodeStart.keys()) { if (k > f.timestamp) break; this.decodeStart.delete(k); }
     const c = this.canvas;
-    if (c.width !== f.displayWidth || c.height !== f.displayHeight) {
-      c.width = f.displayWidth;
-      c.height = f.displayHeight;
+    if (c.width !== area[2] || c.height !== area[3]) {
+      [, , c.width, c.height] = area;
       post('size', { w: c.width, h: c.height });
     }
-    this.g.drawImage(f, 0, 0);
+    this.g.drawImage(f, ...area, ...area);
     f.close();
     this.stats.shown++;
   }
