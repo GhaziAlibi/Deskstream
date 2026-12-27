@@ -168,6 +168,31 @@ try {
       await until('release', () => /key 29 1[^]*key 29 0/.test(calls()), 20000);
       await q.close();
     });
+    await check('AltGr, also as Windows reports it, and Ctrl as itself', async () => {
+      const c = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1280, height: 760 }, userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
+      const l = await pair();
+      await sleep(1300);
+      const q = await fresh(l, c);
+      await until('paired', () => new URL(q.url()).hash === '#view=desk', 20000);
+      await watch(q, 1);
+      const typed = async (...events) => {
+        const from = calls().length;
+        await q.evaluate(async (events) => {
+          for (const [type, code, key] of events) {
+            if (type === 'wait') await new Promise((r) => setTimeout(r, 50));
+            else document.body.dispatchEvent(new KeyboardEvent(`key${type}`, { code, key, bubbles: true, cancelable: true }));
+          }
+        }, events);
+        await sleep(500);
+        return calls().slice(from).match(/^key .*$/gm)?.join(', ');
+      };
+      const ctrl = (t) => [t, 'ControlLeft', 'Control'], altgr = (t) => [t, 'AltRight', 'AltGraph'], e = (t) => [t, 'KeyE', 'e'];
+      assert.equal(await typed(ctrl('down'), altgr('down'), e('down'), e('up'), ctrl('up'), altgr('up')), 'key 100 1, key 18 1, key 18 0, key 100 0');
+      assert.equal(await typed(ctrl('down'), e('down'), e('up'), ctrl('up')), 'key 29 1, key 18 1, key 18 0, key 29 0');
+      assert.equal(await typed(ctrl('down'), ['wait'], ctrl('up')), 'key 29 1, key 29 0');
+      assert.equal(await typed(altgr('down'), e('down'), e('up'), altgr('up')), 'key 100 1, key 18 1, key 18 0, key 100 0');
+      await c.close();
+    });
     await check('another display: its picture, its pointer, and nothing held on the way', async () => {
       const q = await fresh('#view=desk');
       await watch(q, 1);
@@ -298,6 +323,18 @@ try {
       await q.evaluate(() => navigator.clipboard.writeText('from the browser'));
       await q.keyboard.press('Control+KeyV');
       await until('to machine', () => execFileSync('wl-paste', ['-n'], { encoding: 'utf8' }) === 'from the browser', 5000);
+      await q.close();
+    });
+    await check('pasting needs no permission to read the clipboard', async () => {
+      const q = await fresh('#view=desk');
+      await watch(q, 1);
+      await q.evaluate(() => navigator.clipboard.writeText('without asking'));
+      await q.evaluate(() => { navigator.clipboard.readText = () => { window.__asked = true; return Promise.reject(new Error('no')); }; });
+      const from = calls().length;
+      await q.keyboard.press('Control+KeyV');
+      await until('to machine', () => execFileSync('wl-paste', ['-n'], { encoding: 'utf8' }) === 'without asking', 5000);
+      assert(!await q.evaluate(() => window.__asked), 'the page asked');
+      await until('the keys', () => /key 47 1\nkey 47 0\nkey 29 0/.test(calls().slice(from)), 3000);
       await q.close();
     });
     await check('120 fps on a still screen, also for a second visit and after a change of rate', async () => {

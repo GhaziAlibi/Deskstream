@@ -1025,7 +1025,55 @@ const bytes = (type, ...vals) => {
   return b;
 };
 const emit = (b, fast = false) => { if (view?.input) send('input', { b, fast }); };
-const releaseAll = () => { if (view?.held.size) { view.held.clear(); emit(Uint8Array.of(6)); } };
+const releaseAll = () => { ctrl.forget(); if (view?.held.size) { view.held.clear(); emit(Uint8Array.of(6)); } };
+
+/**
+ * Windows reports AltGr as left Ctrl and then right Alt, and Ctrl+AltGr types nothing on Linux.
+ * So left Ctrl waits a moment there, and is dropped when AltGr follows.
+ */
+const ctrl = {
+  windows: /Windows/.test(navigator.userAgent),
+  waiting: null, // the event of a left Ctrl not passed on yet
+  at: -1e9, // when left Ctrl last went down
+  down: false, // whether the machine was told
+  forget() { clearTimeout(this.timer); this.waiting = null; this.down = false; },
+  /** Passes on a Ctrl that waits, before whatever comes next. */
+  flush() {
+    const e = this.waiting;
+    if (!e) return;
+    clearTimeout(this.timer);
+    this.waiting = null;
+    this.down = true;
+    pass(e, true);
+  },
+  /** Whether this took care of the event. */
+  takes(e, down) {
+    if (!this.windows) return false;
+    if (e.code === 'ControlLeft') {
+      if (down && !this.down) {
+        if (!this.waiting) {
+          this.waiting = e;
+          this.at = e.timeStamp;
+          this.timer = setTimeout(() => this.flush(), 10);
+        }
+        return true;
+      }
+      if (down) return false;
+      this.flush();
+      const was = this.down;
+      this.down = false;
+      return !was;
+    }
+    if (down && e.code === 'AltRight' && e.key === 'AltGraph' && e.timeStamp - this.at < 10) {
+      // The timer can win when the page is busy. Then the machine has to let go again.
+      if (this.down) { pass(new KeyboardEvent('keyup', { code: 'ControlLeft' }), false); this.down = false; }
+      clearTimeout(this.timer);
+      this.waiting = null;
+    }
+    this.flush();
+    return false;
+  },
+};
 
 function position(e) {
   const r = view.canvas.getBoundingClientRect();
@@ -1044,6 +1092,7 @@ function bind(c) {
   });
   const button = (e, down) => {
     e.preventDefault();
+    ctrl.flush();
     const pos = locked() ? [] : position(e);
     const b = new Uint8Array(3 + pos.length * 2), v = new DataView(b.buffer);
     b[0] = 3; b[1] = e.button; b[2] = down;
@@ -1057,6 +1106,7 @@ function bind(c) {
   c.addEventListener('contextmenu', (e) => e.preventDefault());
   c.addEventListener('wheel', (e) => {
     e.preventDefault();
+    ctrl.flush();
     // wheelDelta counts 120 per notch, whatever pixel distance the browser made of it.
     const px = e.deltaMode ? 40 : 1.2;
     const clamp = (x) => Math.max(-32000, Math.min(32000, Math.round(x)));
@@ -1064,12 +1114,32 @@ function bind(c) {
   }, { passive: false });
 }
 
+/** What the browser is about to paste. Its paste event needs no permission, unlike reading the clipboard. */
+let pasted = null;
+addEventListener('paste', (e) => {
+  if (!pasted) return;
+  e.preventDefault();
+  pasted(e.clipboardData?.getData('text/plain') ?? '');
+});
+const pasting = () => new Promise((ok) => {
+  const done = (t) => { clearTimeout(timer); if (pasted === done) pasted = null; ok(t); };
+  // No event comes where these keys do not paste, such as Ctrl+V on a Mac.
+  const timer = setTimeout(async () => done(await navigator.clipboard?.readText().catch(() => null)), 150);
+  pasted = done;
+});
+
 function key(e, down) {
   if (!view?.input || $('viewer').hidden || e.target.closest?.('select, #side')) return;
-  const code = KEYS[e.code];
-  if (!code) return;
-  e.preventDefault();
-  const v = view;
+  if (!KEYS[e.code]) return;
+  const paste = down && !e.repeat && e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph') && view.info?.clipboard;
+  // The browser has to act on the keys that paste, or it sends no paste event.
+  if (!paste) e.preventDefault();
+  if (!ctrl.takes(e, down)) pass(e, down, paste);
+}
+
+function pass(e, down, paste = false) {
+  const v = view, code = KEYS[e.code];
+  if (!v) return;
   const go = () => {
     const b = new Uint8Array(4);
     new DataView(b.buffer).setUint16(1, code);
@@ -1080,13 +1150,13 @@ function key(e, down) {
     // macOS never reports the release of keys that were held together with Command.
     if (!down && e.code.startsWith('Meta')) releaseAll();
   };
-  const paste = down && !e.repeat && e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && v.info?.clipboard;
   if (!paste && !v.busy) return go();
   // Hand over the clipboard first; later keys wait their turn behind it.
   v.busy = (v.busy ?? 0) + 1;
+  const text = paste && pasting();
   v.chain = v.chain.then(async () => {
     if (paste) {
-      const t = await navigator.clipboard?.readText().catch(() => null);
+      const t = await text;
       if (t && t !== v.clip && t.length < 200000) {
         v.clip = t;
         send('clip', { text: t });
