@@ -1,6 +1,8 @@
 //! The viewer page, and WebSocket for networks that block UDP.
 
 use crate::{
+    allow::Change,
+    config::Net,
     login::{self, Outcome},
     relay::{self, Door, Guard, Link, MAX_PENDING, MAX_PROXY, Peer, Relay},
     tls::Tls,
@@ -86,7 +88,13 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
         let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let header = |name: &str| header(&head, name);
         let path = path.split('?').next().unwrap();
-        if let (Some(login), "POST", "/login" | "/logout") = (&relay.login, method, path) {
+        let from = || client_ip(header(&relay.cfg.client_ip_header).filter(|_| relay.cfg.public_url.is_some())).unwrap_or(ip);
+        let allowed = relay.allowed.as_ref().filter(|_| path == "/allowed");
+        if allowed.is_some() && relay.login.as_ref().is_none_or(|l| l.ticket(header("cookie")).is_none()) {
+            respond(&mut s, "403 Forbidden", "text/plain", b"").await?;
+            return Ok(());
+        }
+        if let (Some(login), "POST", "/login" | "/logout" | "/allowed") = (&relay.login, method, path) {
             // Other sites cannot send this type without asking, and are not answered then.
             let json = header("content-type").is_some_and(|t| t.split(';').next().unwrap().trim().eq_ignore_ascii_case("application/json"));
             let length = header("content-length").and_then(|l| l.parse().ok()).filter(|l| *l <= 4096);
@@ -99,13 +107,22 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
                 reply(&mut s, "204 No Content", "text/plain", &[PRIVATE, &login::log_out()].concat(), b"").await?;
                 continue;
             }
+            if path == "/allowed" {
+                let (Some(allowed), Ok(change)) = (allowed, serde_json::from_slice::<Change>(&body)) else {
+                    respond(&mut s, "400 Bad Request", "text/plain", b"").await?;
+                    return Ok(());
+                };
+                match allowed.change(change) {
+                    Ok(()) => reply(&mut s, "204 No Content", "text/plain", PRIVATE, b"").await?,
+                    Err(why) => reply(&mut s, "422 Unprocessable Content", "text/plain", PRIVATE, why.as_bytes()).await?,
+                }
+                continue;
+            }
             let Ok(Credentials { user, password }) = serde_json::from_slice(&body) else {
                 respond(&mut s, "400 Bad Request", "text/plain", b"").await?;
                 return Ok(());
             };
-            let proxy = relay.cfg.public_url.is_some();
-            let from = client_ip(header(&relay.cfg.client_ip_header).filter(|_| proxy)).unwrap_or(ip);
-            let (status, cookie) = match login.log_in(from, &user, password).await? {
+            let (status, cookie) = match login.log_in(from(), &user, password).await? {
                 Outcome::In(cookie) => ("204 No Content", cookie),
                 Outcome::Wrong => ("403 Forbidden", String::new()),
                 Outcome::Wait => ("429 Too Many Requests", String::new()),
@@ -163,7 +180,12 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             let hash = tls.cert_hash.read().unwrap().as_ref().filter(|_| !tcp).map(|h| wire::b64(h));
             let ticket = relay.login.as_ref().and_then(|l| l.ticket(header("cookie")));
             let locked = relay.login.is_some() && ticket.is_none();
-            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens }).to_string();
+            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens, "allowed": relay.allowed.is_some() }).to_string();
+            reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
+        } else if let Some(allowed) = allowed {
+            let ip = from();
+            let yours = (!allowed.has(ip)).then(|| Net::of(ip).to_string());
+            let body = serde_json::json!({ "ips": allowed.list(), "yours": yours }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {
             respond(&mut s, "200 OK", ty, body.as_bytes()).await?;

@@ -32,6 +32,10 @@ pub struct Config {
     /// Where that proxy connects from: addresses, or networks such as "172.18.0.0/16".
     #[serde(default = "trusted_proxies")]
     pub trusted_proxies: Vec<Net>,
+    /// Computers can connect to `listen` directly only from addresses that somebody who logged in
+    /// has put on a list on the page. Without this, any address gets an answer there.
+    #[serde(default)]
+    pub only_allowed_ips: bool,
     /// Header in which it passes on the browser's address. The last address in it counts.
     #[serde(default = "client_ip_header")]
     pub client_ip_header: String,
@@ -63,7 +67,7 @@ fn client_ip_header() -> String {
 }
 
 /// An address or a network.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(try_from = "String")]
 pub struct Net(IpAddr, u32);
 
@@ -82,12 +86,31 @@ impl TryFrom<String> for Net {
         let ip: IpAddr = ip.parse().map_err(|_| bad())?;
         let most = bits(ip).1;
         let len = len.map_or(Ok(most), |l| l.parse().map_err(|_| bad()))?;
-        if len > most { Err(bad()) } else { Ok(Self(ip, len)) }
+        if len > most { Err(bad()) } else { Ok(Self(first(ip, len), len)) }
+    }
+}
+
+/// The first address of the network of this size that `ip` is in.
+fn first(ip: IpAddr, len: u32) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => IpAddr::V4((a.to_bits() & u32::MAX.checked_shl(32 - len).unwrap_or(0)).into()),
+        IpAddr::V6(a) => IpAddr::V6((a.to_bits() & u128::MAX.checked_shl(128 - len).unwrap_or(0)).into()),
+    }
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.1 == bits(self.0).1 { write!(f, "{}", self.0) } else { write!(f, "{}/{}", self.0, self.1) }
     }
 }
 
 impl Net {
-    fn contains(&self, ip: IpAddr) -> bool {
+    /// What stands for one customer: an address, or the /64 that IPv6 addresses are picked from.
+    pub fn of(ip: IpAddr) -> Self {
+        let len = if ip.is_ipv6() { 64 } else { 32 };
+        Self(first(ip, len), len)
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
         let ((a, size), (b, other)) = (bits(self.0), bits(ip));
         size == other && (a ^ b).checked_shr(size - self.1).unwrap_or(0) == 0
     }
@@ -156,6 +179,9 @@ fn parse(text: &str, path: &str) -> Result<Config> {
     if c.login_opens && c.login.is_none() {
         bail!("{path}: login_opens = true lets everybody in who has logged in, so it needs a [login]");
     }
+    if c.only_allowed_ips && (c.login.is_none() || c.public_url.is_none()) {
+        bail!("{path}: only_allowed_ips = true is for a relay behind a proxy, with public_url and a [login]");
+    }
     if let Some(url) = &mut c.public_url {
         *url = url.trim_end_matches('/').to_ascii_lowercase();
         let Some(host) = public_host(url) else {
@@ -195,6 +221,9 @@ mod tests {
         assert!(has("172.18.0.0/16", "172.18.9.9") && !has("172.18.0.0/16", "172.19.0.1"));
         assert!(has("fd00::/8", "fd12::1") && !has("fd00::/8", "fe80::1"));
         assert!(has("0.0.0.0/0", "9.9.9.9") && !has("0.0.0.0/0", "::1") && has("::/0", "::1"));
+        let shown = |s: &str| net(s).unwrap().to_string();
+        assert_eq!([shown("1.2.3.4"), shown("1.2.3.4/24"), shown("1.2.3.4/0"), shown("fd12::1/8")], ["1.2.3.4", "1.2.3.0/24", "0.0.0.0/0", "fd00::/8"]);
+        assert_eq!([Net::of([1, 2, 3, 4].into()).to_string(), Net::of("fd12:0:0:5:6::1".parse().unwrap()).to_string()], ["1.2.3.4", "fd12:0:0:5::/64"]);
         for bad in ["", "x", "1.2.3.4/33", "1.2.3.4/", "1.2.3.4/-1", "::1/129"] {
             assert!(net(bad).is_err(), "{bad}");
         }

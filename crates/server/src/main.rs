@@ -1,5 +1,6 @@
 //! Relay: authenticates devices, forwards ciphertext between them, serves the viewer page.
 
+mod allow;
 mod config;
 mod http;
 mod login;
@@ -10,6 +11,7 @@ mod store;
 mod tls;
 
 use anyhow::{Context, Result, bail};
+use quinn::Runtime as _;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 const USAGE: &str = "\
@@ -101,7 +103,12 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
     let sizes = socket2::SockRef::from(&socket);
     let _ = sizes.set_recv_buffer_size(4 << 20);
     let _ = sizes.set_send_buffer_size(4 << 20);
-    let endpoint = quinn::Endpoint::new(
+    let mut socket = quinn::TokioRuntime.wrap_udp_socket(socket)?;
+    let allowed = cfg.only_allowed_ips.then(|| allow::Allowed::load(&cfg.state_dir)).transpose()?;
+    if let Some(allowed) = &allowed {
+        socket = Arc::new(allow::Filtered { socket, allowed: allowed.clone() });
+    }
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(quic),
         socket,
@@ -111,10 +118,14 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
         .await
         .with_context(|| format!("cannot bind TCP {addr}"))?;
 
-    let relay = relay::Relay::new(cfg, store)?;
+    let relay = relay::Relay::new(cfg, store, allowed)?;
     match &relay.cfg.public_url {
         Some(url) => eprintln!("relay ready at {url}, through a trusted proxy that connects to port {}", relay.cfg.port()),
         None => eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
+    }
+    if let Some(a) = &relay.allowed {
+        let list = a.list();
+        eprintln!("computers can connect directly from {}", if list.is_empty() { "nowhere, until an address is allowed on the page".into() } else { list.join(", ") });
     }
     if let Some(l) = &relay.cfg.login {
         let then = if relay.cfg.login_opens { ", and can then open every computer that agrees to it" } else { "" };

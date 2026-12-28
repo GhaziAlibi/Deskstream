@@ -1,4 +1,4 @@
-use crate::{config::Config, login::Login, store::Store};
+use crate::{allow::Allowed, config::Config, login::Login, store::Store};
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::{
@@ -30,6 +30,8 @@ const PASS_TIME: Duration = Duration::from_secs(12 * 3600);
 pub struct Relay {
     pub cfg: Config,
     pub login: Option<Arc<Login>>,
+    /// Who may connect directly, when that is limited.
+    pub allowed: Option<Arc<Allowed>>,
     store: Store,
     /// Machine and key of browsers that came in with a link instead of logging in, and until when
     /// that is good.
@@ -142,11 +144,12 @@ impl Drop for Guard {
 }
 
 impl Relay {
-    pub fn new(cfg: Config, store: Store) -> Result<Arc<Self>> {
+    pub fn new(cfg: Config, store: Store, allowed: Option<Arc<Allowed>>) -> Result<Arc<Self>> {
         let login = cfg.login.as_ref().map(|a| Login::new(a, &cfg.state_dir)).transpose()?;
         Ok(Arc::new(Self {
             cfg,
             login,
+            allowed,
             store,
             passes: Default::default(),
             hosts: Default::default(),

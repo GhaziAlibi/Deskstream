@@ -164,6 +164,8 @@ This also works with any other HTTP proxy that carries WebSockets. HTTP proxies 
 
 For less delay, a computer can go past Cloudflare over QUIC instead: let it reach UDP port 8443, through a VPN such as Tailscale or by opening it in the firewall, and use `deskstream join ADDRESS`. Links still have the public name.
 
+If that port is open to the internet, add `only_allowed_ips = true` to `server.toml`, above `[login]`, which it needs. The page then has a list of **Allowed IPs** for whoever has logged in. Computers can connect directly only from those addresses, at first from none. All others get no answer on the UDP port, so nobody can find the server behind Cloudflare by trying addresses. It does not stop a flood of traffic. When your own address changes, open the page from that network and allow the new one.
+
 In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access". Above it, add the same domain with the path `computer`, without "Protect with Access".
 
 With `public_url` set, browsers get in only through the proxy. The relay refuses their connections over TCP from any address not in `trusted_proxies`, and over QUIC altogether. If the proxy runs in another container, add its network there and do not publish the TCP port, because Docker can make outside connections look as if they came from that network.
@@ -363,6 +365,7 @@ node tests/view.mjs                                     # deskstream-view: pairi
 node tests/servers.mjs                                  # one machine at two relays
 node tests/proxy.mjs                                    # a computer that shares through an HTTP proxy
 node tests/access.mjs                                   # the PIN, and a relay behind a proxy with a login
+node tests/allowed.mjs                                  # which addresses may connect past such a proxy
 node tests/start.mjs                                    # join, share start and stop, and login instead of pairing
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop

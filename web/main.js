@@ -74,7 +74,7 @@ async function start() {
     status('Loading', '', null, true);
     try {
       const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens };
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed };
     } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
   }
   if (kind === 'pair') {
@@ -145,9 +145,48 @@ async function showHome() {
   $('pair').hidden = base.loginOpens;
   $('logout').hidden = !base.ticket;
   recording.list();
+  $('allowed').hidden = !base.allowed || !base.ticket;
+  if (!$('allowed').hidden) listAllowed();
   show('home');
   if (all.length || base.loginOpens) send('list', base);
 }
+
+/** The addresses from which computers may connect directly to a server that is behind a proxy. */
+async function listAllowed() {
+  const r = await fetch('allowed', { cache: 'no-store' }).catch(() => null);
+  if (!r?.ok) { $('allowed-error').textContent = 'The list could not be loaded. Reload the page.'; return; }
+  const { ips, yours } = await r.json();
+  $('allowed-list').replaceChildren(...ips.map((ip) => {
+    const li = document.createElement('li'), remove = document.createElement('button');
+    remove.className = 'act danger';
+    remove.title = 'Remove';
+    const calm = () => { delete remove.dataset.sure; remove.replaceChildren(icon('bin')); remove.setAttribute('aria-label', `Remove ${ip}`); };
+    calm();
+    remove.onblur = calm;
+    remove.onclick = () => {
+      if (remove.dataset.sure) return changeAllowed({ remove: ip });
+      remove.dataset.sure = 1; remove.textContent = 'Remove?'; remove.setAttribute('aria-label', `Really remove ${ip}?`);
+    };
+    li.append(el('span', '', ip), remove);
+    return li;
+  }));
+  $('allowed-mine').hidden = !yours;
+  $('allowed-mine').textContent = `Allow this network, ${yours}`;
+  $('allowed-mine').onclick = () => changeAllowed({ add: yours });
+}
+async function changeAllowed(d) {
+  const r = await post('allowed', d).catch(() => null);
+  $('allowed-error').textContent = r?.ok ? '' : r?.status === 422 ? await r.text() : 'The server did not accept this. Reload the page and try again.';
+  $('allowed-ip').setAttribute('aria-invalid', !r?.ok);
+  if (r?.ok) await listAllowed();
+  return r?.ok;
+}
+$('allowed-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const ip = $('allowed-ip').value.trim();
+  if (ip && await changeAllowed({ add: ip })) $('allowed-ip').value = '';
+  $('allowed-ip').focus();
+};
 
 function machineRow(m) {
   const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');

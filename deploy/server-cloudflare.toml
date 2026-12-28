@@ -4,6 +4,7 @@ self_signed = true                          # between the proxy and the relay; b
 listen = "[::]:8443"
 client_ip_header = "cf-connecting-ip"       # default: x-forwarded-for
 # trusted_proxies = ["172.18.0.0/16"]       # default: this machine only. Set it for a proxy in another container
+# only_allowed_ips = true                   # past the proxy, over UDP, only from addresses allowed on the page. Needs a [login]
 
 # For a login of its own, after that of Cloudflare Access, put what `deskstream password USER` prints on your computer at the end:
 #   [login]

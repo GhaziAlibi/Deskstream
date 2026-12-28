@@ -78,6 +78,13 @@
   #pair { display: grid; gap: .6rem; margin-top: .9rem; }
   #pair button { margin-top: 0; }
   #pair .error { color: var(--bad); }
+  #allowed-form { display: grid; gap: .6rem; margin-top: .9rem; }
+  #allowed-form button { margin-top: 0; }
+  #allowed .error { color: var(--bad); }
+  #allowed-list { margin-top: .6rem; }
+  #allowed-list:empty { display: none; }
+  #allowed-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  #allowed-list .act { flex: none; margin: 0; }
   #code { font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
   #test-result { display: grid; gap: .5rem; margin-top: .9rem; font-variant-numeric: tabular-nums; }
   #test-result:empty { display: none; }
@@ -247,6 +254,17 @@
         <p id="code-error" class="error" role="alert"></p>
         <button>Connect</button>
       </form>
+    </section>
+    <section id="allowed" aria-labelledby="allowed-title" hidden>
+      <h2 id="allowed-title">Allowed IPs</h2>
+      <p>Computers at these addresses can connect straight to the server, which is faster. All others get no answer there.</p>
+      <ul id="allowed-list"></ul>
+      <form id="allowed-form">
+        <input id="allowed-ip" class="field" aria-label="IP address to allow" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allowed-error">
+        <p id="allowed-error" class="error" role="alert"></p>
+        <button>Allow</button>
+      </form>
+      <button id="allowed-mine" hidden></button>
     </section>
     <section aria-labelledby="fp-title">
       <h2 id="fp-title">This browser’s fingerprint</h2>
