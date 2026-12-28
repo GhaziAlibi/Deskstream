@@ -520,6 +520,8 @@ try {
     await p.click('#tab-members');
     assert.equal(await p.evaluate(() => document.activeElement === document.body && !document.getElementById('members-panel').checkVisibility()), true);
     assert.deepEqual(p.errors, []);
+    // A page left open keeps later ones from drawing, and the connection test waits for frames.
+    await p.close();
   });
   await check('sharing ends for all guests with the button, and when the owner leaves', async () => {
     let owner = await fresh('#view=desk');
@@ -904,6 +906,8 @@ try {
     assert(r.v.codec_name === 'av1' && shown === 1366 * 768 && r.times.length / r.secs > 110 && worst < 25, `${r.v.codec_name}, ${shown} pixels, ${r.times.length / r.secs} fps, off by ${r.off}`);
     const del = p.locator('#rec-panel [aria-label^="Delete"]').first();
     await del.click(); await del.click();
+    // Closing the page too soon would leave the file, and later checks count them.
+    await until('deleted', async () => await p.locator('#rec-panel .recordings li').count() === 0);
     await recordAs(p, 720);
     assert.deepEqual(p.errors, []);
     await p.close();
