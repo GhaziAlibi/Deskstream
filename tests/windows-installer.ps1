@@ -38,6 +38,8 @@ Check 'PATH has the folder once' ((UserPath) -ceq "$before;$dir")
 $inUse = [IO.File]::Open("$dir\deskstream.exe", 'Open', 'Read', 'Read')
 Check 'stops when the program is in use' ((Install) -eq 2)
 $inUse.Close()
+# A fresh Windows may not have this key yet.
+if (-not (Test-Path $run)) { New-Item $run | Out-Null }
 Set-ItemProperty $run DeskstreamTray 'as the window sets it'
 
 Set-Content "$dir\mine.txt" 'not from the installer'
