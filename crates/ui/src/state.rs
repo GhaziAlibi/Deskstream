@@ -1,0 +1,148 @@
+//! How things are, read from the files that the program that shares and the commands keep.
+
+use client::{config::{self, Share}, pin, trust::{Role, Trust}, watching::{self, Watcher}};
+use std::path::Path;
+
+/// A server this computer is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub url: String,
+    pub page: String,
+    pub name: Option<String>,
+    /// `None`: not connected yet. Only means something while this screen is shared.
+    pub state: Option<Result<(), String>>,
+    pub login_opens: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paired {
+    pub fingerprint: String,
+    pub added: u64,
+    pub guest: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// Whether there is a config, which comes from joining a server.
+    pub joined: bool,
+    /// Why the config cannot be used.
+    pub problem: Option<String>,
+    pub shared: bool,
+    pub share: Share,
+    pub places: Vec<Place>,
+    pub watching: Vec<Watcher>,
+    pub paired: Vec<Paired>,
+    pub pin: bool,
+    /// Too many wrong PINs from browsers that only logged in.
+    pub locked_out: bool,
+    /// Whether an owner shares with guests now.
+    pub guests: bool,
+    pub login_screen: bool,
+}
+
+pub fn look(path: &Path) -> State {
+    let mut s = State { joined: path.exists(), ..State::default() };
+    #[cfg(target_os = "linux")]
+    {
+        s.login_screen = client::login_screen::is_on();
+    }
+    if !s.joined {
+        return s;
+    }
+    let cfg = match config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            s.problem = Some(format!("{e:#}"));
+            return s;
+        }
+    };
+    match config::shared(&cfg.dir) {
+        Ok(on) => s.shared = on,
+        Err(e) => s.problem = Some(format!("{e:#}")),
+    }
+    s.places = cfg.servers().into_iter()
+        .map(|p| Place { page: p.page(), name: p.name(), state: p.state().filter(|_| s.shared), login_opens: p.login_opens, url: p.url })
+        .collect();
+    if s.shared {
+        s.watching = watching::load(&cfg.dir);
+    }
+    let t = Trust::new(&cfg.dir);
+    s.paired = t.all().iter()
+        .map(|v| Paired { fingerprint: wire::e2e::fingerprint(&v.key()), added: v.added, guest: v.role == Role::Guest })
+        .collect();
+    s.pin = pin::stored(&cfg.dir).is_some();
+    s.locked_out = s.pin && t.login_tries_left() == 0;
+    s.guests = s.shared && t.sharing();
+    s.share = cfg.share;
+    s
+}
+
+impl State {
+    /// What this computer is called, where it has been connected.
+    pub fn name(&self) -> Option<&str> {
+        self.places.iter().find_map(|p| p.name.as_deref())
+    }
+
+    pub fn online(&self) -> bool {
+        self.places.iter().any(|p| p.state == Some(Ok(())))
+    }
+
+    /// In a few words, for the window and the icon.
+    pub fn words(&self) -> String {
+        match self.watching.len() {
+            _ if !self.joined => "Not on a server yet".into(),
+            _ if !self.shared => "Not shared".into(),
+            0 if self.online() => "Shared, nobody is watching".into(),
+            0 if self.places.iter().any(|p| matches!(p.state, Some(Err(_)))) => "Shared, but not online".into(),
+            0 => "Connecting".into(),
+            1 => "1 person is watching".into(),
+            n => format!("{n} people are watching"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn folder() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ds-ui-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn follows_the_files() {
+        let dir = folder();
+        let path = dir.join("client.toml");
+        assert_eq!((look(&path).joined, look(&path).words().as_str()), (false, "Not on a server yet"));
+        std::fs::write(&path, "nonsense").unwrap();
+        assert!(look(&path).problem.is_some());
+        std::fs::write(&path, config::template("https://a.example", None)).unwrap();
+        let s = look(&path);
+        assert!(s.joined && s.problem.is_none() && !s.shared && !s.pin && s.words() == "Not shared");
+
+        let server = config::load(&path).unwrap().servers().remove(0);
+        server.save("desk", None).unwrap();
+        server.set_state(None);
+        watching::save(&dir, vec![Watcher { fingerprint: "x".into(), guest: false, by_login: false, since: 1, page: "p".into() }]);
+        let s = look(&path);
+        assert!(s.watching.is_empty() && s.places[0].state.is_none(), "left over from before");
+        let held = config::lock(&dir).unwrap();
+        let s = look(&path);
+        assert_eq!((s.name(), s.online(), s.words().as_str()), (Some("desk"), true, "1 person is watching"));
+        watching::save(&dir, vec![]);
+        assert_eq!(look(&path).words(), "Shared, nobody is watching");
+        server.set_state(Some("no route"));
+        assert_eq!(look(&path).words(), "Shared, but not online");
+        server.forget_state();
+        assert_eq!(look(&path).words(), "Connecting");
+        drop(held);
+
+        pin::set(&dir, "123456").unwrap();
+        Trust::new(&dir).add(&[1; 32], Role::Guest).unwrap();
+        let s = look(&path);
+        assert!(s.pin && !s.locked_out && s.paired.len() == 1 && s.paired[0].guest);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

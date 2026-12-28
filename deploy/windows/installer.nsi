@@ -1,5 +1,5 @@
 ; Installs `deskstream` for the current user, without administrator rights. From the top folder:
-;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DVIEW=/full/path/deskstream-view.exe -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
+;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DVIEW=/full/path/deskstream-view.exe -DUI=/full/path/deskstream-ui.exe -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
 ; Silent: setup.exe /S, and with another folder: /D=C:\folder
 Unicode true
 !include MUI2.nsh
@@ -22,9 +22,11 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT License"
 
+!define MUI_ICON "deskstream.ico"
+!define MUI_UNICON "deskstream.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_TITLE "Deskstream is installed"
-!define MUI_FINISHPAGE_TEXT "Next, open Deskstream from the Start menu and connect to your server:$\r$\n$\r$\n    deskstream join SERVER_ADDRESS"
+!define MUI_FINISHPAGE_TEXT "Next, open Deskstream from the Start menu and connect this computer to your server."
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Open Deskstream now"
 !define MUI_FINISHPAGE_RUN_FUNCTION open
@@ -64,7 +66,8 @@ FunctionEnd
     Quit
   ${Loop}
 !macroend
-!macro WAIT_FOR_BOTH
+!macro WAIT_FOR_ALL
+  !insertmacro WAIT_UNTIL_CLOSED "deskstream-ui.exe" "Deskstream is open. Close its window, quit its icon beside the clock, and try again."
   !insertmacro WAIT_UNTIL_CLOSED "deskstream.exe" "Deskstream is running. Stop sharing, close its window, and try again."
   !insertmacro WAIT_UNTIL_CLOSED "deskstream-view.exe" "A shared machine is open. Close its window, and try again."
 !macroend
@@ -82,17 +85,17 @@ FunctionEnd
 
 Section "Deskstream" main
   SectionIn RO
-  !insertmacro WAIT_FOR_BOTH
+  !insertmacro WAIT_FOR_ALL
   SetOutPath "$INSTDIR"
   File "/oname=deskstream.exe" "${EXE}"
   File "/oname=deskstream-view.exe" "${VIEW}"
+  File "/oname=deskstream-ui.exe" "${UI}"
   File "path.ps1"
   File "/oname=LICENSE.txt" "../../LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   !insertmacro PATH add
 
-  ; Opens where `deskstream` is found even before the new PATH is known.
-  CreateShortcut "$SMPROGRAMS\Deskstream.lnk" "$SYSDIR\cmd.exe" '/k deskstream help' "$INSTDIR\deskstream.exe"
+  CreateShortcut "$SMPROGRAMS\Deskstream.lnk" "$INSTDIR\deskstream-ui.exe"
 
   WriteRegStr HKCU "${KEY}" "DisplayName" "Deskstream"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
@@ -100,6 +103,7 @@ Section "Deskstream" main
   WriteRegStr HKCU "${KEY}" "URLInfoAbout" "https://github.com/GhaziAlibi/Deskstream"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\deskstream-ui.exe"
   WriteRegStr HKCU "${KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
@@ -112,22 +116,24 @@ Section /o "Share this screen at login" login
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${main} "The deskstream and deskstream-view commands."
+  !insertmacro MUI_DESCRIPTION_TEXT ${main} "The Deskstream window, and the deskstream and deskstream-view commands."
   !insertmacro MUI_DESCRIPTION_TEXT ${login} "Works once this computer has joined a server."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
-  !insertmacro WAIT_FOR_BOTH
+  !insertmacro WAIT_FOR_ALL
   !insertmacro PATH remove
   ; Only what was installed: the folder may hold other things.
   Delete "$INSTDIR\deskstream.exe"
   Delete "$INSTDIR\deskstream-view.exe"
+  Delete "$INSTDIR\deskstream-ui.exe"
   Delete "$INSTDIR\path.ps1"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Deskstream.lnk"
   DeleteRegValue HKCU "${RUN}" "Deskstream"
+  DeleteRegValue HKCU "${RUN}" "DeskstreamTray"
   DeleteRegKey HKCU "${KEY}"
   ${If} ${FileExists} "$APPDATA\deskstream\*.*"
     MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "Also delete the settings and paired browsers of this computer?" /SD IDNO IDNO +2

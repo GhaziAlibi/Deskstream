@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Deskstream
+GenericName=Screen sharing
+Comment=Share this screen through your own server
+Exec=deskstream-ui
+Icon=deskstream
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=screen;share;remote;desktop;
+StartupWMClass=deskstream
+SingleMainWindow=true

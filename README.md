@@ -19,7 +19,7 @@ cargo build --release -p server
 
 It asks for your password once, installs itself, and runs now and after every reboot. It uses port 8443, TCP and UDP, and never touches your firewall: open the port yourself where one is in the way. `deskstream-server stop` turns it off.
 
-**On each computer to share**, within 10 minutes:
+**On each computer to share**, within 10 minutes, open **Deskstream** from the menu of programs, type the address of the server and click **Join**. Or in a terminal:
 
 ```sh
 deskstream join SERVER_IP
@@ -34,7 +34,7 @@ deskstream share start      # now and, on Linux with systemd, after every login
 
 `share start` also applies an update or a change to the config. Plain `deskstream` says how things are.
 
-`join` prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
+`join` prints a code. On the device you want to watch from, open `https://SERVER_IP:8443` and type it, or open the link printed below it. `deskstream pair` makes a code for one more browser. Everything here is also in [the window](#the-window). If you would rather log in and see all your computers, without codes, [the server can do that](#login-instead-of-pairing).
 
 After those 10 minutes, a new computer needs a code, if the server has a [login](#login): `join` opens the page in your browser, you log in, and you type the code it shows into the terminal. Without a login, run `deskstream-server allow` on the server first, which does not interrupt anyone.
 
@@ -69,10 +69,10 @@ Or download it from the [releases](https://github.com/GhaziAlibi/Deskstream/rele
 | System | File | Also needs |
 |---|---|---|
 | Windows | `deskstream-windows-x86_64-setup.exe`, or the `.zip` without an installer | |
-| Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus libdrm libva sdl3` |
-| Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0 libdrm2 libva2` |
+| Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus libdrm libva sdl3 libglvnd libxkbcommon-x11 wayland` |
+| Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0 libdrm2 libva2 libegl1 libxkbcommon0 libwayland-egl1` |
 
-The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and in the Start menu, and can start sharing at login. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
+The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and the window in the Start menu, and can start sharing at login. To update, stop sharing first, and quit the icon beside the clock. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
 
 The Linux files fit only the FFmpeg version of that system. If yours says that `libavcodec.so` is missing, compile it.
 
@@ -80,8 +80,10 @@ The Linux files fit only the FFmpeg version of that system. If yours says that `
 
 ```sh
 sudo pacman -S --needed base-devel ffmpeg pipewire opus libdrm libglvnd libva sdl3      # and rust, if you do not use rustup
-cargo build --release -p client -p viewer
-sudo install -m755 target/release/deskstream target/release/deskstream-view /usr/local/bin/
+cargo build --release -p client -p viewer -p ui
+sudo install -m755 target/release/deskstream target/release/deskstream-view target/release/deskstream-ui /usr/local/bin/
+sudo install -Dm644 deploy/deskstream.desktop -t /usr/local/share/applications/                    # the window in the menu
+sudo install -Dm644 deploy/deskstream.svg -t /usr/local/share/icons/hicolor/scalable/apps/
 ```
 
 Where SDL 3.4 is missing, as on Ubuntu 24.04, add `--features viewer/bundled-sdl`, or leave out `-p viewer`.
@@ -90,10 +92,24 @@ Windows, compiled on Linux with MinGW-w64 and CMake:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
-cargo build --release -p client -p viewer --features client/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
+cargo build --release -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** on Linux with systemd, `join` and `share start` set it up, and `share stop` takes it back. On Windows, choose it in the installer, or use `deploy/windows-autostart.ps1` with the `.zip`.
+**Start sharing at login:** on Linux with systemd, `join` and `share start` set it up, and `share stop` takes it back. On Windows, choose it in the installer or in the window under **More**, or use `deploy/windows-autostart.ps1` with the `.zip`.
+
+## The window
+
+`deskstream-ui`, or **Deskstream** in the menu of programs, does what the `deskstream` command does, on the computer that is shared. Close it whenever you like: sharing goes on without it.
+
+- **Sharing**: start and stop, and see who is watching.
+- **Browsers**: pair with a code or a link, remove browsers, set the PIN, and links for guests.
+- **Servers**: join, leave, and whether [logging in is enough](#login-instead-of-pairing).
+- **Settings**: everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
+- **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), and what sharing had to say when something is wrong.
+
+An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed; under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
+
+Only `password` and `enroll`, which are for setting up a server, need a terminal.
 
 ## Without a browser
 
@@ -371,7 +387,8 @@ After a release, the two AUR packages in `deploy/aur` are built from it and upda
 crates/wire      packets, error correction, encryption, messages
 crates/media     capture, encoding, sound, input; linux.c is the PipeWire and FFmpeg part, kms.c the login screen
 crates/net       connections to the relay, for the two below
-crates/client    deskstream
+crates/client    deskstream, as a library for the window too
+crates/ui        deskstream-ui: the window and the icon beside the clock
 crates/viewer    deskstream-view; decode.c is the FFmpeg part, decode_windows.rs the one for Windows
 crates/server    deskstream-server
 web/             the viewer: plain JavaScript, no build step, compiled into the relay

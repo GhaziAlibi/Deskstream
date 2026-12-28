@@ -2,7 +2,7 @@
 //! is there yet to share their desktop. It is a machine of its own, with its own key and browsers, as
 //! it runs as root and must not depend on what a user can write.
 
-use crate::{config, join, pin, share};
+use crate::{config, join, pair, pin, share};
 use anyhow::{Context, Result, bail};
 use std::{
     os::unix::{fs::{MetadataExt, PermissionsExt}, process::CommandExt},
@@ -10,6 +10,8 @@ use std::{
     process::Command,
 };
 
+/// Said before it asks for one.
+pub const NEEDS_PIN: &str = "Whoever sees the login screen can try passwords, so it needs a PIN of its own.";
 const DIR: &str = "/etc/deskstream/login";
 const UNIT: &str = "/etc/systemd/system/deskstream-login.service";
 const NAME: &str = "deskstream-login";
@@ -72,11 +74,11 @@ pub async fn on(address: Option<&str>) -> Result<()> {
         bail!("say on which server to show it: deskstream login-screen on SERVER");
     }
     if pin::stored(Path::new(DIR)).is_none() {
-        println!("Whoever sees the login screen can try passwords, so it needs a PIN of its own.");
+        println!("{NEEDS_PIN}");
         pin::set(Path::new(DIR), &pin::prompt("New PIN, at least 6 characters")?)?;
     }
     let joined = match address {
-        Some(a) => Some(join::enter(&path, a, join::name_with("-login")).await?),
+        Some(a) => Some(join::enter(&path, a, join::name_with("-login"), &mut join::ask_in_terminal).await?),
         None => None,
     };
 
@@ -110,12 +112,12 @@ pub fn pair() -> Result<()> {
         bail!("the login screen is not shared; to change that: deskstream login-screen on SERVER");
     }
     let cfg = config::load(&config_file())?;
-    crate::pair(&cfg, cfg.servers())
+    pair::run(&cfg, cfg.servers())
 }
 
 pub fn off() -> Result<()> {
     become_root()?;
-    if !Path::new(UNIT).exists() {
+    if !is_on() {
         println!("The login screen is not shared.");
         return Ok(());
     }
@@ -129,6 +131,11 @@ pub fn off() -> Result<()> {
     }
     println!("Stopped. Its key, PIN and browsers stay in {DIR}.");
     Ok(())
+}
+
+/// Whether it is shared. Anyone may know.
+pub fn is_on() -> bool {
+    Path::new(UNIT).exists()
 }
 
 /// The service itself.

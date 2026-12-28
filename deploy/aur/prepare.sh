@@ -15,6 +15,7 @@ for name in deskstream deskstream-bin; do
   pacman -Qq deskstream > /dev/null 2>&1 && sudo pacman -R --noconfirm deskstream
   sudo pacman -U --noconfirm "$name-$version-1-x86_64.pkg.tar.zst"
   /usr/bin/deskstream help > /dev/null
+  /usr/bin/deskstream-ui help > /dev/null
   makepkg --printsrcinfo > .SRCINFO
   cp PKGBUILD .SRCINFO "$out/$name/"
 done

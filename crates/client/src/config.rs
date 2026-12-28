@@ -149,7 +149,7 @@ impl Server {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Share {
     pub enabled: bool,
@@ -215,6 +215,12 @@ pub fn load(path: &Path) -> Result<Config> {
         .with_context(|| format!("cannot read {}; run `deskstream join SERVER` first", path.display()))?;
     let mut c: Config = toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
     c.dir = std::path::absolute(path)?.parent().context("bad config path")?.into();
+    check(&c, path)?;
+    Ok(c)
+}
+
+/// What the types do not say about a config.
+fn check(c: &Config, path: &Path) -> Result<()> {
     let s = &c.share;
     if !(1..=480).contains(&s.fps) || s.max_mbps == 0 || s.codecs.is_empty() || !(0.1..=1.0).contains(&s.min_scale) {
         bail!("{}: fps must be 1-480, max_mbps above 0, min_scale 0.1-1, codecs not empty", path.display());
@@ -224,7 +230,7 @@ pub fn load(path: &Path) -> Result<Config> {
     if let Some((_, s)) = all.iter().enumerate().find(|(i, s)| all[..*i].iter().any(|o| o.is(&s.url))) {
         bail!("{}: {} is there twice", path.display(), s.url);
     }
-    Ok(c)
+    Ok(())
 }
 
 pub fn lock_file(dir: &Path) -> PathBuf {
@@ -240,6 +246,22 @@ pub fn lock(dir: &Path) -> Result<Option<std::fs::File>> {
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("cannot lock {}", path.display())),
+    }
+}
+
+/// Whether a program holds that, so whether this screen is shared. Asking never gets in the way of
+/// another command that asks the same.
+pub fn shared(dir: &Path) -> Result<bool> {
+    let path = lock_file(dir);
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    match f.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("cannot lock {}", path.display())),
     }
 }
@@ -385,6 +407,91 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
         }
     }
     lines.join("\n") + "\n"
+}
+
+/// Runs `$what` for every setting of `[share]`.
+macro_rules! settings {
+    ($what:ident) => {
+        $what!(enabled allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy)
+    };
+}
+
+/// A setting as it is written in the config.
+trait Written {
+    fn written(&self) -> String;
+}
+
+impl Written for bool {
+    fn written(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Written for u32 {
+    fn written(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Written for f32 {
+    fn written(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+impl Written for String {
+    fn written(&self) -> String {
+        toml::Value::from(self.as_str()).to_string()
+    }
+}
+
+impl Written for Vec<Codec> {
+    fn written(&self) -> String {
+        let all: Vec<String> = self.iter().map(|c| format!("{:?}", format!("{c:?}").to_lowercase())).collect();
+        format!("[{}]", all.join(", "))
+    }
+}
+
+impl Share {
+    /// What to write to turn `self` into `new`.
+    pub fn changes(&self, new: &Share) -> Vec<(&'static str, String)> {
+        let mut out = vec![];
+        macro_rules! each {
+            ($($f:ident)*) => { $(if self.$f != new.$f { out.push((stringify!($f), new.$f.written())); })* };
+        }
+        settings!(each);
+        out
+    }
+
+    /// `self` was read from the file, and is `now` something else there. Brings that into `edited`,
+    /// except where somebody is editing.
+    pub fn follow(&self, now: &Share, edited: &mut Share) {
+        macro_rules! each {
+            ($($f:ident)*) => { $(if self.$f == edited.$f { edited.$f = now.$f.clone(); })* };
+        }
+        settings!(each);
+    }
+}
+
+/// Writes settings of `[share]` to the config, and nothing if anything else would change with them or
+/// the result were not a config.
+pub fn save_share(path: &Path, values: &[(&str, String)]) -> Result<()> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let new = set_share(&text, values);
+    let by_hand = || {
+        let l: Vec<String> = values.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        format!("cannot edit {}; write this under [share] there by hand:\n\n{}", path.display(), l.join("\n"))
+    };
+    let mut want: toml::Table = toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
+    let share = want.entry("share").or_insert_with(|| toml::Table::new().into()).as_table_mut().with_context(by_hand)?;
+    let own: toml::Table = toml::from_str(&values.iter().map(|(k, v)| format!("{k} = {v}\n")).collect::<String>())?;
+    share.extend(own);
+    // The file may be written in a way this does not understand.
+    if toml::from_str::<toml::Table>(&new).ok().as_ref() != Some(&want) {
+        bail!(by_hand());
+    }
+    check(&toml::from_str(&new).with_context(by_hand)?, path)?;
+    std::fs::write(path, new).with_context(|| format!("cannot write {}", path.display()))
 }
 
 impl Config {
@@ -586,11 +693,75 @@ mod tests {
     #[test]
     fn only_one_shares() {
         let dir = folder();
+        assert!(!shared(&dir).unwrap() && !lock_file(&dir).exists());
         let first = lock(&dir).unwrap();
-        assert!(first.is_some() && lock(&dir).unwrap().is_none());
+        assert!(first.is_some() && lock(&dir).unwrap().is_none() && shared(&dir).unwrap());
         drop(first);
+        assert!(!shared(&dir).unwrap());
         assert!(lock(&dir).unwrap().is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_are_saved_and_nothing_else_changes() {
+        let dir = folder();
+        let path = dir.join("client.toml");
+        let text = add_server(&template("https://a.example", Some("k")).replace("fps = 120", "fps = 90   # mine"), "https://b.example", None);
+        std::fs::write(&path, &text).unwrap();
+        let old = load(&path).unwrap().share;
+        assert!(old.changes(&old).is_empty());
+        let new = Share {
+            enabled: true,
+            clipboard: true,
+            fps: 75,
+            min_scale: 0.7,
+            codecs: vec![Codec::Av1, Codec::H264],
+            microphone_device: r#"a "b" \c"#.into(),
+            gpu: "/dev/dri/renderD129".into(),
+            ..old.clone()
+        };
+        save_share(&path, &old.changes(&new)).unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(cfg.share == new && cfg.servers().len() == 2 && cfg.server_key.as_deref() == Some("k"));
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.contains("fps = 75  # mine") && now.contains("# copy text between this machine and viewers"));
+        assert_eq!(now.lines().count(), text.lines().count() + 1, "gpu was not there");
+        save_share(&path, &new.changes(&old)).unwrap();
+        assert!(load(&path).unwrap().share == old);
+
+        // Every setting can be written.
+        let all = Share::default().changes(&Share {
+            enabled: true, allow_input: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
+            display: "1".into(), resolution: "720p".into(), fps: 30, max_mbps: 5, min_scale: 1.0, codecs: vec![Codec::H264],
+            encoder: "vaapi".into(), gpu: "x".into(), zero_copy: true,
+        });
+        assert_eq!(all.len(), 16);
+        save_share(&path, &all).unwrap();
+        assert_eq!(load(&path).unwrap().share.min_scale, 1.0);
+
+        // Not written the way this expects, or not allowed: left alone.
+        let fps = |n: &str| [("fps", n.to_string())];
+        for (text, values) in [
+            ("server = \"https://a.example\"\nshare = { fps = 60 }\n", fps("50").to_vec()),
+            ("server = \"https://a.example\"\n[share]\ncodecs = [\n  \"h264\",\n]\n", vec![("codecs", "[\"hevc\"]".to_string())]),
+            ("server = \"https://a.example\"\n[share]\nfps = 60\n", fps("0").to_vec()),
+            ("server = \"https://a.example\"\n[share]\nfps = 60\n", vec![("resolution", "\"big\"".to_string())]),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(save_share(&path, &values).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_the_file_leaves_what_is_being_edited() {
+        let read = Share::default();
+        let mut edited = Share { fps: 60, ..read.clone() };
+        let now = Share { fps: 30, clipboard: true, ..read.clone() };
+        read.follow(&now, &mut edited);
+        assert!(edited == Share { fps: 60, clipboard: true, ..Share::default() });
+        assert_eq!(now.changes(&edited), [("fps", "60".to_string())]);
     }
 
     #[test]

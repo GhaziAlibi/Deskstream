@@ -21,13 +21,14 @@ Set-Content "$env:APPDATA\deskstream\client.toml" 'server = "https://a.example"'
 Check 'installs without questions' ((Install) -eq 0)
 Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join SERVER')
 Check 'the viewer runs' ((& "$dir\deskstream-view.exe" --help | Out-String) -match 'pairing link')
+Check 'the window is there and starts' ((Start-Process "$dir\deskstream-ui.exe" 'version' -Wait -PassThru).ExitCode -eq 0)
 Check 'PATH has the folder at the end, and the rest unchanged' ((UserPath) -ceq "$before;$dir")
 Check 'PATH still expands variables' ($environment.GetValueKind('Path') -eq 'ExpandString')
 $mine = $env:PATH
 $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 Check 'a new terminal finds the command' ((where.exe deskstream) -contains "$dir\deskstream.exe")
 $env:PATH = $mine
-Check 'is in the Start menu' (Test-Path $link)
+Check 'the Start menu opens the window' ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq "$dir\deskstream-ui.exe")
 Check 'is in the list of apps' ((Get-ItemProperty $uninstall).DisplayName -eq 'Deskstream')
 Check 'does not start at login unless asked to' (-not (Get-ItemProperty $run -ErrorAction Ignore).Deskstream)
 
@@ -37,13 +38,15 @@ Check 'PATH has the folder once' ((UserPath) -ceq "$before;$dir")
 $inUse = [IO.File]::Open("$dir\deskstream.exe", 'Open', 'Read', 'Read')
 Check 'stops when the program is in use' ((Install) -eq 2)
 $inUse.Close()
+Set-ItemProperty $run DeskstreamTray 'as the window sets it'
 
 Set-Content "$dir\mine.txt" 'not from the installer'
 Start-Process "$dir\uninstall.exe" '/S' -Wait
 # The uninstaller goes on from a copy of itself.
 for ($i = 0; $i -lt 60 -and (Test-Path $uninstall); $i++) { Start-Sleep -Milliseconds 500 }
 Start-Sleep 1
-Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
+Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
+Check 'nothing starts at login any more' (-not (Get-ItemProperty $run -ErrorAction Ignore).DeskstreamTray)
 Check 'PATH is as before' ((UserPath) -ceq $before)
 Check 'leaves files of others alone' (Test-Path "$dir\mine.txt")
 Check 'keeps the settings' (Test-Path "$env:APPDATA\deskstream\client.toml")

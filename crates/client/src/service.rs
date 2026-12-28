@@ -6,7 +6,7 @@
 //! The service itself runs apart from every screen. It starts a worker, with its own rights, in the
 //! session that the display shows, and a new one when another user's session is shown.
 
-use crate::{config, join, pin, share};
+use crate::{config, join, pair, pin, share};
 use anyhow::{Context, Result, bail};
 use std::{
     ffi::c_void,
@@ -187,7 +187,7 @@ pub async fn on(address: Option<&str>) -> Result<()> {
         pin::set(&dir, &pin::prompt("New PIN, at least 6 characters")?)?;
     }
     let joined = match address {
-        Some(a) => Some(join::enter(&path, a, join::name_with("-service")).await?),
+        Some(a) => Some(join::enter(&path, a, join::name_with("-service"), &mut join::ask_in_terminal).await?),
         None => None,
     };
 
@@ -225,7 +225,7 @@ pub fn pair() -> Result<()> {
         bail!("there is no service yet; to change that: deskstream service on SERVER");
     }
     let cfg = config::load(&path)?;
-    crate::pair(&cfg, cfg.servers())
+    pair::run(&cfg, cfg.servers())
 }
 
 pub fn off() -> Result<()> {

@@ -264,9 +264,7 @@ pub async fn run(cfg: Config, path: &Path, apply: bool) -> Result<()> {
     println!("What the viewing device can receive is tested in its browser: \"Test this connection\" on the relay's page.");
 
     if apply {
-        let text = std::fs::read_to_string(path)?;
-        std::fs::write(path, config::set_share(&text, &values))?;
-        config::load(path)?;
+        config::save_share(path, &values)?;
         println!("\nSaved to {}. To use them: deskstream share start", path.display());
     } else {
         println!("\nTo save them: deskstream tune --apply");

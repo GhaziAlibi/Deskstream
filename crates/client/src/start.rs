@@ -1,10 +1,7 @@
 //! `deskstream share start` and `share stop`: sharing in the background, now and after every login.
 //! `join` ends with the first. Nothing here asks anything.
 
-use crate::{
-    config::{self, Config, Server},
-    USAGE,
-};
+use crate::config::{self, Config, Server};
 use anyhow::{Context, Result, bail};
 use std::{
     path::Path,
@@ -13,23 +10,23 @@ use std::{
 };
 
 /// Plain `deskstream`: how things are, and the few commands there are.
-pub fn overview(path: &Path) -> Result<()> {
+pub fn overview(path: &Path, usage: &str) -> Result<()> {
     if path.exists() {
         let cfg = config::load(path)?;
-        if config::lock(&cfg.dir)?.is_some() {
-            println!("This screen is not being shared.\n");
-        } else {
+        if config::shared(&cfg.dir)? {
             println!("{}\n", status(&cfg));
+        } else {
+            println!("This screen is not being shared.\n");
         }
     }
-    println!("{USAGE}");
+    println!("{usage}");
     Ok(())
 }
 
 /// `deskstream list`: the servers, with the numbers that other commands take.
 pub fn list(path: &Path) -> Result<()> {
     let cfg = config::load(path)?;
-    let shared = config::lock(&cfg.dir)?.is_none();
+    let shared = config::shared(&cfg.dir)?;
     for (i, s) in cfg.servers().iter().enumerate() {
         let how = match s.state() {
             _ if !shared => "not sharing",
@@ -51,8 +48,8 @@ pub fn agree(path: &Path, url: &str, login_opens: bool) -> Result<bool> {
 }
 
 /// Shares in the background with the config as it is now, and takes over from a copy that is out of
-/// date. `said` is shown in place of the usual words.
-pub async fn start(path: &Path, said: Option<String>) -> Result<()> {
+/// date.
+pub async fn begin(path: &Path) -> Result<Config> {
     if !path.exists() {
         bail!("this computer is on no server yet. Run: deskstream join SERVER");
     }
@@ -60,7 +57,7 @@ pub async fn start(path: &Path, said: Option<String>) -> Result<()> {
     if !cfg.share.enabled {
         bail!("sharing is off; set enabled = true under [share] in {}", path.display());
     }
-    if config::lock(&cfg.dir)?.is_some() || out_of_date(path, &cfg) {
+    if !config::shared(&cfg.dir)? || out_of_date(path, &cfg) {
         stop(&cfg.dir).await?;
         cfg.servers().iter().for_each(Server::forget_state);
         let log = if service::possible(path) {
@@ -76,20 +73,44 @@ pub async fn start(path: &Path, said: Option<String>) -> Result<()> {
         }
         // Capturing the screen may fail just after the server was reached.
         tokio::time::sleep(Duration::from_millis(700)).await;
-        if config::lock(&cfg.dir)?.is_some() {
+        if !config::shared(&cfg.dir)? {
             bail!("sharing began and ended again. To see why: {log}");
         }
     }
+    Ok(cfg)
+}
+
+/// `deskstream share start`. `said` is shown in place of the usual words.
+pub async fn start(path: &Path, said: Option<String>) -> Result<()> {
+    let cfg = begin(path).await?;
     println!("{}", said.unwrap_or_else(|| status(&cfg)));
     println!("\nTo stop: deskstream share stop");
     Ok(())
 }
 
+fn log_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("share.log")
+}
+
+/// The last things that the program that shares had to say.
+pub fn log(path: &Path) -> Result<String> {
+    if service::possible(path) {
+        return service::log();
+    }
+    let file = log_file(&config::load(path)?.dir);
+    let text = std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    Ok(lines[lines.len().saturating_sub(LOG_LINES)..].join("\n"))
+}
+
+const LOG_LINES: usize = 60;
+
 /// Where there is no service for it. Returns where it writes what it has to say.
 fn background(path: &Path, cfg: &Config) -> Result<std::path::PathBuf> {
-    let log = cfg.dir.join("share.log");
+    let log = log_file(&cfg.dir);
     let out = std::fs::File::create(&log).with_context(|| format!("cannot write {}", log.display()))?;
-    let mut c = Command::new(std::env::current_exe()?);
+    let mut c = Command::new(crate::command()?);
     c.arg("--config").arg(std::path::absolute(path)?).arg("share");
     c.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     // So that closing this window, or Ctrl+C in it, does not end it.
@@ -140,7 +161,8 @@ fn holder(dir: &Path) -> Option<i32> {
         // 1: FLOCK  ADVISORY  WRITE 1234 00:2b:5678 0 EOF
         let f: Vec<&str> = l.split_whitespace().collect();
         let pid: i32 = f.get(4)?.parse().ok().filter(|p| *p > 1)?;
-        if f.get(5)?.rsplit(':').next()? != inode {
+        // Others may be looking whether it runs, see `config::shared`.
+        if f.get(3) != Some(&"WRITE") || f.get(5)?.rsplit(':').next()? != inode {
             return None;
         }
         // The same number may stand for a file on another disk.
@@ -156,7 +178,7 @@ fn holder(_: &Path) -> Option<i32> {
 
 /// Ends the copy that shares, and waits until it has. `false`: there was none.
 pub async fn stop(dir: &Path) -> Result<bool> {
-    if config::lock(dir)?.is_some() {
+    if !config::shared(dir)? {
         return Ok(false);
     }
     #[cfg(target_os = "linux")]
@@ -167,7 +189,7 @@ pub async fn stop(dir: &Path) -> Result<bool> {
     #[cfg(not(target_os = "linux"))]
     config::write_private(&stop_file(dir), b"")?;
     let until = Instant::now() + Duration::from_secs(6);
-    while config::lock(dir)?.is_none() {
+    while config::shared(dir)? {
         if Instant::now() > until {
             let which = holder(dir).map(|p| format!(" (process {p})")).unwrap_or_default();
             bail!("this screen is already being shared by another `deskstream`{which}, which does not stop; close it first");
@@ -197,21 +219,26 @@ pub async fn asked_to_stop(_dir: &Path) {
     std::future::pending::<()>().await
 }
 
-/// `deskstream share stop`
-pub async fn end(path: &Path) -> Result<()> {
+/// Ends sharing, now and after every login. `false`: there was none.
+pub async fn halt(path: &Path) -> Result<bool> {
     if !path.exists() {
         bail!("this computer is on no server yet. Run: deskstream join SERVER");
     }
     let cfg = config::load(path)?;
     let service = service::stop(path)?;
     let other = stop(&cfg.dir).await?;
-    println!("{}", if service || other { "Stopped." } else { "This screen is not being shared." });
+    Ok(service || other)
+}
+
+/// `deskstream share stop`
+pub async fn end(path: &Path) -> Result<()> {
+    println!("{}", if halt(path).await? { "Stopped." } else { "This screen is not being shared." });
     Ok(())
 }
 
 /// Applies a change of the config, if this screen is being shared.
 pub async fn refresh(path: &Path) -> Result<()> {
-    if config::lock(&config::load(path)?.dir)?.is_none() {
+    if config::shared(&config::load(path)?.dir)? {
         start(path, None).await?;
     }
     Ok(())
@@ -251,7 +278,7 @@ mod service {
             // Not installed by a package.
             let base = config::default_path().parent().and_then(Path::parent).context("no config folder")?.join("systemd/user");
             std::fs::create_dir_all(&base)?;
-            let me = std::env::current_exe()?;
+            let me = crate::command()?;
             let me = me.to_str().context("the path of this program is not plain text")?;
             let quoted = format!("\"{}\"", me.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"));
             let unit = include_str!("../../../deploy/deskstream.service").replace("/usr/local/bin/deskstream", &quoted);
@@ -260,6 +287,12 @@ mod service {
         }
         must(&["enable", UNIT])?;
         must(&["restart", UNIT])
+    }
+
+    pub fn log() -> Result<String> {
+        let lines = LOG_LINES.to_string();
+        let o = Command::new("journalctl").args(["--user", "-u", UNIT, "-o", "cat", "--no-pager", "-n", &lines]).stdin(Stdio::null()).output();
+        Ok(String::from_utf8_lossy(&o.context("cannot run journalctl")?.stdout).into_owned())
     }
 
     /// `false`: it was not in use.
@@ -282,6 +315,9 @@ mod service {
     }
     pub fn start() -> Result<()> {
         Ok(())
+    }
+    pub fn log() -> Result<String> {
+        Ok(String::new())
     }
     pub fn stop(_: &Path) -> Result<bool> {
         Ok(false)

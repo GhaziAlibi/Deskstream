@@ -1,6 +1,6 @@
 //! The sharing side: media thread, sender thread, and one task per viewer.
 
-use crate::{clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, pin, rate, rate::Rate, trust::{Role, Trust}};
+use crate::{watching::{self, Watcher}, clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, pin, rate, rate::Rate, trust::{Role, Trust}};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use media::{EncoderConfig, Pipe};
@@ -48,6 +48,8 @@ struct ViewerState {
     role: Role,
     /// Not paired: let in for its login to the page of the relay.
     by_login: bool,
+    /// When it came, in seconds since 1970.
+    since: u64,
     heard: Instant,
 }
 
@@ -528,6 +530,13 @@ impl Shared {
             let _ = v.out.try_send(ToViewer::Key { epoch: k.epoch, key: wire::b64(&k.raw) });
         }
         self.idr.store(true, Relaxed);
+        watching::save(&self.cfg.dir, viewers.iter().map(|(id, v)| Watcher {
+            fingerprint: e2e::fingerprint(&v.key),
+            guest: v.guest(),
+            by_login: v.by_login,
+            since: v.since,
+            page: self.links[link_of(*id)].server.page(),
+        }).collect());
     }
 
     /// Lowest rate and strongest FEC any owner needs, as everyone gets the same stream. Guests
@@ -976,6 +985,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // When it was written shows whether the config has changed since.
     std::io::Write::write_all(&mut only, std::process::id().to_string().as_bytes())?;
     cfg.servers().iter().for_each(Server::forget_state);
+    watching::save(&cfg.dir, vec![]);
     let ids = cfg.servers().iter().map(|s| Ok(Arc::new(s.identity(false)?))).collect::<Result<Vec<_>>>()?;
     let (input_tx, mut input_rx) = mpsc::channel(1024);
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
@@ -1439,6 +1449,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         max_mbps: None,
         role,
         by_login,
+        since: crate::trust::now(),
         heard: Instant::now(),
     });
     if let Err(why) = admitted {
@@ -1703,6 +1714,7 @@ mod tests {
             max_mbps: None,
             role,
             by_login: false,
+            since: n as u64,
             heard: Instant::now(),
         };
         (v, rx)
@@ -1788,6 +1800,26 @@ mod tests {
         assert!(sh.viewers.lock().unwrap().is_empty());
         assert_eq!(*sh.links[1].stale.lock().unwrap(), [[4; 32]]);
         assert!(sh.links[0].stale.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn who_watches_is_noted() {
+        let (sh, dir) = shared();
+        let seen = || watching::load(&dir).into_iter().map(|w| (w.fingerprint, w.guest, w.page)).collect::<Vec<_>>();
+        assert!(seen().is_empty());
+        let fp = |n| e2e::fingerprint(&[n; 32]);
+        sh.trust.add(&[2; 32], Role::Owner).unwrap();
+        sh.admit(id_of(1, 7), someone(2, Role::Owner, BOTH).0).unwrap();
+        sh.start_sharing(&sh.viewers.lock().unwrap(), id_of(1, 7));
+        sh.trust.add(&[1; 32], Role::Guest).unwrap();
+        sh.admit(id_of(1, 8), someone(1, Role::Guest, BOTH).0).unwrap();
+        let page = sh.links[1].server.page();
+        assert_eq!(seen(), [(fp(1), true, page.clone()), (fp(2), false, page.clone())], "the oldest first");
+        sh.leave(id_of(1, 8));
+        assert_eq!(seen(), [(fp(2), false, page)]);
+        sh.leave(id_of(1, 7));
+        assert!(seen().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

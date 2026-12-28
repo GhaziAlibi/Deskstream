@@ -1,6 +1,6 @@
 //! `deskstream join SERVER`: everything from nothing to sharing, in one command.
 
-use crate::{config, config::Server, start, trust::Trust};
+use crate::{config, config::Server, pair, start, trust::Trust};
 use anyhow::{Context, Result, bail};
 use std::{io::Write, path::Path, process::Stdio};
 use wire::msg::AuthResult;
@@ -29,16 +29,25 @@ pub struct Joined {
     pub login_opens: bool,
 }
 
+/// A server wants a code from a computer that is new to it.
+pub struct Ask {
+    /// Gives one to whoever logs in there.
+    pub page: String,
+    /// Whether browsers will warn about the certificate there.
+    pub own: bool,
+    /// What was wrong with the code before.
+    pub wrong: Option<String>,
+}
+
 /// Opens the page that gives a code to whoever logs in there.
-fn send_for_code(page: &str, own: bool) {
-    let url = format!("{page}/?join");
+fn send_for_code(url: &str, own: bool) {
     println!("This computer is new there. Log in on this page, on any device, to get a code:\n\n  {url}\n");
     if own {
         println!("The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n");
     }
     if may_open_browser() {
         // What a browser prints would end up in the question. Without one, the address above does.
-        let _ = crate::browser(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let _ = crate::browser(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
 }
 
@@ -52,9 +61,16 @@ fn may_open_browser() -> bool {
         && ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
 }
 
-fn ask_code() -> Result<String> {
+/// What it says when it waits for the code.
+pub const CODE: &str = "Code: ";
+
+pub fn ask_in_terminal(a: Ask) -> Result<String> {
+    match a.wrong {
+        None => send_for_code(&a.page, a.own),
+        Some(why) => println!("{why}"),
+    }
     loop {
-        print!("Code: ");
+        print!("{CODE}");
         std::io::stdout().flush()?;
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line)? == 0 {
@@ -67,7 +83,7 @@ fn ask_code() -> Result<String> {
 }
 
 /// Puts this computer on a server and into the config, as `name` if that is free there.
-pub async fn enter(path: &Path, address: &str, name: String) -> Result<Joined> {
+pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut(Ask) -> Result<String>) -> Result<Joined> {
     let (server, own) = net::parse(address)?;
     let path = &std::path::absolute(path)?;
     let dir = path.parent().context("bad config path")?;
@@ -98,12 +114,8 @@ pub async fn enter(path: &Path, address: &str, name: String) -> Result<Joined> {
         if !r.login {
             bail!("the relay refused: {why}");
         }
-        if code.is_none() {
-            send_for_code(r.url.as_deref().filter(|u| u.starts_with("https://")).unwrap_or(&server), own);
-        } else {
-            println!("{why}");
-        }
-        code = Some(ask_code()?);
+        let page = r.url.as_deref().filter(|u| u.starts_with("https://")).unwrap_or(&server);
+        code = Some(ask(Ask { page: format!("{page}/?join"), own, wrong: code.is_some().then(|| why.into()) })?);
         c = net::connect(&server, pin.as_deref(), 10).await?;
     };
     let name = r.name.context("the server sent no name")?;
@@ -154,7 +166,7 @@ pub fn tell(cfg: &config::Config, joined: Option<Joined>, command: &str) -> Resu
         Some(j) if j.login_opens => println!("Open {}, log in, and choose {}.", j.place.page(), j.name),
         Some(j) if j.new || t.all().is_empty() => {
             let (code, secret) = t.offer()?;
-            println!("{}\nThe code and the link work once, for 5 minutes.", crate::pair_text(&[j.place], &code, &secret)?);
+            println!("{}\nThe code and the link work once, for 5 minutes.", pair::text(&[j.place], &code, &secret)?);
         }
         Some(j) => println!("To watch, open {} in a browser you paired with {} before.", j.place.page(), j.name),
         None => {}
@@ -165,7 +177,7 @@ pub fn tell(cfg: &config::Config, joined: Option<Joined>, command: &str) -> Resu
 
 pub async fn run(path: &Path, address: &str) -> Result<()> {
     let path = &std::path::absolute(path)?;
-    let Joined { name, place, own, new, login_opens } = enter(path, address, hostname()).await?;
+    let Joined { name, place, own, new, login_opens } = enter(path, address, hostname(), &mut ask_in_terminal).await?;
     let cfg = config::load(path)?;
 
     let can = if cfg.share.allow_input { "see and use" } else { "see" };
@@ -180,7 +192,7 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
         said += &format!("\nOpen {} and log in. Whoever has that login can {can} this computer.\n", place.page());
     } else if new || trust.all().is_empty() {
         let (code, secret) = trust.offer()?;
-        said += &format!("\n{}\nThe code and the link work once, for 5 minutes.\n", crate::pair_text(&[place.clone()], &code, &secret)?);
+        said += &format!("\n{}\nThe code and the link work once, for 5 minutes.\n", pair::text(&[place.clone()], &code, &secret)?);
     } else {
         said += &format!("\nTo watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
     }

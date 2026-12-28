@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: cargo test --release --locked ${{ matrix.features }}
-      - run: cargo build --release --locked -p client -p viewer ${{ matrix.features }}
+      - run: cargo build --release --locked -p client -p viewer -p ui ${{ matrix.features }}
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
       - name: Pack
         env:
@@ -72,8 +72,9 @@ jobs:
         run: |
           ./target/release/deskstream help
           ./target/release/deskstream-view --help
+          ./target/release/deskstream-ui help
           mkdir -p "out/$NAME"
-          cp target/release/deskstream target/release/deskstream-view deploy/deskstream.service LICENSE "out/$NAME/"
+          cp target/release/deskstream target/release/deskstream-view target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
           tar -czf "out/$NAME.tar.gz" -C out "$NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -94,14 +95,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake zip nsis gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
-      - run: cargo build --release --locked -p client -p viewer --features client/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
+      - run: cargo build --release --locked -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
       - name: Pack
         run: |
           mkdir -p out/deskstream-windows-x86_64
-          cp target/x86_64-pc-windows-gnu/release/deskstream.exe target/x86_64-pc-windows-gnu/release/deskstream-view.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
+          cp target/x86_64-pc-windows-gnu/release/deskstream{,-view,-ui}.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
           (cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64)
-          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows

@@ -1,23 +1,11 @@
 //! Shares this machine's screen, and manages which browsers may open it.
 
-mod bench;
-mod clipboard;
-mod files;
-mod config;
-mod join;
 #[cfg(target_os = "linux")]
-mod login_screen;
-mod pin;
-mod rate;
+use client::login_screen;
 #[cfg(windows)]
-mod service;
-mod share;
-mod start;
-mod trust;
-mod tune;
-
+use client::service;
+use client::{VERSION, bench, config, join, open_browser, pair, pin, share, start, trust, tune};
 use anyhow::{Context, Result, bail};
-use std::time::Duration;
 use wire::msg::AuthResult;
 
 const USAGE: &str = "\
@@ -55,12 +43,6 @@ More commands, all with [--config FILE]:
                       register with a code instead of `join`
   version             print the version";
 
-/// Set for releases, whose number comes from the tag.
-const VERSION: &str = match option_env!("DESKSTREAM_VERSION") {
-    Some(v) => v,
-    None => "built from source",
-};
-
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut take = |flag: &str| -> Result<Option<String>> {
@@ -77,7 +59,7 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let rt = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
     match args[..] {
-        [] => start::overview(&path),
+        [] => start::overview(&path, USAGE),
         ["share", "start"] => rt()?.block_on(start::start(&path, None)),
         ["share", "stop"] | ["stop"] => rt()?.block_on(start::end(&path)),
         ["version" | "--version" | "-V" | "-v"] => {
@@ -121,17 +103,12 @@ fn main() -> Result<()> {
         ["service", "work", keys] => rt()?.block_on(service::work(keys)),
         ["pair"] => {
             let cfg = config::load(&path)?;
-            let mut at = cfg.servers();
-            // An IP address is of no use to those who have a better one.
-            if at.iter().any(|s| s.name().is_some() && s.named()) {
-                at.retain(config::Server::named);
-            }
-            pair(&cfg, at)
+            pair::run(&cfg, pair::places(&cfg))
         }
         ["pair", address] => {
             let cfg = config::load(&path)?;
             let at = known(&cfg, address)?;
-            pair(&cfg, vec![at])
+            pair::run(&cfg, vec![at])
         }
         ["viewers"] => {
             let cfg = config::load(&path)?;
@@ -167,14 +144,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["invite"] => {
-            let cfg = config::load(&path)?;
-            let t = trust::Trust::new(&cfg.dir);
-            if !t.sharing() {
-                bail!("sharing with guests is off; open this machine in a paired browser and click Share");
-            }
-            // Guests come the way the owner did.
-            let at = t.sharing_at().and_then(|u| cfg.find(&u)).unwrap_or_else(|| cfg.servers().remove(0));
-            println!("{}\n\nIt lets one guest watch, and works for 5 minutes.", link(&at, &t.invite()?)?);
+            println!("{}\n\nIt lets one guest watch, and works for 5 minutes.", pair::invite(&config::load(&path)?)?);
             Ok(())
         }
         ["kick", fp] => {
@@ -246,60 +216,5 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
     } else {
         println!("Enrolled as {name}. Review {} and then run: deskstream share start", path.display());
     }
-    Ok(())
-}
-
-fn link(at: &config::Server, secret: &[u8]) -> Result<String> {
-    let name = at.name().with_context(|| format!("this machine was not connected to {} yet", at.url))?;
-    let key = wire::b64(&at.identity(false)?.public());
-    Ok(format!("{}/#pair={name}.{key}.{}", at.page(), wire::b64(secret)))
-}
-
-/// How to pair one browser with this machine: by typing a code, or with a link.
-pub fn pair_text(at: &[config::Server], code: &str, secret: &[u8]) -> Result<String> {
-    let pages: Vec<String> = at.iter().map(config::Server::page).collect();
-    let links = at.iter().map(|s| link(s, secret)).collect::<Result<Vec<_>>>()?;
-    let these = if links.len() == 1 { "this link" } else { "one of these links" };
-    Ok(format!(
-        "On the device to watch from, open  {}  and type this code:\n\n  {code}\n\nOr open {these}:\n\n  {}\n",
-        pages.join("  or  "), links.join("\n  ")
-    ))
-}
-
-fn pair(cfg: &config::Config, at: Vec<config::Server>) -> Result<()> {
-    let at: Vec<_> = at.into_iter().filter(|s| s.name().is_some()).collect();
-    if at.is_empty() {
-        bail!("run `deskstream share start` once before pairing, so that this machine knows its name");
-    }
-    let t = trust::Trust::new(&cfg.dir);
-    let (code, secret) = t.offer()?;
-    println!("{}", pair_text(&at, &code, &secret)?);
-    println!("They work once, for 5 minutes, while sharing runs. Anyone who has them can use them, so keep them private.");
-    let before = t.all().len();
-    for _ in 0..trust::OFFER_SECS {
-        std::thread::sleep(Duration::from_secs(1));
-        if !t.offered(&secret) {
-            if let Some(v) = t.all().last().filter(|_| t.all().len() > before) {
-                println!("Paired with {}.", wire::e2e::fingerprint(&v.key()));
-            }
-            return Ok(());
-        }
-    }
-    println!("The code has expired.");
-    Ok(())
-}
-
-fn browser(url: &str) -> std::process::Command {
-    #[cfg(windows)]
-    let (program, args) = ("rundll32", ["url.dll,FileProtocolHandler", url]);
-    #[cfg(not(windows))]
-    let (program, args) = ("xdg-open", [url]);
-    let mut c = std::process::Command::new(program);
-    c.args(args);
-    c
-}
-
-fn open_browser(url: &str) -> Result<()> {
-    browser(url).spawn().with_context(|| format!("cannot open a browser; go to {url}"))?;
     Ok(())
 }

@@ -1,0 +1,214 @@
+//! Runs a `deskstream` command that has more to say than yes or no, and shows what it says.
+
+use anyhow::{Context, Result};
+use client::{config, join, start};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default)]
+struct Output {
+    text: String,
+    /// How much of the text came before the last answer.
+    answered: usize,
+    /// How it ended.
+    end: Option<bool>,
+}
+
+pub struct Running {
+    pub title: &'static str,
+    out: Arc<Mutex<Output>>,
+    child: Arc<Mutex<Option<Child>>>,
+    stdin: Option<ChildStdin>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Question {
+    #[cfg_attr(windows, expect(dead_code, reason = "the service asks in a terminal"))]
+    Pin,
+    Code,
+}
+
+/// What the text ends with a question for.
+fn question(text: &str) -> Option<Question> {
+    #[cfg(target_os = "linux")]
+    if text.trim_end().ends_with(client::login_screen::NEEDS_PIN) {
+        return Some(Question::Pin);
+    }
+    text.ends_with(join::CODE).then_some(Question::Code)
+}
+
+impl Running {
+    pub fn text(&self) -> String {
+        self.out.lock().unwrap().text.clone()
+    }
+
+    /// `None` while it runs, and then whether it went well.
+    pub fn end(&self) -> Option<bool> {
+        self.out.lock().unwrap().end
+    }
+
+    pub fn asks(&self) -> Option<Question> {
+        let o = self.out.lock().unwrap();
+        if o.end.is_some() || self.stdin.is_none() { None } else { question(&o.text[o.answered..]) }
+    }
+
+    pub fn answer(&mut self, line: &str) {
+        if let Some(i) = &mut self.stdin {
+            let _ = writeln!(i, "{line}");
+        }
+        let mut o = self.out.lock().unwrap();
+        if !o.text.ends_with('\n') {
+            o.text.push('\n');
+        }
+        o.answered = o.text.len();
+    }
+
+    /// Without an answer to wait for, it ends by itself where it cannot be ended from here, as root.
+    pub fn cancel(&mut self) {
+        self.stdin = None;
+        if let Some(c) = &mut *self.child.lock().unwrap() {
+            let _ = c.kill();
+        }
+    }
+}
+
+/// `deskstream` with these arguments, without a console window of its own.
+pub fn deskstream(path: &Path, args: &[&str]) -> Result<Command> {
+    let mut c = Command::new(client::command()?);
+    c.arg("--config").arg(std::path::absolute(path)?).args(args);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    Ok(c)
+}
+
+/// The same as root, which the desktop asks a password for. It keeps a config of its own.
+#[cfg(target_os = "linux")]
+pub fn as_root(args: &[&str]) -> Result<Command> {
+    let mut c = Command::new("pkexec");
+    c.arg(client::command()?).args(args);
+    Ok(c)
+}
+
+/// `alone`: sharing pauses meanwhile, as both need the encoder and the line.
+pub fn run(title: &'static str, mut command: Command, alone: Option<PathBuf>, changed: impl Fn() + Send + 'static) -> Running {
+    let out = Arc::new(Mutex::new(Output::default()));
+    let child = Arc::new(Mutex::new(None));
+    let (stdin, mut theirs) = match std::io::pipe() {
+        Ok((r, w)) => (Some(w), Some(r)),
+        Err(_) => (None, None),
+    };
+    // A pipe that is there from the start takes answers before the command runs.
+    let stdin = stdin.map(|w| {
+        #[cfg(unix)]
+        return ChildStdin::from(std::os::fd::OwnedFd::from(w));
+        #[cfg(windows)]
+        return ChildStdin::from(std::os::windows::io::OwnedHandle::from(w));
+    });
+    let (o, c) = (out.clone(), child.clone());
+    std::thread::spawn(move || {
+        let say = |t: &str| {
+            o.lock().unwrap().text.push_str(t);
+            changed();
+        };
+        let mut go = || -> Result<bool> {
+            let (mut from, to) = std::io::pipe()?;
+            command.stdin(theirs.take().map_or_else(Stdio::null, Stdio::from)).stdout(to.try_clone()?).stderr(to);
+            let name = command.get_program().to_string_lossy().into_owned();
+            *c.lock().unwrap() = Some(command.spawn().with_context(|| format!("cannot start {name}"))?);
+            // Its ends of the pipes are ours too until this is gone.
+            command = Command::new("");
+            let (mut buf, mut rest) = ([0; 4096], vec![]);
+            loop {
+                let n = from.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                rest.extend_from_slice(&buf[..n]);
+                // A letter may arrive in two parts.
+                let whole = match std::str::from_utf8(&rest) {
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    _ => rest.len(),
+                };
+                say(&String::from_utf8_lossy(&rest.drain(..whole).collect::<Vec<_>>()));
+            }
+            let mut child = c.lock().unwrap().take().context("it is gone")?;
+            Ok(child.wait()?.success())
+        };
+        let done = match &alone {
+            None => go(),
+            Some(path) => paused(path, &say, &mut go),
+        };
+        if let Err(e) = &done {
+            say(&format!("{e:#}\n"));
+        }
+        o.lock().unwrap().end = Some(done.unwrap_or(false));
+        changed();
+    });
+    Running { title, out, child, stdin }
+}
+
+/// Runs `go` while this screen is not shared, and then goes on sharing if it was.
+fn paused(path: &Path, say: &dyn Fn(&str), go: &mut dyn FnMut() -> Result<bool>) -> Result<bool> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let was = rt.block_on(start::stop(&config::load(path)?.dir))?;
+    if was {
+        say("Sharing pauses for this.\n\n");
+    }
+    let r = go();
+    if was {
+        say("\nSharing again.\n");
+        rt.block_on(start::begin(path))?;
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions() {
+        assert_eq!(question("Log in\n\nCode: "), Some(Question::Code));
+        assert_eq!(question("Code: \nJoined"), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(question(&format!("{}\n", client::login_screen::NEEDS_PIN)), Some(Question::Pin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_asked_and_answered() {
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !f() {
+                assert!(std::time::Instant::now() < end, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            run("test", c, None, || {})
+        };
+        let mut r = sh("echo hé; printf 'Code: '; read a; echo \"got $a\" >&2; printf 'Code: '; read b; exit 3");
+        until("the first question", &|| r.asks() == Some(Question::Code));
+        r.answer("one");
+        assert!(r.asks().is_none() || r.text().contains("got one"));
+        until("the second question", &|| r.asks() == Some(Question::Code));
+        r.answer("two");
+        until("the end", &|| r.end().is_some());
+        assert_eq!((r.text().as_str(), r.end(), r.asks()), ("hé\nCode: \ngot one\nCode: \n", Some(false), None));
+
+        let mut r = sh("exec sleep 60");
+        until("its start", &|| r.child.lock().unwrap().is_some());
+        r.cancel();
+        until("the end", &|| r.end() == Some(false));
+
+        let r = run("test", Command::new("/nothing/here"), None, || {});
+        until("the end", &|| r.end() == Some(false));
+        assert!(r.text().contains("cannot start"));
+    }
+}
