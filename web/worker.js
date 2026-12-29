@@ -15,6 +15,8 @@ const problem = (e) => ({ error: String(e?.message ?? e), login: !!e?.login });
 const none = new Uint8Array(0);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let live = null, files = null;
+/** Whether the page has said that there is no direct connection. Once is enough. */
+let told = false;
 
 onmessage = async ({ data: m }) => {
   if (m.t === 'list') {
@@ -71,12 +73,12 @@ class Messages {
   writeJson = (v) => this.write(text(JSON.stringify(v)));
 }
 
-async function quic({ origin, certHash }) {
+async function quic({ origin, certHash }, ms = 4000) {
   const opt = { congestionControl: 'low-latency' };
   if (certHash) opt.serverCertificateHashes = [{ algorithm: 'sha-256', value: unb64(certHash) }];
   const wt = new WebTransport(origin, opt);
   wt.closed.catch(() => {});
-  const limit = sleep(4000).then(() => { throw new Error('timeout'); });
+  const limit = sleep(ms).then(() => { throw new Error('timeout'); });
   limit.catch(() => {});
   let stream;
   try {
@@ -124,13 +126,31 @@ async function socket({ origin }) {
   };
 }
 
+/**
+ * Until when not to try the way past the proxy again: a server that does not allow this address gives
+ * no answer. Where it has worked, it is always tried, as the server may only have started again.
+ */
+let deaf = 0;
+async function straight({ direct }) {
+  if (!direct || !self.WebTransport || performance.now() < deaf) return null;
+  try {
+    const net = Object.assign(await quic(direct, 2500), { direct: true });
+    deaf = -Infinity;
+    return net;
+  } catch (e) {
+    console.info('No direct connection:', e?.message);
+    if (deaf >= 0) deaf = performance.now() + 60000;
+    return null;
+  }
+}
+
 async function connect(m, role, extra = {}) {
-  let net;
-  if (self.WebTransport && !m.forceTcp) try { net = await quic(m); } catch (e) { console.info('QUIC failed, using TCP:', e?.message); }
+  let net = await straight(m);
+  if (!net && self.WebTransport && !m.forceTcp) try { net = await quic(m); } catch (e) { console.info('QUIC failed, using TCP:', e?.message); }
   net ??= await socket(m);
   const { nonce, domain } = await net.io.readJson();
   // Signing for another name would let one relay log in to another as us.
-  if (!m.certHash && domain.toLowerCase() !== new URL(m.origin).hostname) {
+  if ((net.direct || !m.certHash) && domain.toLowerCase() !== new URL(m.origin).hostname) {
     net.close();
     throw new Error(`The relay calls itself ${domain}. Fix "domain" in server.toml.`);
   }
@@ -275,6 +295,10 @@ class Viewer {
         // The machine reads nothing else while it waits for the PIN.
         if (m.t === 'unlocked') this.quality(this.m.quality);
         post(m.t, m);
+        if (m.t === 'info' && this.m.direct && !this.net.direct && !told) {
+          told = true;
+          post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network, or turn direct video off.' });
+        }
       }
     }
   }

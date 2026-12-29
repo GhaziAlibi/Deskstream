@@ -166,6 +166,14 @@ For less delay, a computer can go past Cloudflare over QUIC instead: let it reac
 
 If that port is open to the internet, add `only_allowed_ips = true` to `server.toml`, above `[login]`, which it needs. The page then has a list of **Allowed IPs** for whoever has logged in. Computers can connect directly only from those addresses, at first from none. All others get no answer on the UDP port, so nobody can find the server behind Cloudflare by trying addresses. It does not stop a flood of traffic. When your own address changes, open the page from that network and allow the new one.
 
+To let the picture skip the proxy too, add the address of the server, with that port:
+
+```toml
+direct_video = "203.0.113.5:8443"
+```
+
+Browsers that have logged in then get picture, sound and input over QUIC straight from the server, if their address is on the list. Everybody else, guests with a link included, goes through the proxy as before. The page has a switch for it, **Direct video**, which each browser remembers; **Statistics** shows which way is in use: QUIC or TCP. The page may be opened over IPv6 while this address is IPv4: then allow the IPv4 address of your network by hand. Only those who have logged in are told the server's address.
+
 In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access". Above it, add the same domain with the path `computer`, without "Protect with Access".
 
 With `public_url` set, browsers get in only through the proxy. The relay refuses their connections over TCP from any address not in `trusted_proxies`, and over QUIC altogether. If the proxy runs in another container, add its network there and do not publish the TCP port, because Docker can make outside connections look as if they came from that network.

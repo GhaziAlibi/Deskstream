@@ -126,6 +126,9 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
     if let Some(a) = &relay.allowed {
         let list = a.list();
         eprintln!("computers can connect directly from {}", if list.is_empty() { "nowhere, until an address is allowed on the page".into() } else { list.join(", ") });
+        if let Some(at) = relay.cfg.direct_video {
+            eprintln!("so can browsers that have logged in, at {at}, for the picture");
+        }
     }
     if let Some(l) = &relay.cfg.login {
         let then = if relay.cfg.login_opens { ", and can then open every computer that agrees to it" } else { "" };

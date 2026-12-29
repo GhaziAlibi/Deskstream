@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::{net::IpAddr, path::PathBuf};
+use std::{net::{IpAddr, SocketAddr}, path::PathBuf};
 use wire::login::Account;
 
 #[derive(Deserialize, Clone)]
@@ -36,6 +36,9 @@ pub struct Config {
     /// has put on a list on the page. Without this, any address gets an answer there.
     #[serde(default)]
     pub only_allowed_ips: bool,
+    /// Where browsers reach `listen` past the proxy, such as "203.0.113.5:8443". Those that have
+    /// logged in then get the picture over QUIC from there, if their address is on that list.
+    pub direct_video: Option<SocketAddr>,
     /// Header in which it passes on the browser's address. The last address in it counts.
     #[serde(default = "client_ip_header")]
     pub client_ip_header: String,
@@ -185,6 +188,14 @@ fn parse(text: &str, path: &str) -> Result<Config> {
     if c.only_allowed_ips && (c.login.is_none() || c.public_url.is_none()) {
         bail!("{path}: only_allowed_ips = true is for a relay behind a proxy, with public_url and a [login]");
     }
+    if let Some(a) = c.direct_video {
+        if !c.only_allowed_ips || !c.self_signed {
+            bail!("{path}: direct_video is for a relay behind a proxy, with only_allowed_ips = true and self_signed = true");
+        }
+        if a.ip().is_unspecified() || a.port() == 0 {
+            bail!("{path}: direct_video must be the address and port that browsers connect to, such as \"203.0.113.5:8443\"");
+        }
+    }
     if let Some(url) = &mut c.public_url {
         *url = url.trim_end_matches('/').to_ascii_lowercase();
         let Some(host) = public_host(url) else {
@@ -245,6 +256,20 @@ mod tests {
         assert!(load("public_url = \"https://a.example\"\ndomain = \"b.example\"\nself_signed = true").is_err());
         assert!(load("public_url = \"https://a.example\"\nacme_email = \"x@a.example\"").is_err());
         assert_eq!(load("domain = \"a.example\"\nself_signed = true").unwrap().url(), "https://a.example");
+    }
+
+    #[test]
+    fn direct_video() {
+        let good = toml::to_string(&Account::new("me", "correct horse").unwrap()).unwrap();
+        let load = |t: &str| parse(&format!("public_url = \"https://a.example\"\nself_signed = true\n{t}\n[login]\n{good}"), "x").map(|c| c.direct_video);
+        let on = "only_allowed_ips = true\ndirect_video = ";
+        assert_eq!(load("only_allowed_ips = true").unwrap(), None);
+        assert_eq!(load(&format!("{on}\"203.0.113.5:8443\"")).unwrap().unwrap().to_string(), "203.0.113.5:8443");
+        assert_eq!(load(&format!("{on}\"[2001:db8::5]:8443\"")).unwrap().unwrap().to_string(), "[2001:db8::5]:8443");
+        for bad in ["\"203.0.113.5\"", "\"0.0.0.0:8443\"", "\"203.0.113.5:0\"", "\"a.example:8443\"", "true"] {
+            assert!(load(&format!("{on}{bad}")).is_err(), "{bad}");
+        }
+        assert!(load("direct_video = \"203.0.113.5:8443\"").is_err(), "open to every address");
     }
 
     #[test]

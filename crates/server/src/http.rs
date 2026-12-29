@@ -33,9 +33,10 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/probe.js", "text/javascript", include_str!("../../../web/probe.js")),
     ("/keys.js", "text/javascript", include_str!("../../../web/keys.js")),
 ];
+/// `@` is where else the page may connect to.
 const HEADERS: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
 Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; \
-img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+img-src data:; connect-src 'self'@; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
 Strict-Transport-Security: max-age=31536000\r\n";
 /// For answers that depend on who asks.
 const PRIVATE: &str = "Cache-Control: no-store\r\n";
@@ -180,13 +181,20 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             let hash = tls.cert_hash.read().unwrap().as_ref().filter(|_| !tcp).map(|h| wire::b64(h));
             let ticket = relay.login.as_ref().and_then(|l| l.ticket(header("cookie")));
             let locked = relay.login.is_some() && ticket.is_none();
-            let body = serde_json::json!({ "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens, "allowed": relay.allowed.is_some() }).to_string();
+            // Nobody else learns the address of a server that is behind a proxy.
+            let direct = relay.cfg.direct_video.filter(|_| ticket.is_some()).map(|at| {
+                serde_json::json!({ "origin": format!("https://{at}"), "certHash": tls.cert_hash.read().unwrap().as_ref().map(|h| wire::b64(h)) })
+            });
+            let body = serde_json::json!({ "direct": direct, "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens, "allowed": relay.allowed.is_some() }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some(allowed) = allowed {
             let ip = from();
             let yours = (!allowed.has(ip)).then(|| Net::of(ip).to_string());
             let body = serde_json::json!({ "ips": allowed.list(), "yours": yours }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
+        } else if let (Some(at), "/worker.js", true) = (relay.cfg.direct_video, path, relay.login.as_ref().is_some_and(|l| l.ticket(header("cookie")).is_some())) {
+            let (_, ty, body) = FILES.iter().find(|f| f.0 == path).unwrap();
+            answer(&mut s, "200 OK", ty, PRIVATE, &format!(" https://{at}"), body.as_bytes()).await?;
         } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {
             respond(&mut s, "200 OK", ty, body.as_bytes()).await?;
         } else {
@@ -245,9 +253,13 @@ async fn respond(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, body
 }
 
 async fn reply(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: &str, body: &[u8]) -> Result<()> {
+    answer(s, status, ty, more, "", body).await
+}
+
+async fn answer(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: &str, connect: &str, body: &[u8]) -> Result<()> {
     // An answer without content must not give a length.
     let kind = if status.starts_with("204") { String::new() } else { format!("Content-Type: {ty}\r\nContent-Length: {}\r\n", body.len()) };
-    let head = format!("HTTP/1.1 {status}\r\n{kind}{more}{HEADERS}\r\n");
+    let head = format!("HTTP/1.1 {status}\r\n{kind}{more}{}\r\n", HEADERS.replace('@', connect));
     s.write_all(&[head.as_bytes(), body].concat()).await?;
     s.flush().await?;
     Ok(())

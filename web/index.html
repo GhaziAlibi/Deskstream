@@ -81,6 +81,10 @@
   #allowed-form { display: grid; gap: .6rem; margin-top: .9rem; }
   #allowed-form button { margin-top: 0; }
   #allowed .error { color: var(--bad); }
+  #direct { display: flex; align-items: start; gap: .6rem; margin-top: .9rem; color: var(--dim); cursor: pointer; }
+  #direct input { flex: none; width: 1.1rem; height: 1.1rem; margin: .15rem 0 0; accent-color: var(--accent); }
+  #direct strong { display: block; color: var(--fg); font-weight: 600; }
+  #allowed-other { margin-top: .9rem; }
   #allowed-list { margin-top: .6rem; }
   #allowed-list:empty { display: none; }
   #allowed-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
@@ -258,12 +262,14 @@
     <section id="allowed" aria-labelledby="allowed-title" hidden>
       <h2 id="allowed-title">Allowed IPs</h2>
       <p>Computers at these addresses can connect straight to the server, which is faster. All others get no answer there.</p>
+      <label id="direct" hidden><input id="direct-on" type="checkbox"><span><strong>Direct video</strong> The picture skips the proxy too when you watch from one of them.</span></label>
       <ul id="allowed-list"></ul>
       <form id="allowed-form">
         <input id="allowed-ip" class="field" aria-label="IP address to allow" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allowed-error">
         <p id="allowed-error" class="error" role="alert"></p>
         <button>Allow</button>
       </form>
+      <p id="allowed-other" hidden>Direct connections need the IPv4 address of this network. This page was opened over IPv6, so type the IPv4 address in.</p>
       <button id="allowed-mine" hidden></button>
     </section>
     <section aria-labelledby="fp-title">

@@ -253,7 +253,9 @@ where
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,
     };
-    if past_the_proxy && browser {
+    // The page tells the way there only to those who logged in, and that is checked here again.
+    let direct = p.door == Door::Quic && relay.cfg.direct_video.is_some();
+    if past_the_proxy && browser && !direct {
         let url = relay.cfg.public_url.clone().unwrap_or("the page".into());
         frame::write_json(&mut p.w, &refuse(format!("Browsers connect through {url}."))).await?;
         p.w.shutdown().await?;
@@ -263,8 +265,8 @@ where
     let logged_in = relay.login.as_ref().is_none_or(|l| a.login.as_deref().is_some_and(|t| l.accepts(t)));
     // Never without a login, see `config::load`.
     let login_opens = relay.cfg.login_opens && logged_in;
-    // Machines have no login; "viewer" is also open to those who have a link.
-    let needs = match a.role.as_str() {
+    // Machines have no login; "viewer" is also open to those who have a link, except past the proxy.
+    let needs = past_the_proxy && browser || match a.role.as_str() {
         "find" | "list" | "code" => true,
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,

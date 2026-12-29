@@ -172,6 +172,84 @@ try {
     assert.equal(await answers('127.0.0.1'), false);
     await until('desk offline', () => relay.log.includes('desk: offline'), 20000);
   });
+
+  // From here on, whoever has logged in may open the computer.
+  const all = `${base}only_allowed_ips = true\nlogin_opens = true\ndirect_video = "127.0.0.1:${PORT}"\n${login}`;
+  await restart(all);
+  await ask('GET', '/config.json').then(async (r) => {
+    await check('without a login, nobody learns the address of the server', async () => {
+      assert.equal(JSON.parse(r.text).direct, null);
+      for (const path of ['/', '/worker.js', '/config.json']) {
+        const a = await ask('GET', path);
+        assert(!`${JSON.stringify(a.headers)}${path === '/config.json' ? a.text : ''}`.includes(String(PORT)), path);
+      }
+    });
+  });
+  share.kill();
+  writeFileSync(clientToml, `login_opens = true\n${readFileSync(clientToml, 'utf8')}`);
+  const shared = start('deskstream', ['--config', clientToml, 'share'], { HOME: home, XDG_CONFIG_HOME: join(home, '.config') });
+  const v = await me.newPage();
+  /** Opens the computer and says which way the picture comes. */
+  const via = async (page = v) => {
+    await page.goto('about:blank');
+    await page.goto(`${PUBLIC}/#view=desk`);
+    await page.waitForSelector('#viewer:not([hidden])', { timeout: 20000 });
+    if (await page.isHidden('#stats')) await page.click('#info');
+    return until('the statistics', async () => (await page.textContent('#stats')).match(/([1-9][\d.]*) Mbps over (QUIC|TCP)/)?.[2]);
+  };
+  const add = (ip) => v.evaluate((ip) => fetch('allowed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ add: ip }) }).then((r) => r.status), ip);
+  await v.goto(PUBLIC);
+  await check('direct video: an address that is not allowed goes through the proxy, and is told', async () => {
+    // The computer has to get in for this, but not the browser, and here they share an address.
+    assert.equal(await add('127.0.0.1'), 204);
+    await until('desk online', () => relay.log.includes('desk: online'), 40000);
+    await v.route('**/config.json', async (route) => {
+      const r = await route.fetch(), c = await r.json();
+      // Nobody answers there, as for an address that is not on the list.
+      await route.fulfill({ response: r, json: { ...c, direct: { ...c.direct, origin: `https://127.0.0.1:${PORT + 7}` } } });
+    });
+    assert.equal(await via(), 'TCP');
+    await until('the notice', async () => (await v.textContent('#notice')).includes('No direct connection'), 5000);
+    await v.unroute('**/config.json');
+  });
+  await check('direct video: an allowed address gets the picture over QUIC', async () => assert.equal(await via(), 'QUIC'));
+  await check('direct video: it comes back the same way after the server restarts', async () => {
+    await restart(all);
+    await until('desk online', () => relay.log.includes('desk: online'), 40000);
+    await until('QUIC again', async () => await v.isVisible('#viewer') && (await v.textContent('#stats')).includes('over QUIC') && relay.log.includes('viewer 1 connected'), 30000);
+  });
+  await check('direct video: the switch on the page turns it off and on again', async () => {
+    const flip = async (want) => {
+      await v.goto('about:blank'); await v.goto(PUBLIC);
+      await v.waitForSelector('#direct:not([hidden])');
+      assert.equal(await v.isChecked('#direct-on'), !want);
+      await v.click('#direct');
+      assert.equal(await v.isChecked('#direct-on'), want);
+      return via();
+    };
+    assert.deepEqual([await flip(false), await flip(true)], ['TCP', 'QUIC']);
+  });
+  await check('direct video: it works right after the login, without loading the page again', async () => {
+    const other = await browser.newContext({ ignoreHTTPSErrors: true }), q = await other.newPage();
+    await q.goto(`${PUBLIC}/#view=desk`);
+    await q.waitForSelector('#login:not([hidden])');
+    await q.fill('#user', USER); await q.fill('#password', PASSWORD); await q.click('#login-send');
+    await q.waitForSelector('#viewer:not([hidden])', { timeout: 20000 });
+    await q.click('#info');
+    assert.equal(await until('the statistics', async () => (await q.textContent('#stats')).match(/Mbps over (QUIC|TCP)/)?.[1]), 'QUIC');
+    await other.close();
+  });
+  await check('direct video: the direct way asks for the login too', async () => {
+    await v.route('**/config.json', async (route) => {
+      const r = await route.fetch();
+      await route.fulfill({ response: r, json: { ...await r.json(), ticket: '9999999999.AAAA', loginOpens: false } });
+    });
+    await v.goto('about:blank');
+    await v.goto(`${PUBLIC}/#view=desk`);
+    await v.waitForSelector('#login:not([hidden])', { timeout: 15000 });
+    await v.unroute('**/config.json');
+  });
+  if (process.env.V || failed) console.log('--- second share log\n' + shared.log.slice(-1200));
   if (process.env.V || failed) console.log('--- share log\n' + share.log.slice(-1500) + '\n--- relay log\n' + relay.log.slice(-800));
 } catch (e) { failed++; console.error(e); for (const k of kids) console.error('---', k.spawnfile.split('/').pop(), '\n' + k.log.slice(-1200)); }
 finally {

@@ -3,7 +3,14 @@ import { choose, decoding } from './probe.js';
 import { cleanCode, fingerprint, pairId, publicKey, unb64 } from './wire.js';
 
 const $ = (id) => document.getElementById(id);
-const worker = new Worker('worker.js', { type: 'module' });
+let worker = null;
+/** A worker may connect only to what the server allowed when it was loaded, which a login changes. */
+function newWorker() {
+  worker?.terminate();
+  worker = new Worker('worker.js', { type: 'module' });
+  worker.onmessage = hear;
+  worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
+}
 const send = (t, d = {}, transfer = []) => worker.postMessage({ t, ...d }, transfer);
 const params = new URLSearchParams(location.search);
 /** `deskstream join` sent this browser here for a code. Not in the hash, which the login of a proxy would lose. */
@@ -24,6 +31,14 @@ const quality = {
     }
   },
 };
+
+// Whether to get the picture past the proxy, where the server offers that. Applies to every machine.
+const direct = {
+  get on() { try { return localStorage.direct !== '0'; } catch { return !this.off; } },
+  set on(v) { this.off = !v; try { localStorage.direct = v ? '1' : '0'; } catch {} },
+};
+/** What a connection that carries a picture or files needs to know. */
+const way = () => ({ ...base, direct: direct.on ? base.direct : null });
 
 // The machine this tab visits as a guest. Kept apart from paired machines, as the access is short
 // and a paired machine may have the same name.
@@ -74,7 +89,8 @@ async function start() {
     status('Loading', '', null, true);
     try {
       const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed };
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed, direct: params.has('tcp') ? null : cfg.direct };
+      newWorker();
     } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
   }
   if (kind === 'pair') {
@@ -146,6 +162,8 @@ async function showHome() {
   $('logout').hidden = !base.ticket;
   recording.list();
   $('allowed').hidden = !base.allowed || !base.ticket;
+  $('direct').hidden = !base.direct;
+  $('direct-on').checked = direct.on;
   if (!$('allowed').hidden) listAllowed();
   show('home');
   if (all.length || base.loginOpens) send('list', base);
@@ -171,6 +189,8 @@ async function listAllowed() {
     return li;
   }));
   $('allowed-mine').hidden = !yours;
+  // The direct address answers only over the one or the other.
+  $('allowed-other').hidden = !(yours?.includes(':') && base.direct && !base.direct.origin.includes('['));
   $('allowed-mine').textContent = `Allow this network, ${yours}`;
   $('allowed-mine').onclick = () => changeAllowed({ add: yours });
 }
@@ -181,6 +201,7 @@ async function changeAllowed(d) {
   if (r?.ok) await listAllowed();
   return r?.ok;
 }
+$('direct-on').onchange = () => { direct.on = $('direct-on').checked; };
 $('allowed-form').onsubmit = async (e) => {
   e.preventDefault();
   const ip = $('allowed-ip').value.trim();
@@ -275,7 +296,7 @@ $('test-run').onclick = () => {
   $('test-run').disabled = true;
   $('test-use').hidden = true;
   $('test-result').textContent = 'Starting';
-  send('test', base);
+  send('test', way());
 };
 async function onTested({ link, error }) {
   $('test-run').disabled = false;
@@ -356,7 +377,7 @@ function open(m, secret) {
   const off = canvas.transferControlToOffscreen();
   const { port1, port2 } = new MessageChannel();
   view.port = port2;
-  send('open', { ...base, ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
+  send('open', { ...way(), ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
   bind(canvas);
 }
 
@@ -409,7 +430,7 @@ $('unlock-form').onsubmit = (e) => {
 };
 $('unlock-back').onclick = () => { view.leaving = true; send('close'); };
 
-worker.onmessage = async ({ data: d }) => {
+async function hear({ data: d }) {
   // The login has run out, or a link did not replace it.
   if (d.login && d.t !== 'end') return askLogin(d.error);
   if (d.t === 'list') return onList(d);
@@ -461,8 +482,7 @@ worker.onmessage = async ({ data: d }) => {
   else if (d.t === 'invite') sharing.invite(d);
   else if (d.t === 'bye') { Object.assign(view, { bye: d.text, busy: d.busy }); send('close'); }
   else if (d.t === 'end') ended(d.error, d.login);
-};
-worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
+}
 
 let noticeTimer;
 function notice(text) {
@@ -796,7 +816,7 @@ const files = {
       const w = this.worker = new Worker('worker.js', { type: 'module' });
       w.onmessage = ({ data }) => { if (this.worker === w) this.hear(data); };
       this.of = view.m.name;
-      w.postMessage({ t: 'files', op: 'open', machine: { ...base, name: view.m.name, hostKey: view.m.hostKey, unlock: unlocked.get(view.m.name) } });
+      w.postMessage({ t: 'files', op: 'open', machine: { ...way(), name: view.m.name, hostKey: view.m.hostKey, unlock: unlocked.get(view.m.name) } });
     }
     this.worker.postMessage({ t: 'files', op, ...d });
   },
