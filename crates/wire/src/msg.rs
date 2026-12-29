@@ -134,6 +134,9 @@ pub enum ToViewer {
         /// This viewer may have Ctrl+Alt+Del pressed, with `ToHost::Attention`.
         #[serde(default)]
         attention: bool,
+        /// This viewer may send `ToHost::Stats`.
+        #[serde(default)]
+        log: bool,
     },
     Key { epoch: u8, key: String },
     Clip { text: String },
@@ -201,6 +204,21 @@ pub enum ToHost {
     Mic { on: bool },
     /// Press Ctrl+Alt+Del, which Windows does not take from a keyboard that is not real. Owners only.
     Attention,
+    /// How the viewer fares, for the log of the machine. Times are in milliseconds. Owners only.
+    Stats {
+        via: String,
+        rtt: f64,
+        queue: f64,
+        /// Frames per second, the time to decode one, and how many wait for it.
+        #[serde(default)]
+        fps: f64,
+        #[serde(default)]
+        decode: f64,
+        #[serde(default)]
+        waiting: u32,
+        lost: u32,
+        repaired: u32,
+    },
     /// Instead of `Hello`: this connection is for files. `FileAsk` and `FileTell` follow. Owners only.
     Files {
         #[serde(default, skip_serializing_if = "Option::is_none")]

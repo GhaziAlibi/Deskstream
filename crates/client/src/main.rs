@@ -4,7 +4,7 @@
 use client::login_screen;
 #[cfg(windows)]
 use client::service;
-use client::{VERSION, bench, config, join, open_browser, pair, pin, share, start, trust, tune};
+use client::{VERSION, bench, config, join, open_browser, pair, pin, share, start, timing, trust, tune};
 use anyhow::{Context, Result, bail};
 use wire::msg::AuthResult;
 
@@ -38,6 +38,7 @@ More commands, all with [--config FILE]:
   service pair        let one more browser open it; `service off` stops it
   view NAME [SERVER]  open another machine in the browser
   tune [--apply]      test the network and this machine, and suggest the best settings
+  log                 print how long each step took while somebody watched, to find a delay
   bench [SECONDS]     measure capture and encoding of the real screen
   enroll URL CODE [--server-key KEY]
                       register with a code instead of `join`
@@ -133,6 +134,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        ["log"] => timing::print(&path),
         ["pin"] => pin::ask(&config::load(&path)?.dir),
         ["pin", "--remove"] => pin::remove(&config::load(&path)?.dir),
         ["password", user] => {

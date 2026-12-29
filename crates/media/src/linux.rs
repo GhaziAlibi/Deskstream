@@ -126,6 +126,16 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
 }
 
 impl Pipe {
+    /// How old the last new picture was when it was captured. Only Windows tells.
+    pub fn age(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Frames that the encoder still holds. Only known on Windows.
+    pub fn behind(&self) -> Option<i64> {
+        None
+    }
+
     pub fn displays(&self) -> &[Display] {
         &self.displays
     }

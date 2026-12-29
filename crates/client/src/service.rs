@@ -47,7 +47,7 @@ fn folder() -> Result<PathBuf> {
 }
 
 /// Key, PIN and browsers.
-fn state() -> Result<PathBuf> {
+pub fn state() -> Result<PathBuf> {
     Ok(folder()?.join("service"))
 }
 

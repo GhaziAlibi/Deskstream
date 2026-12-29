@@ -3,7 +3,13 @@
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
     sync::{mpsc, watch},
@@ -30,17 +36,31 @@ pub fn config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(1 << 20)).write_buffer_size(0)
 }
 
+#[derive(Default)]
+struct Traffic {
+    dropped: AtomicU32,
+    /// The longest that one waited to be sent, in microseconds.
+    waited: AtomicU32,
+}
+
 /// Sends datagrams, and can end the connection.
 #[derive(Clone)]
 pub struct Out {
-    media: mpsc::Sender<Bytes>,
+    media: mpsc::Sender<(std::time::Instant, Bytes)>,
+    traffic: Arc<Traffic>,
     close: Arc<watch::Sender<Option<&'static str>>>,
 }
 
 impl Out {
     /// Dropped when TCP falls behind, which beats showing old frames.
     pub fn datagram(&self, d: Bytes) {
-        let _ = self.media.try_send(d);
+        if self.media.try_send((std::time::Instant::now(), d)).is_err() {
+            self.traffic.dropped.fetch_add(1, Relaxed);
+        }
+    }
+    /// Since the last call: how many datagrams were dropped, and the longest that one waited here.
+    pub fn traffic(&self) -> (u32, Duration) {
+        (self.traffic.dropped.swap(0, Relaxed), Duration::from_micros(self.traffic.waited.swap(0, Relaxed) as u64))
     }
     pub fn close(&self, why: &'static str) {
         self.close.send_replace(Some(why));
@@ -91,7 +111,9 @@ where
     let (near, far) = tokio::io::duplex(64 << 10);
     let (mut far_r, mut far_w) = tokio::io::split(far);
     // Small on purpose, see `datagram`. A keyframe has to fit.
-    let (media_tx, mut media) = mpsc::channel::<Bytes>(400);
+    let (media_tx, mut media) = mpsc::channel::<(std::time::Instant, Bytes)>(400);
+    let traffic = Arc::new(Traffic::default());
+    let counted = traffic.clone();
     let (dgram_tx, datagrams) = mpsc::channel::<Bytes>(400);
     let (close, mut closing) = watch::channel(None);
     let mut closing_too = closing.clone();
@@ -142,7 +164,10 @@ where
                     _ => break "",
                 },
                 _ = ping.tick() => Message::Ping(Bytes::new()),
-                Some(d) = media.recv() => Message::binary([&[1u8], &d[..]].concat()),
+                Some((at, d)) = media.recv() => {
+                    counted.waited.fetch_max(at.elapsed().as_micros() as u32, Relaxed);
+                    Message::binary([&[1u8], &d[..]].concat())
+                }
             };
             // Also gives up when asked to end while TCP is stuck.
             let sent = tokio::select! {
@@ -160,7 +185,7 @@ where
         }).await;
     });
     let (r, w) = tokio::io::split(near);
-    Ends { r, w, out: Out { media: media_tx, close: Arc::new(close) }, datagrams, ended, tasks: Tasks { reader, writer } }
+    Ends { r, w, out: Out { media: media_tx, traffic, close: Arc::new(close) }, datagrams, ended, tasks: Tasks { reader, writer } }
 }
 
 #[cfg(test)]

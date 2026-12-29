@@ -240,6 +240,7 @@ max_mbps = 40           # including error correction
 min_scale = 0.5         # lower the resolution this far before the frame rate suffers
 codecs = ["hevc", "h264"]
 encoder = "auto"        # Linux: nvenc, vaapi, vulkan, software
+timing_log = false      # how long each step takes, see `deskstream log`
 gpu = ""                # Linux: "/dev/dri/renderD129" with more than one GPU
 zero_copy = false       # Linux, AMD/Intel: skip the copy through memory. Experimental
 ```
@@ -328,6 +329,8 @@ In the sidebar, **Share** lets other people watch and gives you a link for one g
 A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
 
 Other commands, all listed by `deskstream help`: `deskstream share` shares in the terminal, until Ctrl+C; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
+
+**When there is a delay:** turn on **Log how long each step takes** in the window's settings, or `timing_log = true` under `[share]`. Watch for a minute or two, then run `deskstream log > log.txt` on the computer that shares. It shows how long capture, encoding, sending and input took, and what the viewer measured, every two seconds. With `timing_log = true` in `server.toml`, above `[login]`, or `TIMING_LOG=true` in `deploy/.env`, the server logs the traffic to each viewer too: see `journalctl -u deskstream-server` or `docker logs`. Both hold numbers only, nothing that was on the screen or typed, and are off by default.
 
 `DESKSTREAM_DEBUG=1` logs frame counts and what viewers report. `DESKSTREAM_FFMPEG_LOG=1` shows FFmpeg's messages.
 

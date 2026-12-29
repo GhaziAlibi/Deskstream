@@ -6,7 +6,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -22,6 +22,8 @@ use wire::{e2e, frame, msg::*, probe, ws};
 pub const MAX_PENDING: u32 = 32;
 /// The same for a proxy, before it has said for whom it connects.
 pub const MAX_PROXY: u32 = 1024;
+/// How often the traffic of each viewer goes to the log.
+const LOG: Duration = Duration::from_secs(5);
 const AUTH_TIME: Duration = Duration::from_secs(10);
 /// How long a browser that came in with a link, without logging in, can return to that machine
 /// after it left.
@@ -61,6 +63,8 @@ struct Host {
     tell: mpsc::Sender<HostTell>,
     viewers: RwLock<HashMap<u32, Arc<Viewer>>>,
     offers: Mutex<HashMap<String, Offer>>,
+    /// Packets above `max_mbps_per_session`, since the last line in the log.
+    refused: AtomicU32,
 }
 
 struct Offer {
@@ -70,6 +74,8 @@ struct Offer {
 
 struct Viewer {
     active: AtomicBool,
+    /// Bytes sent to it since the last line in the log.
+    sent: AtomicU64,
     link: Link,
     close: Notify,
 }
@@ -97,6 +103,22 @@ impl Link {
         match self {
             Self::Quic(s) => s.close(code, why.as_bytes()),
             Self::Ws(out) => out.close(why),
+        }
+    }
+}
+
+impl Link {
+    /// How it does, for the log. Counts since the last call where it is a WebSocket.
+    fn state(&self) -> String {
+        match self {
+            Self::Quic(s) => {
+                let p = (**s).stats().path;
+                format!("QUIC, {:.0} ms away, {} of {} packets lost so far", p.rtt.as_secs_f64() * 1000.0, p.lost_packets, p.sent_packets)
+            }
+            Self::Ws(out) => {
+                let (dropped, waited) = out.traffic();
+                format!("TCP, {dropped} packets dropped, one waited {:.0} ms", waited.as_secs_f64() * 1000.0)
+            }
         }
     }
 }
@@ -522,6 +544,7 @@ where
         tell,
         viewers: Default::default(),
         offers: Default::default(),
+        refused: AtomicU32::new(0),
     });
     if let Some(old) = relay.hosts.lock().unwrap().insert(name.clone(), h.clone()) {
         old.link.close(2, "the same machine connected again");
@@ -532,10 +555,12 @@ where
         let mut bucket = Bucket::new(relay.cfg.max_mbps_per_session);
         while let Some(d) = dgrams.recv().await {
             if !bucket.take(d.len()) {
+                h.refused.fetch_add(1, Relaxed);
                 continue;
             }
             for v in h.viewers.read().unwrap().values().filter(|v| v.active.load(Relaxed)) {
                 v.link.send(d.clone());
+                v.sent.fetch_add(d.len() as u64, Relaxed);
             }
         }
     };
@@ -606,7 +631,7 @@ where
     let id = relay.next_viewer.fetch_add(1, Relaxed);
     let Side { r: mut hr, w: mut hw, _over } = relay.open(&h).await?;
     frame::write_json(&mut hw, &ViewerOpen { viewer: id, login }).await?;
-    let v = Arc::new(Viewer { active: AtomicBool::new(false), link: p.link, close: Notify::new() });
+    let v = Arc::new(Viewer { active: AtomicBool::new(false), sent: AtomicU64::new(0), link: p.link, close: Notify::new() });
     h.viewers.write().unwrap().insert(id, v.clone());
     eprintln!("{}: viewer {id} connected", h.name);
 
@@ -623,10 +648,25 @@ where
             }
         }
     };
+    // Where a delay comes from can only be told with the numbers of every part of the way.
+    let log = async {
+        if !relay.cfg.timing_log {
+            std::future::pending::<()>().await;
+        }
+        loop {
+            tokio::time::sleep(LOG).await;
+            let bytes = v.sent.swap(0, Relaxed);
+            if bytes > 0 {
+                let (mbps, over) = (bytes as f64 * 8e-6 / LOG.as_secs_f64(), h.refused.swap(0, Relaxed));
+                eprintln!("{}: viewer {id} gets {mbps:.1} Mbps over {}; the computer is on {}; {over} packets over the limit", h.name, v.link.state(), h.link.state());
+            }
+        }
+    };
     tokio::select! {
         _ = up => {}
         _ = down => {}
         _ = input => {}
+        () = log => {}
         _ = v.close.notified() => {}
     }
     h.viewers.write().unwrap().remove(&id);

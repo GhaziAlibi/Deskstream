@@ -1,6 +1,7 @@
 domain = "stream.example.com"     # an A record (and AAAA, if the VPS has IPv6) must point here
 acme_email = "you@example.com"    # certificates come from Let's Encrypt, nothing else to set up
 max_mbps_per_session = 80
+# timing_log = true               # log the traffic of every viewer, to find where a delay comes from
 
 # Instead of acme_email:
 #   cert = "/etc/ssl/stream.pem"

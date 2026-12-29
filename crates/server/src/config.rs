@@ -41,6 +41,9 @@ pub struct Config {
     pub client_ip_header: String,
     #[serde(default = "state_dir")]
     pub state_dir: PathBuf,
+    /// Logs the traffic of every viewer, to find where a delay comes from.
+    #[serde(default)]
+    pub timing_log: bool,
     #[serde(default = "max_mbps")]
     pub max_mbps_per_session: u32,
     /// Asked of browsers before anything else. Without it, the page has no login.

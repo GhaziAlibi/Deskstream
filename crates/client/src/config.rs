@@ -170,6 +170,8 @@ pub struct Share {
     pub encoder: String,
     pub gpu: String,
     pub zero_copy: bool,
+    /// Whether to log how long each step takes, see `timing`.
+    pub timing_log: bool,
 }
 
 impl Default for Share {
@@ -191,6 +193,7 @@ impl Default for Share {
             encoder: "auto".into(),
             gpu: String::new(),
             zero_copy: false,
+            timing_log: false,
         }
     }
 }
@@ -412,7 +415,7 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
 /// Runs `$what` for every setting of `[share]`.
 macro_rules! settings {
     ($what:ident) => {
-        $what!(enabled allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy)
+        $what!(enabled allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy timing_log)
     };
 }
 
@@ -570,6 +573,7 @@ max_mbps = 40
 min_scale = 0.5         # lower the resolution this far before the frame rate suffers
 codecs = ["hevc", "h264"]
 encoder = "auto"        # Linux: nvenc, vaapi, vulkan or software
+timing_log = false      # how long each step takes, to find a delay: deskstream log
 "#
     )
 }
@@ -733,9 +737,9 @@ mod tests {
         let all = Share::default().changes(&Share {
             enabled: true, allow_input: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
             display: "1".into(), resolution: "720p".into(), fps: 30, max_mbps: 5, min_scale: 1.0, codecs: vec![Codec::H264],
-            encoder: "vaapi".into(), gpu: "x".into(), zero_copy: true,
+            encoder: "vaapi".into(), gpu: "x".into(), zero_copy: true, timing_log: true,
         });
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         save_share(&path, &all).unwrap();
         assert_eq!(load(&path).unwrap().share.min_scale, 1.0);
 

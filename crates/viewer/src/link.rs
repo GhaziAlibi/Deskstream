@@ -255,6 +255,7 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
     let (mut ticks, mut sent, mut ping, mut out) = (0u32, 0u32, (0u32, Instant::now()), vec![]);
     // Input must not go out before the machine is ready for it.
     let mut open = false;
+    let mut logs = false;
 
     let end = loop {
         tokio::select! {
@@ -267,8 +268,8 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
                     send(&ToHost::Pin { pin });
                 }
                 ToViewer::Unlocked { token } => v.unlock = Some(token),
-                ToViewer::Info { name, input, clipboard, audio, attention, .. } => {
-                    (*seen, open) = (true, true);
+                ToViewer::Info { name, input, clipboard, audio, attention, log, .. } => {
+                    (*seen, open, logs) = (true, true, log);
                     // It has done its work: the machine knows this viewer now.
                     v.secret = None;
                     if let Some(f) = v.entered.take() {
@@ -326,6 +327,11 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
                 if ticks.is_multiple_of(200) && open {
                     ping = (ping.0 + 1, Instant::now());
                     send(&ToHost::Ping { id: ping.0 });
+                }
+                if ticks.is_multiple_of(400) && logs {
+                    let Stats { via, rtt, delay: queue, lost, repaired, .. } = stats;
+                    let waiting = waiting.load(Relaxed) as u32;
+                    send(&ToHost::Stats { via: via.into(), rtt, queue, fps: 0.0, decode: 0.0, waiting, lost, repaired });
                 }
             }
             r = &mut writing => { r??; bail!("the connection was closed") }

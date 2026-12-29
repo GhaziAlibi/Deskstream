@@ -14,6 +14,7 @@ mod rate;
 pub mod service;
 pub mod share;
 pub mod start;
+pub mod timing;
 pub mod trust;
 pub mod tune;
 pub mod watching;

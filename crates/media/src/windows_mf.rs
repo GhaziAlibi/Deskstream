@@ -30,6 +30,8 @@ pub(crate) struct Encoder {
     codec: Codec,
     fps: u32,
     frames: i64,
+    /// Those that came out again.
+    done: i64,
     /// Inputs the encoder has asked for and not received yet.
     wanted: u32,
     /// Outputs it has announced and we have not collected yet.
@@ -150,6 +152,7 @@ impl Encoder {
                 codec: cfg.codec,
                 fps: cfg.fps,
                 frames: 0,
+                done: 0,
                 wanted: 0,
                 waiting: 0,
                 headers: vec![],
@@ -215,6 +218,10 @@ impl Encoder {
         self.collect(out)
     }
 
+    pub fn behind(&self) -> i64 {
+        self.frames - self.done
+    }
+
     fn collect(&mut self, out: &mut Vec<u8>) -> Result<Option<bool>> {
         unsafe {
             let mut b = [MFT_OUTPUT_DATA_BUFFER::default()];
@@ -253,6 +260,7 @@ impl Encoder {
             }
             out.extend_from_slice(data);
             buf.Unlock()?;
+            self.done += 1;
             Ok(Some(key))
         }
     }

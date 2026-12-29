@@ -931,6 +931,32 @@ try {
     await p.close();
   });
   const tomlNow = readFileSync(clientToml, 'utf8');
+  await check('logs of where the time goes, on both ends, only when turned on', async () => {
+    const file = join(dir, 'desk/timing.log'), gets = /viewer \d+ gets [\d.]+ Mbps over QUIC, .* the computer is on QUIC.*/;
+    assert(!existsSync(file) && !gets.test(relay.log), 'off by default');
+    const again = async (on) => {
+      const swap = (f) => writeFileSync(f, readFileSync(f, 'utf8').replace(`timing_log = ${!on}`, `timing_log = ${on}`));
+      if (!/timing_log/.test(readFileSync(relayToml, 'utf8'))) writeFileSync(relayToml, `timing_log = false\n${readFileSync(relayToml, 'utf8')}`);
+      [relayToml, clientToml].forEach(swap);
+      share.kill('SIGTERM'); relay.kill('SIGTERM');
+      await sleep(1000);
+      relay = startRelay();
+      await until('relay ready', () => relay.log.includes('relay ready'));
+      share = startShare();
+      await until('share online', () => share.log.includes('sharing as desk'));
+    };
+    await again(true);
+    const p = await fresh('#view=desk');
+    await watch(p, 6);
+    const text = run('deskstream', '--config', clientToml, 'log');
+    const viewer = text.match(/viewer \d+ over QUIC: round trip \d+ ms, .* repaired/)?.[0];
+    const host = text.match(/UTC  \S+ \d+x\d+ with .* fps, .* Mbps allowed.*encode [\d.]+\/[\d.]+.*send .*wait .*/)?.[0];
+    const server = relay.log.match(gets)?.[0];
+    await p.close();
+    await again(false);
+    assert(viewer && host && server, `${text}\n${relay.log}`);
+    return [viewer, host, server].join('\n      ');
+  });
   await check('tune over a 30 Mbps link, and save the result', async () => {
     const net = start('net', join(root, 'target/release/examples/lossy'), [`0.0.0.0:${BAD}`, `127.0.0.1:${PORT}`, 0, 10, 30].map(String));
     await sleep(500);

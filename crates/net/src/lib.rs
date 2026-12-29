@@ -78,6 +78,13 @@ impl Session {
             Self::Ws(_) => None,
         }
     }
+    /// Over TCP, since the last call: datagrams dropped, and the longest that one waited to be sent.
+    pub fn traffic(&self) -> Option<(u32, Duration)> {
+        match self {
+            Self::Quic(_) => None,
+            Self::Ws(s) => Some(s.out.traffic()),
+        }
+    }
     pub fn close(&self, why: &'static str) {
         match self {
             Self::Quic(s) => s.close(0, why.as_bytes()),

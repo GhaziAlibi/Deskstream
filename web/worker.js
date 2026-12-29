@@ -227,6 +227,7 @@ class Viewer {
     every(50, () => this.report());
     every(12, () => this.check());
     every(500, () => this.publish());
+    every(2000, () => this.tell());
     every(1000, () => { this.pingAt = performance.now(); this.pingId = (this.pingId ?? 0) + 1; this.send({ t: 'ping', id: this.pingId }); });
     await Promise.race([this.control(), net.datagrams((d) => this.onDatagram(d)).then(() => { throw new Error('The connection was closed.'); })]);
   }
@@ -270,7 +271,7 @@ class Viewer {
       } else if (m.t === 'error') {
         post('notice', { text: m.text });
       } else {
-        if (m.t === 'info') this.hasSound = m.audio;
+        if (m.t === 'info') [this.hasSound, this.log] = [m.audio, m.log];
         // The machine reads nothing else while it waits for the PIN.
         if (m.t === 'unlocked') this.quality(this.m.quality);
         post(m.t, m);
@@ -511,6 +512,13 @@ class Viewer {
     this.shownBefore = s.shown;
     this.publishedAt = now;
     post('stats', { s: { ...s } });
+  }
+
+  /** For the log of the machine, to find where a delay comes from. */
+  tell() {
+    if (!this.log) return;
+    const { via, rtt, delay, fps, decode, lost, repaired } = this.stats;
+    this.send({ t: 'stats', via, rtt, queue: delay, fps, decode, waiting: this.decoder?.decodeQueueSize ?? 0, lost, repaired });
   }
 
   async onSound(d) {

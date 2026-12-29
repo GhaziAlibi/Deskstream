@@ -1,6 +1,6 @@
 //! The sharing side: media thread, sender thread, and one task per viewer.
 
-use crate::{watching::{self, Watcher}, clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, pin, rate, rate::Rate, trust::{Role, Trust}};
+use crate::{watching::{self, Watcher}, clipboard, clipboard::Clipboard, config::{self, Config, Server}, files, pin, rate, rate::Rate, timing::{self, Timing}, trust::{Role, Trust}};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use media::{EncoderConfig, Pipe};
@@ -210,6 +210,7 @@ struct Shared {
     stopped: AtomicBool,
     /// Set DESKSTREAM_DEBUG to log what viewers report.
     debug: bool,
+    timing: Timing,
 }
 
 fn new_key(epoch: u8) -> Arc<MediaKey> {
@@ -567,6 +568,15 @@ impl Shared {
         self.cfg.share.codecs.iter().copied().filter(|c| v.values().filter(|v| !v.guest()).all(|v| v.codecs.contains(c))).collect()
     }
 
+    /// How this machine is connected, for the log.
+    fn way(&self) -> String {
+        match self.session().map(|s| (s.rtt(), s.traffic())) {
+            Some((Some(rtt), _)) => format!("server over QUIC {:.0} ms away", rtt.as_secs_f64() * 1000.0),
+            Some((_, Some((dropped, waited)))) => format!("server over TCP, {dropped} packets dropped, one waited {:.0} ms", waited.as_secs_f64() * 1000.0),
+            _ => "no server".into(),
+        }
+    }
+
     fn watched(&self) -> bool {
         !self.viewers.lock().unwrap().is_empty()
     }
@@ -597,6 +607,7 @@ fn owners_only(m: &ToHost) -> Option<&'static str> {
         ToHost::Files { .. } => Some("files"),
         ToHost::Mic { .. } => Some("microphone"),
         ToHost::Attention => Some("Ctrl+Alt+Del"),
+        ToHost::Stats { .. } => Some("statistics"),
         ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Idr { .. } | ToHost::Ping { .. } => None,
     }
 }
@@ -654,6 +665,7 @@ struct Encoded {
     h: u16,
     data: Vec<u8>,
     ts: u32,
+    at: Instant,
 }
 
 fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encoded>) -> Result<()> {
@@ -683,6 +695,7 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
         let mut waited = Instant::now();
         let mut counted = (0u32, 0u32, Instant::now());
         let mut noted = None;
+        let (mut sent, mut new, mut summed, mut encoder) = (0u32, 0u32, Instant::now(), String::new());
 
         while sh.watched() {
             if sh.stopped.load(Relaxed) {
@@ -704,6 +717,20 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                 waited = Instant::now();
             }
             let fresh = pacer.next(&mut pipe)?;
+            sent += 1;
+            new += fresh as u32;
+            if fresh && let Some(age) = pipe.age() {
+                sh.timing.add("picture age", age.as_secs_f64() * 1000.0);
+            }
+            if let (true, Some(c)) = (sh.timing.on() && summed.elapsed() >= timing::EVERY, cur) {
+                let secs = summed.elapsed().as_secs_f64();
+                let (target, parity) = sh.budget();
+                sh.timing.sum_up(&format!(
+                    "{:?} {}x{} with {encoder}: {:.0} of {} fps, {:.0} new, {:.1} Mbps allowed, FEC {parity:.0}%, {}",
+                    c.codec, c.width, c.height, sent as f64 / secs, s.fps, new as f64 / secs, target / 1e6, sh.way(),
+                ));
+                (sent, new, summed) = (0, 0, Instant::now());
+            }
             if sh.debug {
                 counted.0 += 1;
                 counted.1 += fresh as u32;
@@ -756,6 +783,7 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
             if reopen {
                 match pipe.open_encoder(want) {
                     Ok(name) => {
+                        encoder.clone_from(&name);
                         if cur.is_none_or(|c| c.codec != codec) {
                             eprintln!("encoding {codec:?} {width}x{height} at {} fps with {name}", s.fps);
                         }
@@ -781,11 +809,19 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
             let mut data = Vec::with_capacity(64 << 10);
             data.extend(packet::frame_prefix(codec, width as u16, height as u16));
             let force = sh.idr.swap(false, Relaxed);
-            match pipe.encode(force, &mut data)? {
+            let began = Instant::now();
+            let encoded = pipe.encode(force, &mut data)?;
+            sh.timing.since("encode", began);
+            if let Some(n) = pipe.behind() {
+                sh.timing.add("behind", n as f64);
+            }
+            match encoded {
                 Some(key) => {
-                    if tx.send(Encoded { key, codec, w: width as u16, h: height as u16, data, ts }).is_err() {
+                    let at = Instant::now();
+                    if tx.send(Encoded { key, codec, w: width as u16, h: height as u16, data, ts, at }).is_err() {
                         return Ok(());
                     }
+                    sh.timing.since("wait", at);
                 }
                 None if force => sh.idr.store(true, Relaxed),
                 None => {}
@@ -850,6 +886,7 @@ fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
             pkt.extend_from_slice(shard);
             session.send_datagram(Bytes::from(pkt));
         }
+        sh.timing.since("send", f.at);
     }
 }
 
@@ -921,6 +958,8 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
             at = Some(shown);
         }
         let Some((id, mut ev)) = next else { continue };
+        let began = Instant::now();
+        sh.timing.add("input queue", rx.len() as f64);
         // Of several positions in a row only the last matters.
         while let Input::Move { .. } = ev {
             match rx.try_recv() {
@@ -959,6 +998,7 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
                 break;
             }
         }
+        sh.timing.since("input", began);
     }
 }
 
@@ -1044,6 +1084,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         clip: cfg.share.clipboard.then(|| Clipboard::start(move |t| drop(clip_tx.send(t)))),
         stopped: AtomicBool::new(false),
         debug: std::env::var_os("DESKSTREAM_DEBUG").is_some(),
+        timing: Timing::new(&cfg.dir, cfg.share.timing_log),
         cfg,
     });
     let s = sh.clone();
@@ -1279,6 +1320,7 @@ fn on_datagram(sh: &Shared, link: usize, d: &[u8]) {
     v.heard = Instant::now();
     if let Some(f) = Feedback::parse(m) {
         v.rate.feedback(f, Instant::now());
+        sh.timing.add("viewer queue", f.delay_ms as f64);
         if !v.guest() && f.expected > 0 {
             sh.file_pace.feedback(f.delay_ms, 1.0 - (f.received as f64 / f.expected as f64).min(1.0), Instant::now());
         }
@@ -1447,6 +1489,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         attention: !guest && sh.has_input.load(Relaxed) && crate::service::has_keys(),
         #[cfg(not(windows))]
         attention: false,
+        log: !guest && sh.timing.on(),
     };
 
     let (out, mut outbox) = mpsc::channel(64);
@@ -1507,6 +1550,12 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
             }
             match m {
                 ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Files { .. } => {}
+                ToHost::Stats { via, rtt, queue, fps, decode, waiting, lost, repaired } => {
+                    let via = if via == "QUIC" { "QUIC" } else { "TCP" };
+                    sh.timing.say(&format!(
+                        "viewer {vid} over {via}: round trip {rtt:.0} ms, queue {queue:.0} ms, {fps:.0} fps, decode {decode:.1} ms, {waiting} waiting, {lost} lost, {repaired} repaired"
+                    ));
+                }
                 ToHost::Quality { max_height, max_mbps } => {
                     if let Some(v) = sh.viewers.lock().unwrap().get_mut(&vid) {
                         v.max_height = max_height.map(|h| h.max(144));
@@ -1650,6 +1699,7 @@ mod tests {
             clip: None,
             stopped: AtomicBool::new(false),
             debug: false,
+            timing: Timing::new(&cfg.dir, false),
             cfg,
         };
         (sh, dir)

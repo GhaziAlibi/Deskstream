@@ -22,6 +22,7 @@ use windows::{
         System::{
             Com::*,
             StationsAndDesktops::*,
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
             Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass},
         },
@@ -79,10 +80,22 @@ pub struct Pipe {
     conv: Option<Converter>,
     enc: Option<Encoder>,
     enc_size: (u32, u32),
+    age: Option<Duration>,
 }
 
 // D3D11 multithread protection is on, and a Pipe has one owner at a time.
 unsafe impl Send for Pipe {}
+
+/// The time since a reading of the performance counter.
+fn since(then: i64) -> Option<Duration> {
+    let (mut now, mut per_second) = (0, 0);
+    // SAFETY: both only fill in a number.
+    unsafe {
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut per_second).ok()?;
+    }
+    (then > 0 && now >= then).then(|| Duration::from_secs_f64((now - then) as f64 / per_second as f64))
+}
 
 fn enumerate() -> Result<Vec<Output>> {
     let mut all = vec![];
@@ -188,7 +201,7 @@ pub fn stopped_by_user() -> bool {
 
 impl Pipe {
     fn new(gpu: Gpu, source: Source, outputs: Vec<Output>, displays: Vec<Display>, at: usize) -> Self {
-        Self { gpu, source, outputs, displays, at, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0) }
+        Self { gpu, source, outputs, displays, at, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0), age: None }
     }
 
     /// Displays may hang on different graphics cards, so each gets its own device.
@@ -197,6 +210,16 @@ impl Pipe {
         let gpu = make_gpu(&adapter)?;
         let screen = Screen { output, dup: None, retry_at: Instant::now(), rect };
         Ok(Self::new(gpu, Source::Screen(screen), outputs, displays, at))
+    }
+
+    /// How old the last new picture was when it was captured.
+    pub fn age(&self) -> Option<Duration> {
+        self.age
+    }
+
+    /// Frames that the encoder still holds.
+    pub fn behind(&self) -> Option<i64> {
+        self.enc.as_ref().map(Encoder::behind)
     }
 
     pub fn displays(&self) -> &[Display] {
@@ -305,6 +328,7 @@ impl Pipe {
                 // Only the pointer moved.
                 return Ok(info.LastMouseUpdateTime != 0);
             }
+            self.age = since(info.LastPresentTime);
             let tex: ID3D11Texture2D = res.context("no picture in the frame")?.cast()?;
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut d) };
