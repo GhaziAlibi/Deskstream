@@ -1126,6 +1126,8 @@ function bind(c) {
   const relative = (e) => { if (locked()) emit(bytes(2, Math.round(e.movementX), Math.round(e.movementY)), true); };
   if ('onpointerrawupdate' in c) c.addEventListener('pointerrawupdate', relative);
   c.addEventListener('pointermove', (e) => {
+    // Only the first button down and the last one up have events of their own. Those between come as moves.
+    if (e.button >= 0) button(e, e.buttons & [1, 4, 2, 8, 16][e.button] ? 1 : 0);
     if (locked()) { if (!('onpointerrawupdate' in c)) relative(e); return; }
     emit(bytes(1, ...position(e).map(u16)), true);
   });

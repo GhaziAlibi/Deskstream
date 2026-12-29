@@ -897,6 +897,8 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
     let mut held: HashMap<Id, HashSet<Held>> = HashMap::new();
     let mut later = None;
     let mut at = None;
+    #[cfg(windows)]
+    let mut front = (Instant::now(), false);
     loop {
         let next = match later.take() {
             Some(x) => Some(x),
@@ -931,6 +933,17 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
             }
         }
         let Some(inj) = &mut inj else { continue };
+        #[cfg(windows)]
+        if matches!(ev, Input::Button { down: true, .. } | Input::Key { down: true, .. }) && front.0.elapsed() > Duration::from_secs(1) {
+            let was = std::mem::replace(&mut front, (Instant::now(), crate::service::front_ignores_us())).1;
+            if front.1 && !was {
+                eprintln!("the program in front runs as administrator, so Windows ignores input from here");
+                let text = "The program in front runs as administrator, so Windows ignores your mouse and keyboard there. Start it without administrator rights, or run \"deskstream service on\" as administrator on that computer.";
+                for v in sh.viewers.lock().unwrap().values().filter(|v| !v.guest()) {
+                    let _ = v.out.try_send(ToViewer::Error { text: text.into() });
+                }
+            }
+        }
         let mut events = vec![ev];
         match ev {
             Input::Button { button, down, .. } => note(held.entry(id).or_default(), Held::Button(button), down),

@@ -16,6 +16,7 @@ use windows::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
         },
         Media::Audio::*,
         System::{
@@ -26,7 +27,7 @@ use windows::{
         },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{GUID, Interface},
+    core::{GUID, Interface, PCWSTR},
 };
 use wire::msg::Input;
 
@@ -174,9 +175,10 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
         bail!("there is no display {n}; this machine has {count}");
     }
     let rects: Vec<RECT> = screens.iter().map(|s| s.2).collect();
+    let names = screens.iter().map(|s| Ok(unsafe { s.1.GetDesc()? }.DeviceName)).collect::<Result<Vec<_>>>()?;
     let displays = rects.iter().map(|r| Display { width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }).collect();
     let pipe = Pipe::of_output(screens, displays, n)?;
-    Ok((pipe, opt.input.then_some(Injector { rects, at: n })))
+    Ok((pipe, opt.input.then_some(Injector { names, rects, at: n, looked: Instant::now() })))
 }
 
 /// Windows has no system button that ends a capture.
@@ -460,8 +462,26 @@ unsafe fn draw_pointer(tex: &ID3D11Texture2D, screen: &RECT) -> Result<()> {
 // ---------------------------------------------------------------- input
 
 pub struct Injector {
+    /// Such as \\.\DISPLAY1.
+    names: Vec<[u16; 32]>,
     rects: Vec<RECT>,
     at: usize,
+    /// When the place of the display was last asked for.
+    looked: Instant,
+}
+
+/// Where a display is now, among all of them.
+fn place(name: &[u16; 32]) -> Option<RECT> {
+    let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: the name ends with a zero, and for a display the position is what the union holds.
+    let at = unsafe {
+        if !EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut m).as_bool() {
+            return None;
+        }
+        m.Anonymous1.Anonymous2.dmPosition
+    };
+    let (w, h) = (m.dmPelsWidth as i32, m.dmPelsHeight as i32);
+    (w > 0 && h > 0).then_some(RECT { left: at.x, top: at.y, right: at.x + w, bottom: at.y + h })
 }
 
 /// evdev key code to scan code; the flag marks keys sent with an E0 prefix.
@@ -496,6 +516,15 @@ impl Injector {
     /// Positions refer to this display from now on.
     pub fn select(&mut self, display: usize) {
         self.at = display.min(self.rects.len() - 1);
+        self.look();
+    }
+
+    /// Games change the resolution, which moves and resizes displays while they are shared.
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        if let Some(r) = place(&self.names[self.at]) {
+            self.rects[self.at] = r;
+        }
     }
 
     fn mouse(&self, dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -503,7 +532,10 @@ impl Injector {
     }
 
     /// Windows wants positions as a fraction of all displays together.
-    fn move_to(&self, x: u16, y: u16) -> INPUT {
+    fn move_to(&mut self, x: u16, y: u16) -> INPUT {
+        if self.looked.elapsed() > Duration::from_millis(200) {
+            self.look();
+        }
         let m = |i| unsafe { GetSystemMetrics(i) } as f64;
         let r = &self.rects[self.at];
         let px = r.left as f64 + x as f64 / 65535.0 * (r.right - r.left - 1) as f64;
@@ -750,5 +782,40 @@ fn speak(name: &str, active: &AtomicBool, stop: &AtomicBool, player: &Mutex<Play
         }
         client.Stop()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+    use windows::Win32::Graphics::Gdi::{CDS_TYPE, ChangeDisplaySettingsW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH};
+
+    /// cargo test -p media -- --ignored positions
+    #[test]
+    #[ignore = "changes the resolution for a moment"]
+    fn positions_follow_a_new_resolution() {
+        let mut name = [0; 32];
+        name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()).for_each(|(to, c)| *to = c);
+        let before = place(&name).expect("a display");
+        let mut inj = Injector { names: vec![name], rects: vec![before], at: 0, looked: Instant::now() };
+        let mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+            dmPelsWidth: 800,
+            dmPelsHeight: 600,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { ChangeDisplaySettingsW(Some(&mode), CDS_TYPE(0)) }, DISP_CHANGE_SUCCESSFUL);
+        std::thread::sleep(Duration::from_millis(500));
+        // It never waits, so asking once is enough.
+        let moved = std::pin::pin!(inj.apply(Input::Move { x: 32768, y: 32768 })).poll(&mut Context::from_waker(Waker::noop()));
+        std::thread::sleep(Duration::from_millis(200));
+        let mut p = POINT::default();
+        let read = unsafe { GetCursorPos(&mut p) };
+        unsafe { ChangeDisplaySettingsW(None, CDS_TYPE(0)) };
+        assert!(matches!(moved, Poll::Ready(Ok(()))));
+        read.unwrap();
+        assert!((p.x - 400).abs() < 3 && (p.y - 300).abs() < 3, "{p:?}, and before {before:?}");
     }
 }

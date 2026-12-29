@@ -25,7 +25,10 @@ use windows::{
         System::{
             Com::CoTaskMemFree, JobObjects::*, LibraryLoader::*, Registry::*, RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*,
         },
-        UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+        UI::{
+            Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+            WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+        },
     },
     core::{BOOL, HSTRING, PCWSTR, PWSTR, s, w},
 };
@@ -49,16 +52,39 @@ fn state() -> Result<PathBuf> {
 }
 
 pub fn elevated() -> bool {
+    // SAFETY: this handle needs no closing.
+    has_admin(unsafe { GetCurrentProcess() }).unwrap_or(false)
+}
+
+fn has_admin(process: HANDLE) -> windows::core::Result<bool> {
     let mut token = HANDLE::default();
     let (mut e, mut n) = (TOKEN_ELEVATION::default(), 0);
     // SAFETY: the buffer has the size that is passed.
     unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
         let r = GetTokenInformation(token, TokenElevation, Some((&raw mut e).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut n);
         let _ = CloseHandle(token);
-        r.is_ok() && e.TokenIsElevated != 0
+        r.map(|()| e.TokenIsElevated != 0)
+    }
+}
+
+/// Whether the program in front has administrator rights and this one does not. Windows then drops
+/// our input to it, and SendInput does not say so.
+pub fn front_ignores_us() -> bool {
+    if elevated() {
+        return false;
+    }
+    // SAFETY: the handle is closed after its last use.
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let r = has_admin(p);
+        let _ = CloseHandle(p);
+        r.unwrap_or(false)
     }
 }
 

@@ -158,6 +158,16 @@ try {
       assert(/button 0x110 0/.test(c) && /button 0x111 1/.test(c) && /button 0x111 0/.test(c) && !/WRONG/.test(c), c);
       return centre[0].replace('\n', ', ');
     });
+    await check('a mouse button while another is held, as games use them', async () => {
+      const from = calls().length;
+      await p.mouse.down({ button: 'right' });
+      await p.mouse.down(); await p.mouse.up();
+      await p.mouse.down({ button: 'middle' });
+      await p.mouse.up({ button: 'right' }); await p.mouse.up({ button: 'middle' });
+      await sleep(500);
+      assert.equal(calls().slice(from).match(/^button .*$/gm)?.join(', '),
+        'button 0x111 1, button 0x110 1, button 0x110 0, button 0x112 1, button 0x111 0, button 0x112 0');
+    });
     await check('keyboard, and keys let go when the viewer leaves', async () => {
       await p.keyboard.press('Shift+KeyA');
       await p.keyboard.down('ControlLeft');
