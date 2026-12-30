@@ -1,6 +1,6 @@
 //! `deskstream-ui`: a window and an icon beside the clock for what `deskstream` does, so that everyday
-//! use needs no terminal. It holds nothing itself: sharing runs without it, and both read and write the
-//! same files.
+//! use needs no terminal. It does nothing itself: every button runs a `deskstream` command, and
+//! `deskstream status` tells it how things are.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
@@ -9,9 +9,9 @@ mod command;
 mod icon;
 mod jobs;
 mod pages;
-mod state;
 mod theme;
 mod tray;
+mod watch;
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;

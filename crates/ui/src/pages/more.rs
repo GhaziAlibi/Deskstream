@@ -1,7 +1,7 @@
 //! What is needed once, or when something is wrong.
 
 use crate::{app::App, autostart, command, jobs::Job, theme::{self, strong}};
-use eframe::egui::{Label, RichText, Ui};
+use eframe::egui::{DragValue, Label, RichText, Ui};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     theme::title(ui, "More");
@@ -10,6 +10,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         measure(app, ui);
     }
     special(app, ui);
+    password(app, ui);
     if app.state.joined {
         log(app, ui);
     }
@@ -31,25 +32,27 @@ fn login(app: &mut App, ui: &mut Ui) {
             app.fail(format!("{e:#}"));
         }
         theme::rule(ui);
-        #[cfg(windows)]
-        {
-            let mut on = autostart::sharing();
-            if theme::switch(ui, &mut on, "Share this screen", "Works once this computer has joined a server").changed()
-                && let Err(e) = autostart::set_sharing(on)
-            {
-                app.fail(format!("{e:#}"));
+        match app.state.at_login {
+            Some(mut on) => {
+                let idle = app.busy.is_none();
+                ui.add_enabled_ui(idle, |ui| {
+                    if theme::switch(ui, &mut on, "Share this screen", "Works once this computer has joined a server").changed() {
+                        app.job(Job::AtLogin(on), "Saving");
+                    }
+                });
+            }
+            None => {
+                theme::small(ui, "Sharing starts again by itself, unless you stopped it.");
             }
         }
-        #[cfg(not(windows))]
-        theme::small(ui, "Sharing starts again by itself, unless you stopped it.");
     });
 }
 
-fn run(app: &mut App, title: &'static str, command: anyhow::Result<std::process::Command>, alone: bool) {
+fn run(app: &mut App, title: &'static str, command: anyhow::Result<std::process::Command>, pauses: bool) {
     let ctx = app.ctx.clone();
     app.notice = None;
     match command {
-        Ok(c) => app.running = Some(command::run(title, c, alone.then(|| app.path.clone()), move || ctx.request_repaint())),
+        Ok(c) => app.running = Some(command::run(title, c, (pauses && app.state.shared).then(|| app.path.clone()), move || ctx.request_repaint())),
         Err(e) => app.fail(format!("{e:#}")),
     }
 }
@@ -58,18 +61,21 @@ fn measure(app: &mut App, ui: &mut Ui) {
     ui.label(strong("Speed"));
     theme::card(ui, |ui| {
         ui.add_enabled_ui(app.busy.is_none(), |ui| {
-            theme::row(ui, "Find and save the best settings", "Tests the line to the server and the encoder. Takes about a minute, and sharing pauses", |ui| {
-                if ui.button("Start").clicked() {
-                    let c = command::deskstream(&app.path, &["tune", "--apply"]);
-                    run(app, "Best settings", c, true);
+            theme::row(ui, "Find the best settings", "Tests the line to the server and the encoder. Takes about a minute, and sharing pauses", |ui| {
+                for (name, args) in [("Find and save", &["tune", "--apply", "--pause"][..]), ("Find", &["tune", "--pause"])] {
+                    if ui.button(name).clicked() {
+                        let c = command::deskstream(&app.path, args);
+                        run(app, "Best settings", c, true);
+                    }
                 }
             });
             theme::rule(ui);
-            theme::row(ui, "Measure this computer", "Takes pictures of the screen for 10 seconds with each format, and sends nothing. Sharing pauses", |ui| {
+            theme::row(ui, "Measure this computer", "Takes pictures of the screen with each format, and sends nothing. Sharing pauses", |ui| {
                 if ui.button("Measure").clicked() {
-                    let c = command::deskstream(&app.path, &["bench"]);
+                    let c = command::deskstream(&app.path, &["bench", &app.seconds.to_string(), "--pause"]);
                     run(app, "Measurement", c, true);
                 }
+                ui.add(DragValue::new(&mut app.seconds).range(1..=120).suffix(" s"));
             });
         });
     });
@@ -163,14 +169,55 @@ fn server(app: &mut App, ui: &mut Ui) -> Option<String> {
     }
 }
 
+/// The login of a server's page. Only whoever runs the server needs it.
+fn password(app: &mut App, ui: &mut Ui) {
+    ui.label(strong("Login for the page of your server"));
+    theme::card(ui, |ui| {
+        ui.collapsing("Make a user and a password", |ui| {
+            theme::field(ui, "User", &mut app.typed.user, "", false);
+            theme::field(ui, "New password", &mut app.typed.password, "at least 8 characters", true);
+            let r = theme::field(ui, "Password again", &mut app.typed.password_again, "", true);
+            let t = &app.typed;
+            let ready = !t.user.trim().is_empty() && t.password.chars().count() >= 8 && t.password == t.password_again && app.busy.is_none();
+            if ui.add_enabled_ui(ready, |ui| ui.button("Make the login").clicked()).inner || ready && theme::entered(ui, &r) {
+                app.job(Job::Password { user: app.typed.user.trim().into(), password: app.typed.password.clone() }, "Making the login");
+            }
+            if let Some(text) = &app.login {
+                ui.label("Put this at the end of server.toml on the server, in place of any [login] there, and restart it:");
+                ui.add(Label::new(RichText::new(text).monospace().size(12.0)).selectable(true).wrap());
+                if ui.button("Copy the login").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            }
+        });
+    });
+}
+
+/// How much of a log is shown.
+const LINES: usize = 300;
+
 fn log(app: &mut App, ui: &mut Ui) {
     ui.label(strong("When something is wrong"));
     theme::card(ui, |ui| {
-        if ui.add_enabled(app.busy.is_none(), eframe::egui::Button::new("Show what sharing had to say")).clicked() {
-            app.job(Job::Log, "Reading");
+        ui.add_enabled_ui(app.busy.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Show what sharing had to say").clicked() {
+                    app.job(Job::Log, "Reading");
+                }
+                if ui.button("Show how long each step took").clicked() {
+                    app.job(Job::Timing, "Reading");
+                }
+            });
+        });
+        if !app.state.share.timing_log {
+            theme::small(ui, "How long each step takes is only noted while that is on in Settings.");
         }
         if let Some(text) = &app.log {
-            ui.add(Label::new(RichText::new(text).monospace().size(12.0)).selectable(true).wrap());
+            let cut = text.rmatch_indices('\n').nth(LINES).map_or(0, |(i, _)| i + 1);
+            if cut > 0 {
+                theme::small(ui, format!("The last {LINES} lines. Copy takes all of it."));
+            }
+            ui.add(Label::new(RichText::new(&text[cut..]).monospace().size(12.0)).selectable(true).wrap());
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text(text.clone());
             }

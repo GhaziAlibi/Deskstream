@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use wire::{e2e::Identity, packet::Codec};
 
@@ -72,7 +72,8 @@ impl Server {
     /// another address, and has this one for its page, is the same: see `readdress`.
     pub fn place(dir: &Path, cfg: Option<&Config>, url: &str) -> Self {
         match cfg {
-            None => Self::first(dir, url, None, &key_file()),
+            // Left before, when it was the only one. `create` moves that back.
+            None => Some(Self::further(dir, url, None)).filter(|s| s.key_file.exists()).unwrap_or_else(|| Self::first(dir, url, None, &key_file())),
             Some(c) => c.find(url).unwrap_or_else(|| Self::further(dir, url, None)),
         }
     }
@@ -149,7 +150,7 @@ impl Server {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Share {
     pub enabled: bool,
@@ -322,14 +323,41 @@ fn rewrite(path: &Path, at: usize, url: &str, key: Option<&str>, login_opens: Op
     Ok(())
 }
 
-/// Takes one relay out of the config. When it was the first, the next one moves up.
+/// Where the config stays while this machine is on no relay, for the settings in it.
+fn left_file(path: &Path) -> PathBuf {
+    path.with_file_name("left.toml")
+}
+
+/// Writes the config of a machine that was on no relay, with the settings it had when it left the
+/// last one. The flag says whether there were any.
+pub fn create(path: &Path, place: &Server, url: &str, key: Option<&str>) -> Result<(Server, bool)> {
+    let left = left_file(path);
+    let kept = std::fs::read_to_string(&left).is_ok_and(|text| std::fs::write(path, text).is_ok() && rewrite(path, 0, url, key, None).is_ok());
+    if !kept {
+        std::fs::write(path, template(url, key)).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    let first = load(path)?.servers().remove(0);
+    if place.key_file != first.key_file {
+        place.move_to(&first)?;
+    }
+    if kept {
+        std::fs::remove_file(left)?;
+    }
+    Ok((first, kept))
+}
+
+/// Takes one relay out of the config. When it was the first, the next one moves up. When it was the
+/// only one, there is no config any more, see `create`. Sharing has to end before that: `start::leave`.
 pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
     let cfg = load(path)?;
     let gone = cfg.find(url).with_context(|| format!("{url} is not in {}; see `deskstream list`", path.display()))?;
     let url = &gone.url;
     let all = cfg.servers();
     if all.len() == 1 {
-        bail!("{} is the only server here; join another one first", gone.page());
+        gone.forget_state();
+        gone.move_to(&Server::further(&cfg.dir, url, None))?;
+        std::fs::rename(path, left_file(path)).with_context(|| format!("cannot move {}", path.display()))?;
+        return Ok(gone);
     }
     let first = all[0].is(url);
     // The block to delete: that of the relay itself, or of the one that moves up.
@@ -456,6 +484,30 @@ impl Written for Vec<Codec> {
 }
 
 impl Share {
+    /// Every setting, as it is written in the config.
+    pub fn all(&self) -> Vec<(&'static str, String)> {
+        macro_rules! each {
+            ($($f:ident)*) => { vec![$((stringify!($f), self.$f.written())),*] };
+        }
+        settings!(each)
+    }
+
+    /// Reads `KEY=VALUE` as people type it, where texts and lists need no quotes.
+    pub fn typed(&self, pair: &str) -> Result<(&'static str, String)> {
+        let (key, value) = pair.split_once('=').with_context(|| format!("write it as KEY=VALUE, not {pair}"))?;
+        let (key, value, all) = (key.trim(), value.trim(), self.all());
+        let Some((key, now)) = all.iter().find(|s| s.0 == key) else {
+            let keys: Vec<_> = all.iter().map(|s| s.0).collect();
+            bail!("there is no setting {key}; there are {}", keys.join(", "));
+        };
+        let quoted = |v: &str| if v.starts_with(['"', '\'']) { v.to_string() } else { v.to_string().written() };
+        Ok((key, match now.as_bytes()[0] {
+            b'"' => quoted(value),
+            b'[' if !value.starts_with('[') => format!("[{}]", value.split(',').map(|v| quoted(v.trim())).collect::<Vec<_>>().join(", ")),
+            _ => value.into(),
+        }))
+    }
+
     /// What to write to turn `self` into `new`.
     pub fn changes(&self, new: &Share) -> Vec<(&'static str, String)> {
         let mut out = vec![];
@@ -632,7 +684,20 @@ mod tests {
         remove_server(&path, c).unwrap();
         remove_server(&path, b).unwrap();
         assert!(urls() == [a] && same(a) && load(&path).unwrap().server_key.is_none());
-        assert!(remove_server(&path, a).is_err(), "the last one stays");
+
+        // The last one: no config, but the settings and the key come back.
+        remove_server(&path, a).unwrap();
+        assert!(!path.exists() && !dir.join("device.key").exists());
+        let other = Server::place(&dir, None, "https://d.example");
+        assert!(other.identity(true).unwrap().public() != keys[a], "no other relay gets that key");
+        std::fs::remove_file(dir.join("device.key")).unwrap();
+        let place = Server::place(&dir, None, a);
+        assert_eq!(place.identity(true).unwrap().public(), keys[a]);
+        let (first, kept) = create(&path, &place, a, Some("ka")).unwrap();
+        assert!(kept && first.is(a) && urls() == [a] && same(a) && !left_file(&path).exists());
+        let cfg = load(&path).unwrap();
+        assert_eq!((cfg.server_key.as_deref(), cfg.share.fps, cfg.share.gpu.as_str()), (Some("ka"), 90, "x"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# mine"));
 
         std::fs::write(&path, add_server(&template(a, None), &format!("{a}/"), None)).unwrap();
         assert!(load(&path).is_err(), "the same one twice");
@@ -742,6 +807,15 @@ mod tests {
         assert_eq!(all.len(), 17);
         save_share(&path, &all).unwrap();
         assert_eq!(load(&path).unwrap().share.min_scale, 1.0);
+
+        // As people type them.
+        for (typed, want) in [("fps=60", "60"), (" display = 1 ", "\"1\""), ("resolution=1440p", "\"1440p\""), ("gpu=\"x\"", "\"x\""), ("gpu=", "\"\""),
+            ("codecs=av1, h264", "[\"av1\", \"h264\"]"), ("codecs=[\"h264\"]", "[\"h264\"]"), ("files=true", "true")] {
+            let (key, value) = Share::default().typed(typed).unwrap();
+            assert!(typed.trim().starts_with(key) && value == want, "{typed}: {value}");
+            save_share(&path, &[(key, value)]).unwrap();
+        }
+        assert!(Share::default().typed("speed=1").is_err() && Share::default().typed("fps").is_err());
 
         // Not written the way this expects, or not allowed: left alone.
         let fps = |n: &str| [("fps", n.to_string())];

@@ -175,14 +175,19 @@ try {
     cpSync(join(dir, 'desk'), join(dir, 'before'), { recursive: true });
     assert.equal(deskstream('leave', '1'), `Left ${a.url}.\n`);
     assert.match(deskstream('list'), new RegExp(`^1\t${b.url}\t\\S+\tnot sharing\n$`));
-    assert.throws(() => deskstream('leave', '1'), /only server/);
     // The same by its address.
     rmSync(join(dir, 'desk'), { recursive: true });
     cpSync(join(dir, 'before'), join(dir, 'desk'), { recursive: true });
     assert.equal(deskstream('leave', a.url), `Left ${a.url}.\n`);
-    assert.throws(() => deskstream('leave', b.url), /only server/);
     b.p = b.run();
     await until('relay', () => b.p.log.includes('server_key'));
+    // The only one can be left too, while it is in use. Joining again needs no code.
+    deskstream('share', 'start');
+    assert.match(deskstream('leave', b.url), /^Left .+\n.+on no server now/);
+    assert.throws(() => deskstream('list'), /deskstream join SERVER/);
+    assert.match(deskstream('join', b.url), /Joined as/);
+    assert(readFileSync(clientToml, 'utf8').includes('test:640x360'));
+    assert.equal(deskstream('share', 'stop'), 'Stopped.\n');
     share = start('deskstream', ['--config', clientToml, 'share']);
     await until('online', () => share.log.includes(`through ${b.url}`));
     assert(!share.log.includes(a.url));

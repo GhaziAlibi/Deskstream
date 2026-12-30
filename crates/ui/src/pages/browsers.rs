@@ -1,7 +1,7 @@
 //! Which browsers may open this computer.
 
 use crate::{app::App, jobs::Job, theme::{self, colors, strong}};
-use client::{pair, trust};
+use client::trust;
 use eframe::egui::{RichText, Ui};
 use std::time::Instant;
 
@@ -25,9 +25,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 fn offer(app: &mut App, ui: &mut Ui) {
     let idle = app.busy.is_none();
     let Some(o) = &app.offered else {
-        if ui.add_enabled_ui(idle, |ui| theme::primary(ui, "Pair a browser").clicked()).inner {
-            app.job(Job::Offer, "Making a code");
-        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled_ui(idle, |ui| theme::primary(ui, "Pair a browser").clicked()).inner {
+                app.job(Job::Offer(app.pair_at.clone()), "Making a code");
+            }
+            super::servers::which(ui, "pair", &app.state.places, &mut app.pair_at, Some("On all servers"));
+        });
         return;
     };
     let (mut close, mut open, mut again) = (false, None, false);
@@ -42,19 +45,17 @@ fn offer(app: &mut App, ui: &mut Ui) {
         }
         ui.label("On the device to watch from, open");
         for s in &o.offer.at {
-            let page = s.page();
-            if ui.link(&page).clicked() {
-                open = Some(page);
+            if ui.link(&s.page).clicked() {
+                open = Some(s.page.clone());
             }
         }
         ui.label("and type this code:");
         ui.label(RichText::new(&o.offer.code).monospace().size(26.0));
         ui.label("Or open this link there:");
         for s in &o.offer.at {
-            let Ok(link) = pair::link(s, &o.offer.secret) else { continue };
-            let name = if o.offer.at.len() > 1 { format!("Copy the link for {}", s.page()) } else { "Copy the link".into() };
+            let name = if o.offer.at.len() > 1 { format!("Copy the link for {}", s.page) } else { "Copy the link".into() };
             if ui.button(name).clicked() {
-                ui.ctx().copy_text(link);
+                ui.ctx().copy_text(s.link.clone());
             }
         }
         let left = o.until.saturating_duration_since(Instant::now()).as_secs();
@@ -71,7 +72,7 @@ fn offer(app: &mut App, ui: &mut Ui) {
         app.offered = None;
     }
     if again {
-        app.job(Job::Offer, "Making a code");
+        app.job(Job::Offer(app.pair_at.clone()), "Making a code");
     }
 }
 

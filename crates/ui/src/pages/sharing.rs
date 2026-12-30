@@ -115,10 +115,19 @@ pub fn join(app: &mut App, ui: &mut Ui) {
     theme::card(ui, |ui| {
         let r = theme::field(ui, "Address of the server", &mut app.typed.address, "203.0.113.5 or stream.example.com", false);
         theme::small(ui, if cfg!(windows) { "Joining also starts sharing this screen." } else { "Joining also starts sharing this screen, now and after every login." });
+        ui.collapsing("I have a code from the server", |ui| {
+            theme::small(ui, "From `deskstream-server enroll`. Without one, the server says here if it needs a code.");
+            theme::field(ui, "Code from the server", &mut app.typed.enroll, "ABCD-EFGH-JKLM", false);
+            theme::field(ui, "Key of the server", &mut app.typed.key, "only if it made its own certificate", false);
+        });
         let address = app.typed.address.trim().to_string();
         let ready = !address.is_empty() && app.busy.is_none();
         if ui.add_enabled_ui(ready, |ui| theme::primary(ui, "Join").clicked()).inner || ready && theme::entered(ui, &r) {
             match net::parse(&address) {
+                Ok((address, _)) if !app.typed.enroll.trim().is_empty() => {
+                    let (code, key) = (app.typed.enroll.trim().to_string(), app.typed.key.trim().to_string());
+                    app.job(Job::Enroll { address, code, key }, "Joining");
+                }
                 Ok(_) => app.job(Job::Join(address), "Joining"),
                 Err(e) => app.fail(format!("{e:#}")),
             }

@@ -112,7 +112,7 @@ pub fn pair() -> Result<()> {
         bail!("the login screen is not shared; to change that: deskstream login-screen on SERVER");
     }
     let cfg = config::load(&config_file())?;
-    pair::run(&cfg, cfg.servers())
+    pair::run(&cfg, cfg.servers(), false)
 }
 
 pub fn off() -> Result<()> {

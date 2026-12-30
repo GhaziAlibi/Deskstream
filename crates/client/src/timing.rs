@@ -104,14 +104,11 @@ impl Timing {
     }
 }
 
-/// `deskstream log`
-pub fn print(path: &Path) -> Result<()> {
+/// The newest timing log, and where it is.
+pub fn read(path: &Path) -> Result<(PathBuf, String)> {
     let mut all = vec![];
     if path.exists() {
         let cfg = config::load(path)?;
-        if !cfg.share.timing_log {
-            eprintln!("The timing log is off. To turn it on, set timing_log = true under [share] in {}, and share again.", path.display());
-        }
         all.push(file(&cfg.dir));
     }
     #[cfg(windows)]
@@ -120,7 +117,16 @@ pub fn print(path: &Path) -> Result<()> {
     all.retain(|p| age(p).is_some());
     let last = all.into_iter().max_by_key(age).context("there is no timing log yet")?;
     let text = std::fs::read_to_string(&last).with_context(|| format!("cannot read {}", last.display()))?;
-    eprintln!("From {}", last.display());
+    Ok((last, text))
+}
+
+/// `deskstream log`
+pub fn print(path: &Path) -> Result<()> {
+    if path.exists() && !config::load(path)?.share.timing_log {
+        eprintln!("The timing log is off. To turn it on: deskstream set timing_log=true");
+    }
+    let (from, text) = read(path)?;
+    eprintln!("From {}", from.display());
     print!("{text}");
     Ok(())
 }

@@ -103,6 +103,50 @@ try {
     assert(out.includes(`Open ${URL_} and log in`) && !/code|pair|\?/.test(out), out);
     return out.split('\n')[0];
   });
+  await check('settings and the status by command, as the window uses them', async () => {
+    const json = (...args) => client(['--json', ...args]).trim().split('\n').map((l) => JSON.parse(l));
+    const status = () => json('status')[0].status;
+    const online = () => until('online', () => status().places[0].state && 'Ok' in status().places[0].state);
+    await online();
+    assert(status().shared && status().share.fps === 60 && status().places[0].login_opens, JSON.stringify(status()));
+    assert(client(['status']).startsWith('Shared, nobody is watching\n'));
+    let was = pid();
+    assert.deepEqual(json('set', 'fps=50', 'resolution=720p'), ['done']);
+    assert(status().share.fps === 50 && status().share.resolution === '720p' && pid() !== was, 'it shares again with them');
+    assert(client(['set']).includes('fps = 50\n'));
+    client(['set', 'fps=60', 'resolution=native']);
+    assert.throws(() => client(['set', 'speed=1']), /there is no setting speed/);
+    client(['login-opens', 'off']);
+    assert.equal(status().places[0].login_opens, false);
+    client(['login-opens', 'on', URL_]);
+    assert.equal(status().places[0].login_opens, true);
+    // What is not allowed stops, and asking for it allows it again.
+    client(['set', 'enabled=false']);
+    assert(!status().shared && !status().share.enabled);
+    client(['share', 'start']);
+    assert(status().shared && status().share.enabled);
+
+    const f = start('deskstream', ['--json', 'status', '--follow']);
+    const heard = () => f.log.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    await until('the first', () => heard().length);
+    client(['share', 'stop']);
+    await until('the change', () => heard().some((s) => s.status && !s.status.shared));
+    f.stdin.end();
+    await until('the end', () => f.exitCode === 0);
+    client(['share', 'start']);
+    await online();
+    // Measuring needs the encoder for itself.
+    was = pid();
+    const out = client(['bench', '1', '--pause']);
+    assert(out.startsWith('Sharing pauses') && out.includes('frames sent') && out.trimEnd().endsWith('Sharing again.'), out);
+    assert(status().shared && pid() !== was);
+    const b = start('deskstream', ['bench', '30', '--pause']);
+    await until('it measures', () => b.log.includes('Move something'));
+    b.kill('SIGINT');
+    await until('the end', () => b.exitCode !== null);
+    assert(b.exitCode === 1 && status().shared, b.log);
+    await online();
+  });
   await check('it starts at every login', () => {
     assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && existsSync(join(dir, 'enabled')));
   });
@@ -315,6 +359,19 @@ try {
     await page.click('#back');
     await shows(page, 'home');
     assert(!page.url().includes('join'), page.url());
+    // The same as the window does it.
+    const w = start('deskstream', ['--config', join(dir, 'fifth/client.toml'), '--json', 'join', URL_]);
+    const said = () => w.log.split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+    const asked = (n) => until('a question', () => said().filter((s) => s.ask).length === n);
+    await asked(1);
+    assert(said()[0].ask.page === url && said()[0].ask.wrong === null, w.log);
+    w.stdin.write(`${code}\n`);
+    await asked(2);
+    assert(said()[1].ask.wrong.includes('wrong or was already used'), w.log);
+    w.stdin.end();
+    await until('the end', () => w.exitCode !== null);
+    assert(w.exitCode === 1 && said().at(-1).error.startsWith('no code was given') && !existsSync(join(dir, 'fifth/client.toml')), w.log);
+
     const q = start('deskstream', ['--config', join(dir, 'fourth/client.toml'), 'join', URL_]);
     q.stdin.end(`${code}\n`);
     await until('the end', () => q.exitCode !== null);

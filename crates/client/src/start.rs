@@ -123,7 +123,16 @@ fn background(path: &Path, cfg: &Config) -> Result<std::path::PathBuf> {
         });
     }
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        // Or it would hold them open, and who reads what this prints would wait for as long as it shares.
+        for h in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+            // SAFETY: handles of this program. Where there is none, it fails and nothing happens.
+            let _ = unsafe { SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+        }
+    }
     c.spawn().context("cannot start sharing")?;
     Ok(log)
 }
@@ -236,12 +245,56 @@ pub async fn end(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies a change of the config, if this screen is being shared.
-pub async fn refresh(path: &Path) -> Result<()> {
-    if config::shared(&config::load(path)?.dir)? {
-        start(path, None).await?;
+/// Takes this computer off a server. Without any there is nothing to share through, so that ends first.
+pub async fn leave(path: &Path, url: &str) -> Result<Server> {
+    let cfg = config::load(path)?;
+    if cfg.servers().len() == 1 && cfg.find(url).is_some() {
+        halt(path).await?;
+    }
+    config::remove_server(path, url)
+}
+
+/// Applies a change of the config, if this screen is being shared. `false`: it is not, any more.
+pub async fn refresh(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let cfg = config::load(path)?;
+    if !config::shared(&cfg.dir)? {
+        return Ok(false);
+    }
+    if !cfg.share.enabled {
+        halt(path).await?;
+        return Ok(false);
+    }
+    begin(path).await?;
+    Ok(true)
+}
+
+/// Starts because somebody asked for it, so it is also allowed from now on.
+pub async fn allow(path: &Path) -> Result<()> {
+    if path.exists() && !config::load(path)?.share.enabled {
+        config::save_share(path, &[("enabled", "true".into())])?;
     }
     Ok(())
+}
+
+/// Does `work` while this screen is not shared, as both need the encoder and the line, and then goes
+/// on sharing if it was. Ctrl+C ends only the work.
+pub async fn paused(path: &Path, work: impl Future<Output = Result<()>>) -> Result<()> {
+    let was = stop(&config::load(path)?.dir).await?;
+    if was {
+        println!("Sharing pauses for this.\n");
+    }
+    let r = tokio::select! {
+        r = work => r,
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("stopped")),
+    };
+    if was {
+        println!("\nSharing again.");
+        begin(path).await?;
+    }
+    r
 }
 
 /// Starting at login, as a systemd user unit.

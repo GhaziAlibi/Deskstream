@@ -1,7 +1,7 @@
 //! The window: what it knows, and what goes on around the pages.
 
-use crate::{SHOW, command::{Question, Running}, jobs::{self, Done, Job, News}, pages, state::{self, State}, theme::{self, colors, strong}};
-use client::{config::Share, join, pair, trust};
+use crate::{SHOW, command::{Question, Running}, jobs::{self, Done, Job, News, Pairing}, pages, theme::{self, colors, strong}, watch::Watch};
+use client::{config::Share, join, say::Offer, status::State};
 use eframe::egui::{self, Align, CentralPanel, Context, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Ui, vec2};
 use std::{path::PathBuf, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
 
@@ -24,10 +24,11 @@ pub struct Notice {
 
 /// A pairing code on show.
 pub struct Offered {
-    pub offer: pair::Offer,
+    pub offer: Offer,
     pub until: Instant,
     /// What came of it.
     pub end: Option<String>,
+    _waits: Pairing,
 }
 
 /// What is typed into the fields.
@@ -39,6 +40,14 @@ pub struct Typed {
     pub again: String,
     pub special: String,
     pub answer: String,
+    /// From `deskstream-server enroll`, with the key of the server.
+    pub enroll: String,
+    pub key: String,
+    /// Another machine to open.
+    pub machine: String,
+    pub user: String,
+    pub password: String,
+    pub password_again: String,
 }
 
 pub struct App {
@@ -52,6 +61,14 @@ pub struct App {
     pub offered: Option<Offered>,
     pub invite: Option<String>,
     pub log: Option<String>,
+    /// The login for a server, to put in its config.
+    pub login: Option<String>,
+    /// The server to pair a browser with, of several.
+    pub pair_at: Option<String>,
+    /// The server that another machine is on.
+    pub view_at: Option<String>,
+    /// How long to measure each format, in seconds.
+    pub seconds: u32,
     pub ask: Option<(join::Ask, mpsc::Sender<String>)>,
     pub running: Option<Running>,
     /// What is being done, in words.
@@ -59,13 +76,11 @@ pub struct App {
     pub ctx: Context,
     jobs: mpsc::Sender<Job>,
     news: mpsc::Receiver<News>,
-    seen: Arc<Mutex<State>>,
-    /// Looks again at once.
-    look: mpsc::Sender<()>,
+    watch: Watch,
     show: Arc<Mutex<Option<String>>>,
 }
 
-/// How often the files are read while the window is open.
+/// How often to see whether another copy wants this window shown.
 const EVERY: Duration = Duration::from_millis(700);
 
 impl App {
@@ -76,24 +91,20 @@ impl App {
             let _ = tx.send(n);
             c.request_repaint();
         });
-        let state = state::look(&path);
-        let (seen, show) = (Arc::new(Mutex::new(state.clone())), Arc::new(Mutex::new(None)));
-        let (look, again) = mpsc::channel();
-        let (p, s, w, c) = (path.clone(), seen.clone(), show.clone(), ctx.clone());
+        let c = ctx.clone();
+        let watch = Watch::new(path.clone(), move || c.request_repaint());
+        let state = watch.now();
+        let show = Arc::new(Mutex::new(None));
+        let (asked, w, c) = (path.with_file_name(SHOW), Arc::downgrade(&show), ctx.clone());
         std::thread::spawn(move || {
-            while again.recv_timeout(EVERY) != Err(mpsc::RecvTimeoutError::Disconnected) {
-                let now = state::look(&p);
-                // Nothing is drawn while nothing changes.
-                if *s.lock().unwrap() != now {
-                    *s.lock().unwrap() = now;
-                    c.request_repaint();
-                }
-                let asked = p.with_file_name(SHOW);
+            while let Some(w) = w.upgrade() {
                 if let Ok(text) = std::fs::read_to_string(&asked) {
-                    let _ = std::fs::remove_file(asked);
+                    let _ = std::fs::remove_file(&asked);
                     *w.lock().unwrap() = Some(text);
                     c.request_repaint();
                 }
+                drop(w);
+                std::thread::sleep(EVERY);
             }
         });
         let mut app = Self {
@@ -106,14 +117,17 @@ impl App {
             offered: None,
             invite: None,
             log: None,
+            login: None,
+            pair_at: None,
+            view_at: None,
+            seconds: 10,
             ask: None,
             running: None,
             busy: None,
             ctx: ctx.clone(),
             jobs,
             news,
-            seen,
-            look,
+            watch,
             show,
         };
         if let Some(n) = notice {
@@ -159,15 +173,21 @@ impl App {
                 }
                 News::Done(r) => {
                     (self.busy, self.ask) = (None, None);
-                    let _ = self.look.send(());
+                    self.watch.look();
                     match r {
                         Ok(d) => self.done(d),
                         Err(e) => self.fail(format!("{e:#}")),
                     }
                 }
+                News::Paired { code, end } => {
+                    if let Some(o) = self.offered.as_mut().filter(|o| o.offer.code == code) {
+                        o.end = Some(end);
+                    }
+                    self.watch.look();
+                }
             }
         }
-        let now = self.seen.lock().unwrap().clone();
+        let now = self.watch.now();
         if now != self.state {
             self.state.share.follow(&now.share, &mut self.edited);
             if !now.guests {
@@ -175,14 +195,8 @@ impl App {
             }
             self.state = now;
         }
-        if let Some(o) = self.offered.as_mut().filter(|o| o.end.is_none()) {
-            let used = client::config::load(&self.path).ok().and_then(|c| o.offer.used(&c));
-            o.end = match used {
-                Some(Some(fp)) => Some(format!("Paired with {fp}.")),
-                Some(None) => Some("The code was used.".into()),
-                None if Instant::now() >= o.until => Some("The code has expired.".into()),
-                None => None,
-            };
+        if self.offered.as_ref().is_some_and(|o| o.end.is_none()) {
+            // The time that is left.
             self.ctx.request_repaint_after(Duration::from_secs(1));
         }
         if let Some(text) = self.show.lock().unwrap().take() {
@@ -200,22 +214,30 @@ impl App {
                 (self.typed.pin, self.typed.again) = Default::default();
             }
             Done::Joined(j) => {
-                self.typed.address.clear();
-                let page = j.place.page();
+                (self.typed.address, self.typed.enroll, self.typed.key) = Default::default();
+                let page = j.page;
                 let mut text = format!("This computer is on {page} as {}, and its screen is shared.", j.name);
                 if j.login_opens {
                     text += " To watch, open that page on another device and log in.";
                 } else if j.new {
                     // No browser knows this server yet.
                     self.page = Page::Browsers;
-                    self.job(Job::Offer, "Making a code");
+                    self.pair_at = None;
+                    self.job(Job::Offer(None), "Making a code");
                 }
                 if j.own {
                     text += " The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.";
                 }
                 self.say(text);
             }
-            Done::Offer(offer) => self.offered = Some(Offered { offer, until: Instant::now() + Duration::from_secs(trust::OFFER_SECS), end: None }),
+            Done::Offer(offer, waits) => {
+                let until = Instant::now() + Duration::from_secs(offer.seconds);
+                self.offered = Some(Offered { offer, until, end: None, _waits: waits });
+            }
+            Done::Login(text) => {
+                (self.typed.password, self.typed.password_again) = Default::default();
+                self.login = Some(text);
+            }
             Done::Invite(link) => self.invite = Some(link),
             Done::Log(text) => self.log = Some(if text.trim().is_empty() { "There is nothing yet.".into() } else { text }),
         }
@@ -267,7 +289,7 @@ impl App {
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), here, name));
             if r.clicked() {
                 self.page = page;
-                (self.log, self.notice) = (None, None);
+                (self.log, self.login, self.notice) = (None, None, None);
             }
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

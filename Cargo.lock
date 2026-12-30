@@ -4247,7 +4247,6 @@ dependencies = [
  "egui_kittest",
  "ksni",
  "net",
- "tokio",
  "tray-icon",
  "windows",
  "wire",

@@ -251,7 +251,7 @@ pub fn pair() -> Result<()> {
         bail!("there is no service yet; to change that: deskstream service on SERVER");
     }
     let cfg = config::load(&path)?;
-    pair::run(&cfg, cfg.servers())
+    pair::run(&cfg, cfg.servers(), false)
 }
 
 pub fn off() -> Result<()> {

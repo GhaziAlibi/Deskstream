@@ -69,7 +69,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     });
     ui.label(strong("When there is a delay"));
     theme::card(ui, |ui| {
-        theme::switch(ui, &mut s.timing_log, "Log how long each step takes", "Numbers only. To see it: deskstream log");
+        theme::switch(ui, &mut s.timing_log, "Log how long each step takes", "Numbers only. To see it, watch for a minute and look under More");
     });
     if cfg!(target_os = "linux") {
         ui.label(strong("Graphics card"));

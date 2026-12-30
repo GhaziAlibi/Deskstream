@@ -1,6 +1,9 @@
 //! What `deskstream` does, for the command itself and for the window in `crates/ui`.
 
+#[cfg(windows)]
+pub mod at_login;
 pub mod bench;
+pub mod cli;
 mod clipboard;
 pub mod config;
 mod files;
@@ -10,10 +13,12 @@ pub mod login_screen;
 pub mod pair;
 pub mod pin;
 mod rate;
+pub mod say;
 #[cfg(windows)]
 pub mod service;
 pub mod share;
 pub mod start;
+pub mod status;
 pub mod timing;
 pub mod trust;
 pub mod tune;

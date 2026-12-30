@@ -1,6 +1,6 @@
 //! Clicks through the pages without a window, on files of their own.
 
-use crate::{app::{App, Page}, state::tests::folder, theme};
+use crate::{app::{App, Page}, command::tests::folder, theme};
 use client::{config, trust::{Role, Trust}, watching::{self, Watcher}};
 use eframe::egui::{Role as What, Vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -118,7 +118,8 @@ fn browsers_are_paired_and_removed() {
     click(&mut w, "Pair a browser");
     until(&mut w, "a code", |w| w.query_by_label("Copy the link").is_some());
     assert!(w.query_by_label_contains("does not work yet").is_some());
-    let secret = w.state().as_ref().unwrap().offered.as_ref().unwrap().offer.secret;
+    let link = w.state().as_ref().unwrap().offered.as_ref().unwrap().offer.at[0].link.clone();
+    let secret = wire::unb64(link.rsplit('.').next().unwrap()).unwrap();
     t.add(&[8; 32], Role::Owner).unwrap();
     assert!(t.redeem(&secret));
     let new = wire::e2e::fingerprint(&[8; 32]);
@@ -156,5 +157,67 @@ fn shows_who_is_watching() {
     until(&mut w, "it ended", |w| !w.state().as_ref().unwrap().state.shared);
     go(&mut w, Page::Sharing);
     assert!(w.query_by_label("1234-abcd").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_only_server_can_be_left() {
+    let (dir, path) = configured();
+    let mut w = window(&path);
+    click(&mut w, "Servers");
+    click(&mut w, "Leave");
+    assert!(path.exists(), "asked again first");
+    click(&mut w, "Really leave it?");
+    until(&mut w, "it is left", |w| !w.state().as_ref().unwrap().state.joined);
+    w.run_steps(3);
+    assert!(!path.exists() && w.state().as_ref().unwrap().notice.is_none());
+    assert!(w.query_by_label("Join a server").is_some() && w.query_by_label("Leave").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn logs_and_logins_are_shown() {
+    let (dir, path) = configured();
+    std::fs::write(dir.join("timing.log"), "first\n".to_string() + &"x\n".repeat(400) + "last").unwrap();
+    let mut w = window(&path);
+    go(&mut w, Page::More);
+    click(&mut w, "Show how long each step took");
+    until(&mut w, "the log", |w| w.state().as_ref().unwrap().log.is_some());
+    w.run_steps(3);
+    assert!(w.state().as_ref().unwrap().log.as_ref().unwrap().starts_with("first") && w.query_by_label_contains("The last 300 lines").is_some());
+
+    w.get_by_role_and_label(What::DisclosureTriangle, "Make a user and a password").click();
+    w.run_ok();
+    for (what, label, text) in [(What::TextInput, "User", "me"), (What::PasswordInput, "New password", "long enough"), (What::PasswordInput, "Password again", "long enough")] {
+        let f = w.get_by_role_and_label(what, label);
+        f.focus();
+        f.type_text(text);
+        w.run_steps(3);
+    }
+    click(&mut w, "Make the login");
+    until(&mut w, "a login", |w| w.query_by_label("Copy the login").is_some());
+    let app = w.state().as_ref().unwrap();
+    assert!(app.login.as_ref().unwrap().contains("user = \"me\"") && app.typed.password.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_of_several_servers_is_chosen() {
+    let (dir, path) = configured();
+    std::fs::write(&path, config::add_server(&std::fs::read_to_string(&path).unwrap(), "https://b.example", None)).unwrap();
+    let mut w = window(&path);
+    let b = w.state().as_ref().unwrap().state.places[1].url.clone();
+    w.state_mut().as_mut().unwrap().pair_at = Some(b);
+    go(&mut w, Page::Browsers);
+    click(&mut w, "Pair a browser");
+    until(&mut w, "it was never there", |w| w.state().as_ref().unwrap().notice.as_ref().is_some_and(|n| n.text.contains("knows its name")));
+    go(&mut w, Page::Servers);
+    assert!(w.query_by_label("Open another computer").is_some());
+    client::config::remove_server(&path, "https://b.example").unwrap();
+    until(&mut w, "one is left", |w| w.state().as_ref().unwrap().state.places.len() == 1);
+    go(&mut w, Page::Browsers);
+    assert!(w.state().as_ref().unwrap().pair_at.is_none());
+    click(&mut w, "Pair a browser");
+    until(&mut w, "a code", |w| w.query_by_label("Copy the link").is_some());
     std::fs::remove_dir_all(dir).unwrap();
 }

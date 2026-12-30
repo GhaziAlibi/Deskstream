@@ -1,11 +1,12 @@
 //! Runs a `deskstream` command that has more to say than yes or no, and shows what it says.
 
+use crate::jobs;
 use anyhow::{Context, Result};
-use client::{config, join, start};
+use client::{join, say::{self, Said}};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -16,6 +17,7 @@ struct Output {
     answered: usize,
     /// How it ended.
     end: Option<bool>,
+    cancelled: bool,
 }
 
 pub struct Running {
@@ -70,6 +72,7 @@ impl Running {
     /// Without an answer to wait for, it ends by itself where it cannot be ended from here, as root.
     pub fn cancel(&mut self) {
         self.stdin = None;
+        self.out.lock().unwrap().cancelled = true;
         if let Some(c) = &mut *self.child.lock().unwrap() {
             let _ = c.kill();
         }
@@ -78,11 +81,22 @@ impl Running {
 
 /// `deskstream` with these arguments, without a console window of its own.
 pub fn deskstream(path: &Path, args: &[&str]) -> Result<Command> {
-    let mut c = Command::new(client::command()?);
-    c.arg("--config").arg(std::path::absolute(path)?).args(args);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    Ok(c)
+    let path = std::path::absolute(path)?;
+    #[cfg(test)]
+    return Ok(tests::stand_in(&path, args));
+    #[cfg(not(test))]
+    {
+        let mut c = Command::new(client::command()?);
+        c.arg("--config").arg(path).args(args);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+        Ok(c)
+    }
+}
+
+/// What a command with `--json` says, until it ends.
+pub fn lines(from: ChildStdout) -> impl Iterator<Item = Said> {
+    BufReader::new(from).lines().map_while(Result::ok).filter_map(|l| say::heard(&l))
 }
 
 /// The same as root, which the desktop asks a password for. It keeps a config of its own.
@@ -93,8 +107,8 @@ pub fn as_root(args: &[&str]) -> Result<Command> {
     Ok(c)
 }
 
-/// `alone`: sharing pauses meanwhile, as both need the encoder and the line.
-pub fn run(title: &'static str, mut command: Command, alone: Option<PathBuf>, changed: impl Fn() + Send + 'static) -> Running {
+/// `resume`: the command pauses sharing, which has to go on also when it is cancelled.
+pub fn run(title: &'static str, mut command: Command, resume: Option<PathBuf>, changed: impl Fn() + Send + 'static) -> Running {
     let out = Arc::new(Mutex::new(Output::default()));
     let child = Arc::new(Mutex::new(None));
     let (stdin, mut theirs) = match std::io::pipe() {
@@ -138,10 +152,11 @@ pub fn run(title: &'static str, mut command: Command, alone: Option<PathBuf>, ch
             let mut child = c.lock().unwrap().take().context("it is gone")?;
             Ok(child.wait()?.success())
         };
-        let done = match &alone {
-            None => go(),
-            Some(path) => paused(path, &say, &mut go),
-        };
+        let mut done = go();
+        if let Some(path) = resume.filter(|_| o.lock().unwrap().cancelled) {
+            say("\nSharing again.\n");
+            done = jobs::simply(&path, &["share", "start"]).map(|_| false);
+        }
         if let Err(e) = &done {
             say(&format!("{e:#}\n"));
         }
@@ -151,24 +166,35 @@ pub fn run(title: &'static str, mut command: Command, alone: Option<PathBuf>, ch
     Running { title, out, child, stdin }
 }
 
-/// Runs `go` while this screen is not shared, and then goes on sharing if it was.
-fn paused(path: &Path, say: &dyn Fn(&str), go: &mut dyn FnMut() -> Result<bool>) -> Result<bool> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let was = rt.block_on(start::stop(&config::load(path)?.dir))?;
-    if was {
-        say("Sharing pauses for this.\n\n");
-    }
-    let r = go();
-    if was {
-        say("\nSharing again.\n");
-        rt.block_on(start::begin(path))?;
-    }
-    r
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    pub fn folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ds-ui-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const ARGS: &str = "DESKSTREAM_TEST_ARGS";
+
+    /// The command itself may not be built when tests run, but this program contains it.
+    pub fn stand_in(path: &Path, args: &[&str]) -> Command {
+        let all = [&["--config", path.to_str().unwrap()], args].concat();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["command::tests::is_the_command", "--exact", "--nocapture"]).env(ARGS, all.join("\x1f"));
+        c
+    }
+
+    #[test]
+    fn is_the_command() {
+        if let Ok(args) = std::env::var(ARGS) {
+            // The harness has begun a line.
+            println!();
+            let ok = client::cli::main(args.split('\x1f').map(Into::into).collect()) == std::process::ExitCode::SUCCESS;
+            std::process::exit(!ok as i32);
+        }
+    }
 
     #[test]
     fn questions() {

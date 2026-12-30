@@ -50,7 +50,7 @@ pub fn draw(size: u32, look: Look) -> Vec<u8> {
 }
 
 impl Look {
-    pub fn of(s: &crate::state::State) -> Self {
+    pub fn of(s: &client::status::State) -> Self {
         match s.shared {
             false => Look::Off,
             true if s.watching.is_empty() => Look::On,

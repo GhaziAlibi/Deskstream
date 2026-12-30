@@ -1,8 +1,9 @@
 //! The icon beside the clock: shows whether this screen is shared and watched, also while the window is
 //! closed. A program of its own, as a window that is closed then costs nothing.
 
-use crate::{icon::{self, Look}, jobs, state::{self, State}};
+use crate::{icon::{self, Look}, jobs, watch::Watch};
 use anyhow::{Context, Result};
+use client::status::State;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
 
 const EVERY: Duration = Duration::from_millis(1000);
@@ -45,14 +46,11 @@ fn open(path: &Path, notice: Option<&str>, token: Option<String>) -> Result<()> 
 fn act(path: &Path, act: Act, token: Option<String>) {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        let sharing = |start: bool| -> Result<()> {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            rt.block_on(async { if start { jobs::begin(&path).await } else { client::start::halt(&path).await.map(drop) } })
-        };
+        let sharing = |what: &str| jobs::simply(&path, &["share", what]).map(drop);
         let r = match act {
             Act::Open => open(&path, None, token),
-            Act::Start => sharing(true),
-            Act::Stop => sharing(false),
+            Act::Start => sharing("start"),
+            Act::Stop => sharing("stop"),
             Act::Quit => std::process::exit(0),
         };
         if let Err(e) = r {
@@ -102,12 +100,13 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
     }
 
-    let first = state::look(&path);
+    let watch = Watch::new(path.clone(), || {});
+    let first = watch.now();
     let handle = Tray { path: path.clone(), state: first.clone() }.spawn().context("this desktop has no place for the icon")?;
     let mut last = first;
     while !handle.is_stopped() {
         std::thread::sleep(EVERY);
-        let now = state::look(&path);
+        let now = watch.now();
         if now != last {
             last = now.clone();
             handle.update(|t| t.state = now);
@@ -131,7 +130,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
         Ok((m, ids))
     };
-    let mut last = state::look(&path);
+    let watch = Watch::new(path.clone(), || {});
+    let mut last = watch.now();
     let (m, mut ids) = build(&last)?;
     let tip = |s: &State| format!("Deskstream: {}", s.words());
     let icon = TrayIconBuilder::new().with_menu(Box::new(m)).with_menu_on_left_click(false).with_icon(draw(&last)?).with_tooltip(tip(&last)).build()?;
@@ -152,7 +152,7 @@ pub fn run(path: PathBuf) -> Result<()> {
                     act(&path, Act::Open, None);
                 }
             }
-            let now = state::look(&path);
+            let now = watch.now();
             if now != last {
                 let (m, i) = build(&now)?;
                 icon.set_menu(Some(Box::new(m)));

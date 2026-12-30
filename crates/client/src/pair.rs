@@ -1,8 +1,8 @@
 //! `deskstream pair`: lets one more browser open this machine.
 
-use crate::{config::{Config, Server}, trust};
+use crate::{config::{Config, Server}, say::{self, Said, say}, trust};
 use anyhow::{Context, Result, bail};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where a browser can be paired, of the servers in the config: all that people know by a name, or
 /// else all.
@@ -74,8 +74,20 @@ impl Offer {
     }
 }
 
-pub fn run(cfg: &Config, at: Vec<Server>) -> Result<()> {
+pub fn run(cfg: &Config, at: Vec<Server>, json: bool) -> Result<()> {
     let o = offer(cfg, at)?;
+    if json {
+        let at = o.at.iter().map(|s| Ok(say::At { page: s.page(), link: link(s, &o.secret)? })).collect::<Result<_>>()?;
+        say(&Said::Offer(say::Offer { code: o.code.clone(), seconds: trust::OFFER_SECS, at }))?;
+        let end = Instant::now() + Duration::from_secs(trust::OFFER_SECS);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(by) = o.used(cfg) {
+                return say(&Said::Used(by));
+            }
+        }
+        return say(&Said::Expired);
+    }
     println!("{}", text(&o.at, &o.code, &o.secret)?);
     println!("They work once, for 5 minutes, while sharing runs. Anyone who has them can use them, so keep them private.");
     for _ in 0..trust::OFFER_SECS {

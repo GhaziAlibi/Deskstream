@@ -2,6 +2,7 @@
 
 use crate::{config, config::Server, pair, start, trust::Trust};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{io::Write, path::Path, process::Stdio};
 use wire::msg::AuthResult;
 
@@ -18,9 +19,11 @@ pub fn hostname() -> String {
 }
 
 /// What came of joining.
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Joined {
     pub name: String,
-    pub place: Server,
+    /// Where browsers find the page.
+    pub page: String,
     /// Whether the certificate is one the server made itself.
     pub own: bool,
     /// Whether this computer was not on that server before.
@@ -30,6 +33,7 @@ pub struct Joined {
 }
 
 /// A server wants a code from a computer that is new to it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Ask {
     /// Gives one to whoever logs in there.
     pub page: String,
@@ -83,7 +87,7 @@ pub fn ask_in_terminal(a: Ask) -> Result<String> {
 }
 
 /// Puts this computer on a server and into the config, as `name` if that is free there.
-pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut(Ask) -> Result<String>) -> Result<Joined> {
+pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut(Ask) -> Result<String>) -> Result<(Joined, Server)> {
     let (server, own) = net::parse(address)?;
     let path = &std::path::absolute(path)?;
     let dir = path.parent().context("bad config path")?;
@@ -132,12 +136,20 @@ pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut
             let text = config::set_share(&std::fs::read_to_string(path)?, &[("enabled", "true".into())]);
             if new { config::add_server(&text, &server, pin.as_deref()) } else { text }
         }
-        None => config::set_share(&config::template(&server, pin.as_deref()), &[("enabled", "true".into()), ("allow_input", "true".into())]),
+        None => {
+            let kept;
+            (place, kept) = config::create(path, &place, &server, pin.as_deref())?;
+            let mut on = vec![("enabled", "true".to_string())];
+            if !kept {
+                on.push(("allow_input", "true".into()));
+            }
+            config::set_share(&std::fs::read_to_string(path)?, &on)
+        }
     };
     std::fs::write(path, text)?;
     let login_opens = start::agree(path, &server, r.login_opens)?;
     let own = own && server == place.page();
-    Ok(Joined { name, place, own, new, login_opens })
+    Ok((Joined { name, page: place.page(), own, new, login_opens }, place))
 }
 
 /// This computer's name with something behind it. The server cuts names at 28 characters, which
@@ -160,15 +172,15 @@ pub async fn came_online(cfg: &config::Config) -> bool {
 }
 
 /// How to open what a service shares. `command` is the one that manages it.
-pub fn tell(cfg: &config::Config, joined: Option<Joined>, command: &str) -> Result<()> {
+pub fn tell(cfg: &config::Config, joined: Option<(Joined, Server)>, command: &str) -> Result<()> {
     let t = Trust::new(&cfg.dir);
     match joined {
-        Some(j) if j.login_opens => println!("Open {}, log in, and choose {}.", j.place.page(), j.name),
-        Some(j) if j.new || t.all().is_empty() => {
+        Some((j, _)) if j.login_opens => println!("Open {}, log in, and choose {}.", j.page, j.name),
+        Some((j, place)) if j.new || t.all().is_empty() => {
             let (code, secret) = t.offer()?;
-            println!("{}\nThe code and the link work once, for 5 minutes.", pair::text(&[j.place], &code, &secret)?);
+            println!("{}\nThe code and the link work once, for 5 minutes.", pair::text(&[place], &code, &secret)?);
         }
-        Some(j) => println!("To watch, open {} in a browser you paired with {} before.", j.place.page(), j.name),
+        Some((j, _)) => println!("To watch, open {} in a browser you paired with {} before.", j.page, j.name),
         None => {}
     }
     println!("\nFor one more browser: deskstream {command} pair\nTo stop: deskstream {command} off");
@@ -177,7 +189,7 @@ pub fn tell(cfg: &config::Config, joined: Option<Joined>, command: &str) -> Resu
 
 pub async fn run(path: &Path, address: &str) -> Result<()> {
     let path = &std::path::absolute(path)?;
-    let Joined { name, place, own, new, login_opens } = enter(path, address, hostname(), &mut ask_in_terminal).await?;
+    let (Joined { name, page, own, new, login_opens }, place) = enter(path, address, hostname(), &mut ask_in_terminal).await?;
     let cfg = config::load(path)?;
 
     let can = if cfg.share.allow_input { "see and use" } else { "see" };
@@ -189,12 +201,12 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     let trust = Trust::new(&cfg.dir);
     // A browser is paired with one address, so none knows a new server yet.
     if login_opens {
-        said += &format!("\nOpen {} and log in. Whoever has that login can {can} this computer.\n", place.page());
+        said += &format!("\nOpen {page} and log in. Whoever has that login can {can} this computer.\n");
     } else if new || trust.all().is_empty() {
         let (code, secret) = trust.offer()?;
         said += &format!("\n{}\nThe code and the link work once, for 5 minutes.\n", pair::text(&[place.clone()], &code, &secret)?);
     } else {
-        said += &format!("\nTo watch, open {} in a browser you paired before.\nTo add another browser, run: deskstream pair\n", place.page());
+        said += &format!("\nTo watch, open {page} in a browser you paired before.\nTo add another browser, run: deskstream pair\n");
     }
     if own {
         said += "\nThe browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n";

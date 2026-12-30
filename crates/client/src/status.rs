@@ -1,10 +1,13 @@
-//! How things are, read from the files that the program that shares and the commands keep.
+//! `deskstream status`: how things are, read from the files that the program that shares and the
+//! commands keep.
 
-use client::{config::{self, Share}, pin, trust::{Role, Trust}, watching::{self, Watcher}};
-use std::path::Path;
+use crate::{config::{self, Share}, pin, say::{Said, say}, trust::{self, Role, Trust}, watching::{self, Watcher}};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::{path::Path, sync::mpsc, time::Duration};
 
 /// A server this computer is on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Place {
     pub url: String,
     pub page: String,
@@ -14,14 +17,14 @@ pub struct Place {
     pub login_opens: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Paired {
     pub fingerprint: String,
     pub added: u64,
     pub guest: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// Whether there is a config, which comes from joining a server.
     pub joined: bool,
@@ -38,13 +41,73 @@ pub struct State {
     /// Whether an owner shares with guests now.
     pub guests: bool,
     pub login_screen: bool,
+    /// Windows: whether sharing starts when somebody logs in. Elsewhere that goes with starting it.
+    pub at_login: Option<bool>,
+}
+
+/// How often `follow` looks.
+const EVERY: Duration = Duration::from_millis(700);
+
+/// Says how things are whenever that changes, until the input ends. A line there: look again at once.
+pub fn follow(path: &Path) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in std::io::stdin().lines().map_while(Result::ok) {
+            let _ = tx.send(());
+        }
+    });
+    let mut last = None;
+    loop {
+        let now = look(path);
+        if last.as_ref() != Some(&now) {
+            say(&Said::Status(Box::new(now.clone())))?;
+            last = Some(now);
+        }
+        if rx.recv_timeout(EVERY) == Err(mpsc::RecvTimeoutError::Disconnected) {
+            return Ok(());
+        }
+    }
+}
+
+/// The same in words.
+pub fn print(s: &State) {
+    println!("{}", s.words());
+    if let Some(p) = &s.problem {
+        println!("Problem: {p}");
+    }
+    for p in &s.places {
+        let how = match &p.state {
+            _ if !s.shared => "not sharing".into(),
+            Some(Ok(())) => "online".into(),
+            Some(Err(e)) => format!("not online: {e}"),
+            None => "connecting".into(),
+        };
+        let login = if p.login_opens == Some(true) { ", logging in there is enough" } else { "" };
+        println!("  {}\t{}\t{how}{login}", p.page, p.name.as_deref().unwrap_or("not connected yet"));
+    }
+    for w in &s.watching {
+        let what = if w.guest { "guest" } else if w.by_login { "logged in" } else { "paired" };
+        println!("Watching: {}\t{what}, since {}, through {}", w.fingerprint, trust::ago(w.since), w.page);
+    }
+    if !s.joined {
+        return;
+    }
+    let guests = s.paired.iter().filter(|v| v.guest).count();
+    println!("Paired browsers: {}. Guests: {guests}. PIN: {}.", s.paired.len() - guests, if s.pin { "set" } else { "none" });
+    if s.locked_out {
+        println!("There were too many wrong PINs from browsers that only logged in. To let them try again: deskstream pin");
+    }
 }
 
 pub fn look(path: &Path) -> State {
     let mut s = State { joined: path.exists(), ..State::default() };
     #[cfg(target_os = "linux")]
     {
-        s.login_screen = client::login_screen::is_on();
+        s.login_screen = crate::login_screen::is_on();
+    }
+    #[cfg(windows)]
+    {
+        s.at_login = Some(crate::at_login::get(""));
     }
     if !s.joined {
         return s;
@@ -102,10 +165,10 @@ impl State {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
 
-    pub fn folder() -> std::path::PathBuf {
+    fn folder() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ds-ui-{}", wire::b64(&wire::random::<6>())));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -143,6 +206,13 @@ pub mod tests {
         Trust::new(&dir).add(&[1; 32], Role::Guest).unwrap();
         let s = look(&path);
         assert!(s.pin && !s.locked_out && s.paired.len() == 1 && s.paired[0].guest);
+
+        // Nothing is lost on the way to the window.
+        for s in [s, State { problem: Some("x".into()), ..State::default() }] {
+            let line = serde_json::to_string(&Said::Status(Box::new(s.clone()))).unwrap();
+            let Some(Said::Status(back)) = crate::say::heard(&line) else { panic!("{line}") };
+            assert_eq!(*back, s);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

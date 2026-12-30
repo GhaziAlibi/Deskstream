@@ -73,9 +73,7 @@ pub fn remove(dir: &Path) -> Result<()> {
     if stored(dir).is_none() {
         bail!("no PIN is set");
     }
-    std::fs::remove_file(file(dir)).context("cannot remove the PIN")?;
-    println!("Removed. Browsers get in without one again.");
-    Ok(())
+    std::fs::remove_file(file(dir)).context("cannot remove the PIN")
 }
 
 #[cfg(test)]

@@ -99,17 +99,17 @@ cargo build --release -p client -p viewer -p ui --features client/bundled-opus,u
 
 ## The window
 
-`deskstream-ui`, or **Deskstream** in the menu of programs, does what the `deskstream` command does, on the computer that is shared. Close it whenever you like: sharing goes on without it.
+`deskstream-ui`, or **Deskstream** in the menu of programs, does what the `deskstream` command does, on the computer that is shared, by running that command behind each button. Close it whenever you like: sharing goes on without it.
 
 - **Sharing**: start and stop, and see who is watching.
-- **Browsers**: pair with a code or a link, remove browsers, set the PIN, and links for guests.
-- **Servers**: join, leave, and whether [logging in is enough](#login-instead-of-pairing).
+- **Browsers**: pair with a code or a link, at one server or all, remove browsers, set the PIN, and links for guests.
+- **Servers**: join, also with a code from `deskstream-server enroll`, leave, open another computer, and whether [logging in is enough](#login-instead-of-pairing).
 - **Settings**: everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
-- **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), and what sharing had to say when something is wrong.
+- **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), make a [login](#login) for the server, and what sharing had to say and how long each step took when something is wrong.
 
 An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed; under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
 
-Only `password` and `enroll`, which are for setting up a server, need a terminal.
+In a terminal, `deskstream status` says who is watching, and `deskstream set fps=60 clipboard=true` changes settings. For programs of your own, `--json` makes `deskstream` print a line of JSON for each thing, and `deskstream --json status --follow` prints one whenever something changes.
 
 ## Without a browser
 
@@ -212,7 +212,7 @@ login_opens = true
 
 With Docker Compose, set `LOGIN_OPENS=true` in `deploy/.env`.
 
-- Each computer has to agree. Joining such a server counts as that. One that joined before keeps to pairing until you run `deskstream join` with that server again. To stay out, set `login_opens = false` in its config, under the address of the server.
+- Each computer has to agree. Joining such a server counts as that. One that joined before keeps to pairing until you run `deskstream join` with that server again, or `deskstream login-opens on`. To stay out: `deskstream login-opens off`. With several servers, name the one you mean.
 - The login then protects your computers as well as the page: whoever has the password, or controls the server, can see and use every computer that agreed. A [PIN](#pin) on the computer helps against a stolen password. It helps less against somebody who controls the server, as they could change the page and read the PIN as you type it.
 - `deskstream unpair` does not keep a browser out that can log in. Change the password for that.
 
@@ -294,11 +294,13 @@ deskstream list       # your servers, numbered
 deskstream leave 2    # leave one, by its number or its address
 ```
 
+Leaving the only one also stops sharing. The settings are kept for the next server you join.
+
 The machine has a different key for each server, so that none can log in to another in its name. `tune` tests the link to the first one.
 
 ### Finding the best settings
 
-`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Run `deskstream share stop` first, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
+`deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Add `--pause` to stop sharing meanwhile, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
 
 On the device you watch from, "Test this connection" on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
 
@@ -336,9 +338,9 @@ In the sidebar, **Share** lets other people watch and gives you a link for one g
 
 A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
 
-Other commands, all listed by `deskstream help`: `deskstream share` shares in the terminal, until Ctrl+C; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
+Other commands, all listed by `deskstream help`: `deskstream share log` prints what sharing had to say; `deskstream share` shares in the terminal, until Ctrl+C; `deskstream bench` measures capture and encoding of the real screen; `deskstream viewers`, `unpair`, `view NAME`; on the relay `deskstream-server devices`, `remove NAME`.
 
-**When there is a delay:** turn on **Log how long each step takes** in the window's settings, or `timing_log = true` under `[share]`. Watch for a minute or two, then run `deskstream log > log.txt` on the computer that shares. It shows how long capture, encoding, sending and input took, and what the viewer measured, every two seconds. With `timing_log = true` in `server.toml`, above `[login]`, or `TIMING_LOG=true` in `deploy/.env`, the server logs the traffic to each viewer too: see `journalctl -u deskstream-server` or `docker logs`. Both hold numbers only, nothing that was on the screen or typed, and are off by default.
+**When there is a delay:** turn on **Log how long each step takes** in the window's settings, or run `deskstream set timing_log=true`. Watch for a minute or two, then look under **More**, or run `deskstream log > log.txt`, on the computer that shares. It shows how long capture, encoding, sending and input took, and what the viewer measured, every two seconds. With `timing_log = true` in `server.toml`, above `[login]`, or `TIMING_LOG=true` in `deploy/.env`, the server logs the traffic to each viewer too: see `journalctl -u deskstream-server` or `docker logs`. Both hold numbers only, nothing that was on the screen or typed, and are off by default.
 
 `DESKSTREAM_DEBUG=1` logs frame counts and what viewers report. `DESKSTREAM_FFMPEG_LOG=1` shows FFmpeg's messages.
 
