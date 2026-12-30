@@ -61,6 +61,8 @@ pub struct Stats {
 
 /// What there is to show.
 pub enum ToWindow {
+    /// A guest was given mouse and keyboard, or no longer has them.
+    Control(bool),
     Offer(Offer),
     Displays(Vec<Display>, usize),
     Clip(String),
@@ -295,6 +297,10 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
                     ui.say(ToWindow::Notice(text));
                 }
                 ToViewer::Displays { list, current } => ui.say(ToWindow::Displays(list, current)),
+                ToViewer::Control { on } => {
+                    ui.say(ToWindow::Control(on));
+                    ui.say(ToWindow::Notice(if on { "You can use the mouse and keyboard now." } else { "You can only watch now." }.into()));
+                }
                 ToViewer::Bye { text, .. } => break End::Over(text),
                 _ => {}
             },

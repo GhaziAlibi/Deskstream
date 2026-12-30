@@ -8,107 +8,168 @@
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15181a">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='3' width='22' height='18' rx='4' fill='%230d6a5c'/%3E%3Cpath d='m10 8.5 5.5 3.5-5.5 3.5z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
-  :root { color-scheme: light dark; --bg: light-dark(#f3f4f2, #15181a); --fg: light-dark(#1b2023, #e6e9e8); --dim: light-dark(#5a6468, #98a3a6); --line: light-dark(#cfd4d2, #30373a); --card: light-dark(#fff, #1d2224); --edge: light-dark(#87918f, #626e72); --accent: light-dark(#0b6b5d, #4fc3ae); --bad: light-dark(#a8321d, #ff9d8a); }
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f3f4f2, #15181a); --fg: light-dark(#1b2023, #e6e9e8); --dim: light-dark(#5a6468, #98a3a6); --line: light-dark(#d5dad8, #2c3336); --card: light-dark(#fff, #1d2224); --edge: light-dark(#87918f, #626e72);
+    --accent: light-dark(#0b6b5d, #4fc3ae); --on-accent: light-dark(#fff, #10201d); --tint: color-mix(in srgb, var(--accent) 10%, var(--card)); --hover: color-mix(in srgb, var(--fg) 6%, transparent); --bad: light-dark(#a8321d, #ff9d8a);
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237d888b' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+    accent-color: var(--accent);
+  }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
+  @media (min-width: 761px) { html:has(#viewer[hidden]) { scrollbar-gutter: stable; } }
   body { background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
   ::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
   button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 8px; padding: .5rem .9rem; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; transition: background-color .15s, border-color .15s, color .15s; }
-  button:hover { border-color: var(--accent); }
+  button:hover { background: var(--hover); border-color: var(--edge); }
+  button:active { background: color-mix(in srgb, var(--fg) 11%, transparent); }
   button:disabled { opacity: .55; cursor: default; }
-  .primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10201d); font-weight: 600; }
-  .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
+  .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); border-color: transparent; }
+  .inline { display: inline; padding: 0; border: 0; border-radius: 3px; background: none !important; color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .2em; }
+  .plus { display: inline-flex; align-items: center; gap: .45rem; padding-left: .7rem; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   p { margin: 0; text-wrap: pretty; }
-  h1 { font-size: 1.625rem; font-weight: 650; line-height: 1.25; letter-spacing: -.015em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
-  code { font: .875em ui-monospace, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: .15em .4em; }
+  a { color: var(--accent); text-underline-offset: .2em; text-decoration-thickness: 1px; }
+  h1 { font-size: 1.75rem; font-weight: 650; line-height: 1.2; letter-spacing: -.02em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
+  code { font: .875em ui-monospace, monospace; }
   ul { list-style: none; margin: 0; padding: 0; display: grid; }
-  .field { display: block; width: 100%; min-width: 0; font: inherit; color: inherit; caret-color: var(--accent); background: var(--card); border: 1px solid var(--edge); border-radius: 8px; padding: .55rem .75rem; }
+  .field, .select { display: block; width: 100%; min-width: 0; min-height: 2.625rem; font: inherit; color: inherit; caret-color: var(--accent); background: var(--card); border: 1px solid var(--edge); border-radius: 8px; padding: .5rem .75rem; }
   .field:focus-visible { outline-offset: -1px; }
   .field::placeholder { color: var(--dim); opacity: 1; }
   .field[aria-invalid="true"] { border-color: var(--bad); }
+  select { appearance: none; cursor: pointer; background-image: var(--chevron) !important; background-repeat: no-repeat !important; background-position: right .45rem center !important; background-size: 1rem !important; padding-right: 1.75rem !important; text-overflow: ellipsis; }
+  option { background: var(--card); color: var(--fg); }
+  .select { width: auto; min-width: 12rem; }
   .error { color: var(--bad); font-size: .875rem; }
   .error:empty { display: none; }
+  .icon { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  /* On or off, at once. */
+  .switch { appearance: none; flex: none; position: relative; width: 2.5rem; height: 1.5rem; margin: 0; border: 1px solid var(--edge); border-radius: 99px; background: var(--card); cursor: pointer; transition: background-color .15s, border-color .15s; }
+  .switch::before { content: ""; position: absolute; top: 50%; left: .2rem; width: 1rem; height: 1rem; border-radius: 50%; background: var(--edge); translate: 0 -50%; transition: translate .18s cubic-bezier(.2, .8, .2, 1), background-color .15s; }
+  .switch:checked { background: var(--accent); border-color: var(--accent); }
+  .switch:checked::before { background: var(--on-accent); translate: 1rem -50%; }
+  .switch:disabled { opacity: .55; cursor: default; }
 
-  #top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; height: 4rem; max-width: 68rem; margin: 0 auto; padding: 0 max(1.25rem, env(safe-area-inset-right)) 0 max(1.25rem, env(safe-area-inset-left)); }
+  /* ---- the frame around everything but the viewer */
+  #top, #home { width: 100%; max-width: 68rem; margin: 0 auto; padding-inline: max(1.25rem, env(safe-area-inset-left)) max(1.25rem, env(safe-area-inset-right)); }
+  #top { display: flex; align-items: center; gap: 2rem; height: 4.25rem; }
   #brand { display: flex; align-items: center; gap: .6rem; font-weight: 650; }
   #brand svg { width: 1.6rem; height: 1.6rem; }
-  #logout { border-color: transparent; margin-right: -.9rem; color: var(--dim); font-size: .9375rem; }
-  #logout:hover { background: var(--card); color: var(--fg); }
+  #nav { display: flex; gap: .25rem; margin-right: auto; }
+  #nav a { display: flex; align-items: center; gap: .5rem; padding: .45rem .8rem; border-radius: 8px; color: var(--dim); font-size: .9375rem; text-decoration: none; white-space: nowrap; -webkit-tap-highlight-color: transparent; transition: background-color .15s, color .15s; }
+  #nav a:hover { background: var(--hover); color: var(--fg); }
+  #nav [aria-current], #nav [aria-current]:hover { background: var(--tint); color: var(--accent); font-weight: 600; }
+  #nav .icon { width: 1.15rem; height: 1.15rem; }
+  #logout { margin-left: auto; margin-right: -.9rem; border-color: transparent; color: var(--dim); font-size: .9375rem; }
+  #logout:hover { color: var(--fg); }
 
-  #home { display: grid; grid-template-columns: minmax(0, 1fr) clamp(14rem, 28vw, 19rem); gap: 2.5rem clamp(2rem, 5vw, 4rem); align-items: start; max-width: 68rem; margin: 0 auto; padding: clamp(1rem, 6vh, 4rem) max(1.25rem, env(safe-area-inset-right)) 3rem max(1.25rem, env(safe-area-inset-left)); }
-  #home > div { min-width: 0; }
-  .title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.5rem; margin: 0 0 1.25rem; }
-  .title .act { flex: none; width: 2.5rem; height: 2.5rem; margin-right: -.5rem; }
+  #home { padding-block: clamp(1rem, 4vh, 2.5rem) 4rem; }
+  .title { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1rem; margin: 0 0 1.75rem; }
+  .title > :first-child { flex: 1 1 14rem; min-width: 0; }
+  .title p, .lead { margin-top: .35rem; max-width: 65ch; color: var(--dim); }
+  .title .acts { gap: .5rem; }
+  .title .act { width: 2.625rem; height: 2.625rem; }
+  .title .plus { min-height: 2.625rem; }
+  #sec-recordings, #sec-access, #sec-browser { max-width: 54rem; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
 
-  /* A machine is a screen: lit while it is online, dark while it is not, whatever the theme. */
-  #machines { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.25rem; }
+  /* ---- machines. One is a screen: lit while it is online, dark while it is not, whatever the theme. */
+  #machines { grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: 1.25rem; }
   #machines li { position: relative; display: grid; min-width: 0; aspect-ratio: 16 / 10; }
-  .machine, #empty { position: relative; isolation: isolate; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .3rem; width: 100%; padding: 1.25rem; text-align: center; color: #e6e9e8; background: #1c2224; border: 7px solid #0a0c0d; border-radius: 16px; box-shadow: 0 0 0 1px light-dark(#0000, #343c3f), 0 10px 24px -12px light-dark(#1b202366, #000c); }
-  .machine:hover { border-color: #0a0c0d; }
-  .machine:focus-visible { outline-offset: 4px; }
-  .machine::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: 9px; background: linear-gradient(165deg, #127565, #0a4d43); opacity: 0; transition: opacity .5s cubic-bezier(.16, 1, .3, 1); }
+  .machine { position: relative; isolation: isolate; display: grid; grid-template: 1fr auto auto / minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; width: 100%; padding: 1.1rem 1.15rem; text-align: left; color: #e6e9e8; background: #1b2123; border: 1px solid light-dark(#0000, #343c3f); border-radius: 14px; overflow: hidden; box-shadow: 0 1px 2px #0003, 0 12px 24px -16px light-dark(#1b202399, #000c); transition: box-shadow .2s, translate .2s cubic-bezier(.2, .8, .2, 1); }
+  .machine:hover, .machine:active { background: #1b2123; border-color: light-dark(#0000, #4a5559); translate: 0 -2px; box-shadow: 0 1px 2px #0003, 0 20px 30px -16px light-dark(#1b202399, #000c); }
+  .machine:focus-visible { outline-offset: 3px; }
+  .machine::before { content: ""; position: absolute; z-index: -1; inset: -1px; background: linear-gradient(to top, #06302acc, #06302a00 60%), radial-gradient(120% 130% at 85% -10%, #3fb39c, #14796a 42%, #0b4f45 78%); opacity: 0; transition: opacity .5s cubic-bezier(.16, 1, .3, 1); }
   .machine:has([data-on="1"])::before { opacity: 1; }
-  .machine strong { max-width: 100%; font-size: 1.375rem; font-weight: 650; line-height: 1.2; letter-spacing: -.01em; overflow-wrap: anywhere; }
-  .machine .state { display: block; max-width: 20rem; font-size: .9375rem; line-height: 1.35; color: #a9b4b6; text-wrap: balance; }
+  .machine strong { grid-area: 2 / 1; font-size: 1.25rem; font-weight: 650; line-height: 1.25; letter-spacing: -.01em; overflow-wrap: anywhere; }
+  .machine .state { grid-area: 3 / 1; font-size: .875rem; line-height: 1.4; color: #a9b4b6; }
   .machine .state::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border: 1.5px solid currentColor; border-radius: 50%; vertical-align: .06em; }
-  .machine .state[data-on="1"] { color: #d3efe8; }
+  .machine .state[data-on="1"] { color: #d9f5ee; }
   .machine .state[data-on="1"]::before { background: #7df0cf; border-color: #7df0cf; }
-  .machine .go { margin-top: .9rem; padding: .4rem 1.1rem; border: 1px solid #ffffff3d; border-radius: 8px; font-size: .9375rem; font-weight: 600; transition: background-color .15s, border-color .15s; }
+  .machine .go { grid-area: 2 / 2 / 4 / 3; align-self: end; padding: .4rem .95rem; border: 1px solid #ffffff3d; border-radius: 8px; font-size: .9375rem; font-weight: 600; transition: background-color .15s, border-color .15s; }
   .machine:hover .go { background: #ffffff1f; border-color: #ffffff66; }
   .machine:has([data-on="1"]) .go { background: #fff; border-color: #fff; color: #0a4d43; }
   .machine:has([data-on="1"]):hover .go { background: #d9f5ee; border-color: #d9f5ee; }
-  #machines li:only-child { aspect-ratio: 16 / 9; }
-  #machines li:only-child strong { font-size: 1.875rem; letter-spacing: -.02em; }
-  #machines li:has(.forget:not([hidden])) .machine { padding-top: 3.5rem; }
-  #machines .forget { position: absolute; top: .9rem; right: .9rem; min-width: 2.25rem; height: 2.25rem; color: #a9b4b6; font-size: .875rem; }
-  #machines .forget:hover { background: #ffffff1f; border-color: transparent !important; color: #fff; }
+  #machines .forget { position: absolute; top: .6rem; right: .6rem; min-width: 2.25rem; height: 2.25rem; color: #ffffffb8; font-size: .875rem; }
+  #machines .forget:hover { background: #ffffff24; border-color: transparent !important; color: #fff; }
   #machines .forget[data-sure] { background: #7a2d1c; color: #fff; }
-  #empty { min-height: 17rem; gap: .75rem; padding: 2rem 1.25rem; }
-  #empty strong { font-size: 1.375rem; font-weight: 650; line-height: 1.2; }
-  #empty p { max-width: 26rem; color: #a9b4b6; }
-  #empty code { max-width: 100%; padding: .5rem .75rem; color: #e6e9e8; background: #0a0c0d; border-color: #343c3f; overflow-wrap: anywhere; }
 
-  #tools { display: grid; padding-top: .4rem; font-size: .9375rem; }
-  #tools > :not([hidden]) ~ :not([hidden]) { margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
-  #tools h2, #saved h2 { font-size: 1rem; font-weight: 650; line-height: 1.4; margin: 0 0 .25rem; }
-  #tools p { color: var(--dim); }
-  #tools button { margin-top: .9rem; }
-  #pair { display: grid; gap: .6rem; margin-top: .9rem; }
-  #pair button { margin-top: 0; }
-  #pair .error { color: var(--bad); }
-  .allow { margin-top: 1.25rem; }
-  .allow h3 { font-size: .9375rem; font-weight: 600; margin: 0; }
-  .allow form { display: grid; gap: .6rem; margin-top: .9rem; }
-  .allow form button { margin-top: 0; }
-  #allowed .error { color: var(--bad); }
-  #direct { display: flex; align-items: start; gap: .6rem; margin-top: .9rem; color: var(--dim); cursor: pointer; }
-  #direct input { flex: none; width: 1.1rem; height: 1.1rem; margin: .15rem 0 0; accent-color: var(--accent); }
-  #direct strong { display: block; color: var(--fg); font-weight: 600; }
-  #allowed-other { margin-top: .9rem; }
-  .allow ul { margin-top: .6rem; }
-  .allow ul:empty { display: none; }
-  .allow li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .allow li .act { flex: none; margin: 0; }
-  #code { font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
-  #test-result { display: grid; gap: .5rem; margin-top: .9rem; font-variant-numeric: tabular-nums; }
+  /* ---- adding one: also what an empty page shows */
+  #add-panel { margin-bottom: 1.75rem; padding: clamp(1.25rem, 3vw, 1.75rem); }
+  #add-panel h2 { margin: 0; font-size: 1.125rem; font-weight: 650; line-height: 1.35; }
+  #add-panel h3 { margin: 0 0 .3rem; font-size: 1rem; font-weight: 600; }
+  #add-panel p:not(.error) { color: var(--dim); }
+  #ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1.75rem clamp(1.75rem, 4vw, 3rem); margin-top: 1.25rem; }
+  .command { display: flex; align-items: center; gap: .25rem; margin: .75rem 0; padding: .25rem .25rem .25rem .8rem; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  .command code { flex: 1; min-width: 0; padding: .35rem 0; overflow-wrap: anywhere; }
+  .command button, .copy { border-color: transparent; padding: .35rem .7rem; font-size: .875rem; color: var(--accent); font-weight: 600; }
+  #pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; margin-top: .75rem; }
+  #pair .error { grid-column: 1 / -1; }
+  #code { max-width: 16rem; font: 1.125rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
+  #pair { justify-content: start; grid-template-columns: minmax(0, 16rem) auto; }
+
+  /* ---- who may connect directly: one row for each address, one switch for each right */
+  .rights { display: grid; gap: .35rem; margin: 1rem 0 1.5rem; max-width: 65ch; }
+  .rights div { display: grid; grid-template-columns: 9.5rem 1fr; gap: 1rem; }
+  .rights dt { font-weight: 600; }
+  .rights dd { margin: 0; color: var(--dim); }
+  #access { --cols: minmax(0, 1fr) 7rem 10rem 5rem; overflow: hidden; }
+  #access[data-watch="0"] { --cols: minmax(0, 1fr) 7rem 5rem; }
+  #access[data-watch="0"] [data-list="watch"] { display: none; }
+  #ip-head, #ips li, #ip-form { display: grid; grid-template-columns: var(--cols); align-items: center; gap: .5rem 0; padding: .7rem .75rem .7rem 1.25rem; }
+  #ip-head { padding-block: .65rem; border-bottom: 1px solid var(--line); color: var(--dim); font-size: .875rem; font-weight: 600; }
+  #ip-head :not(:first-child) { text-align: center; }
+  #ips li { min-height: 3.75rem; border-bottom: 1px solid var(--line); }
+  #ips li[data-you] { background: var(--tint); }
+  .who { min-width: 0; padding-right: 1rem; }
+  .who span { font-weight: 550; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .who small { display: block; color: var(--dim); font-size: .8125rem; line-height: 1.4; }
+  .who small:empty { display: none; }
+  #ips li:not(:has(:checked)) .who span { color: var(--dim); }
+  .may { display: flex; align-items: center; justify-content: center; gap: .6rem; min-height: 2.25rem; cursor: pointer; }
+  .may span { display: none; }
+  #ips .act { justify-self: end; }
+  #ips-state { padding: 1.1rem 1.25rem; color: var(--dim); border-bottom: 1px solid var(--line); }
+  #ip-form .field { max-width: 20rem; }
+  #ip-form > button { justify-self: end; }
+  #ip-form .error { grid-column: 1 / -1; }
+  .note { margin-top: 1rem; max-width: 65ch; color: var(--dim); font-size: .9375rem; }
+
+  /* ---- settings of this browser */
+  .group { margin-top: 1.75rem; }
+  .group h2 { margin: 0 0 .6rem; font-size: 1rem; font-weight: 650; }
+  .setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem 2rem; padding: 1rem 1.25rem; }
+  .setting + .setting { border-top: 1px solid var(--line); }
+  .setting strong, .setting label { font-weight: 600; }
+  .setting small { display: block; }
+  .setting p, .setting small { max-width: 60ch; color: var(--dim); font-size: .9375rem; }
+  #direct { cursor: pointer; }
+  #test-result { grid-column: 1 / -1; display: grid; gap: .3rem; padding: .85rem 1rem; background: var(--bg); border-radius: 8px; font-size: .9375rem; color: var(--dim); font-variant-numeric: tabular-nums; }
   #test-result:empty { display: none; }
-  #test-result span { display: block; }
   #test-result .best { color: var(--fg); font-weight: 600; }
-  #fp { display: inline-block; margin-top: .75rem; color: var(--fg); }
-  #saved { margin-top: 2.5rem; }
-  #saved h2 { margin-bottom: .5rem; }
+  #test-use { grid-column: 1 / -1; justify-self: start; }
+  #fp { display: block; margin-top: .35rem; overflow-wrap: anywhere; }
 
-  /* Log in, unlock and what goes on between pages: one narrow column in the middle. */
-  .narrow { display: flex; flex-direction: column; justify-content: center; min-height: calc(100dvh - 4rem); max-width: 25rem; margin: 0 auto; padding: 1.5rem 1.25rem 16vh; }
+  #saved .recordings { margin: 0; gap: 0; padding: .35rem; }
+  #saved .recordings:empty { display: none; }
+  #saved .recordings li { padding: .7rem .75rem; }
+  #saved .recordings li + li { box-shadow: 0 -1px var(--line); }
+  #saved .rows small { font-size: .875rem; }
+  #saved .none { padding-block: 3.5rem; }
+  #saved .none p { max-width: 26rem; color: var(--dim); }
+
+  /* ---- log in, unlock and what goes on between pages: one narrow column in the middle */
+  .narrow { display: flex; flex-direction: column; justify-content: center; min-height: calc(100dvh - 4.25rem); max-width: 26rem; margin: 0 auto; padding: 1.5rem 1.25rem 16vh; }
+  .narrow h1 { font-size: 1.625rem; }
   .narrow form { display: grid; gap: 1.1rem; margin-top: 1.5rem; }
   .narrow label { display: block; margin: 0 0 .35rem; font-size: .9375rem; font-weight: 600; }
-  .narrow .primary { padding-block: .6rem; }
+  .narrow form .primary { min-height: 2.75rem; }
   #login-note { margin-top: .5rem; color: var(--dim); }
   #login-note:empty, #status-detail:empty { display: none; }
   #unlock-back { margin-top: .75rem; border-color: transparent; color: var(--dim); }
-  #unlock-back:hover { background: var(--card); color: var(--fg); }
+  #unlock-back:hover { color: var(--fg); }
   #status { text-align: center; }
   #status-detail { margin-top: .6rem; color: var(--dim); overflow-wrap: anywhere; }
   #join-code { margin-top: 1.5rem; padding: .75rem; font: 600 1.5rem/1.3 ui-monospace, monospace; letter-spacing: .06em; background: var(--card); border: 1px solid var(--line); border-radius: 8px; user-select: all; }
@@ -117,41 +178,92 @@
   #busy { height: 3px; width: 8rem; margin: 1.5rem auto 0; overflow: hidden; border-radius: 99px; background: var(--line); }
   #busy::before { content: ""; display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--accent); animation: busy 1.4s ease-in-out infinite; }
   @keyframes busy { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
-  @media (max-width: 719px) {
-    #home { grid-template-columns: minmax(0, 1fr); padding-top: .75rem; }
-    #tools button, #pair button { width: 100%; min-height: 2.75rem; }
-    .title .act, #logout { min-width: 2.75rem; height: 2.75rem; }
-    #machines .forget { min-width: 2.75rem; height: 2.75rem; top: .6rem; right: .6rem; }
+
+  @media (max-width: 760px) {
+    /* The sections move to the bottom, where a thumb reaches them. */
+    #nav { position: fixed; z-index: 1; inset: auto 0 0; justify-content: space-around; gap: 0; padding: .35rem .5rem calc(.35rem + env(safe-area-inset-bottom)); background: var(--card); border-top: 1px solid var(--line); }
+    #nav a { flex: 1; flex-direction: column; gap: .15rem; min-width: 0; padding: .4rem 0; font-size: .75rem; }
+    #nav a:hover { background: none; }
+    #nav [aria-current], #nav [aria-current]:hover { background: var(--tint); font-weight: 600; }
+    #nav .icon { width: 1.35rem; height: 1.35rem; }
+    #top { height: 3.75rem; }
+    #home { padding-block: .5rem 7rem; }
+    #logout, .title .act, #machines .forget { min-width: 2.75rem; height: 2.75rem; }
+    .title .plus, .command button { min-height: 2.75rem; }
+    .field, .select { min-height: 2.75rem; }
+    .rights div { grid-template-columns: 1fr; gap: 0; }
+    .rights { gap: .75rem; }
+    #ip-head { display: none; }
+    /* An address on its own line, with its switches and their names below. */
+    #ips li, #ip-form { grid-template-columns: auto 1fr auto; gap: .35rem 1.5rem; padding: .8rem 1rem; }
+    #ips .who, #ip-form .field { grid-column: 1 / -1; max-width: none; padding-right: 0; }
+    #ip-form .field { padding-inline: .75rem; }
+    #ips li:has(.act:not([hidden])) .who { grid-column: 1 / 3; }
+    #ips .act { grid-area: 1 / 3; min-width: 2.75rem; height: 2.75rem; margin-right: -.6rem; }
+    .may { justify-content: start; min-height: 2.75rem; }
+    .may span { display: inline; white-space: nowrap; }
+    .may[data-list="watch"] { grid-column: 2 / -1; }
+    #ip-form > button { grid-column: 1 / -1; justify-self: stretch; min-height: 2.75rem; }
+    .setting { padding: 1rem; gap: .6rem 1rem; }
+    .setting:has(.select), .setting:has(#test-run) { grid-template-columns: 1fr; }
+    .setting .select, #test-run, #test-use { width: 100%; min-height: 2.75rem; }
   }
+
+  /* ---- the viewer */
   #viewer { position: fixed; inset: 0; display: flex; overflow: hidden; color-scheme: dark; }
-  #stage { position: relative; flex: 1; min-width: 0; background: #000; display: grid; place-items: center; overflow: hidden; }
+  #stage { container: stage / inline-size; position: relative; flex: 1; min-width: 0; background: #000; display: grid; place-items: center; overflow: hidden; }
   #screen { display: block; touch-action: none; cursor: default; }
-  #bar { position: absolute; z-index: 1; top: 0; left: 0; right: 0; width: max-content; margin: 0 auto; transform: translateY(-110%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem; max-width: 100%; padding: .35rem .5rem; background: #15181aee; color: #e6e9e8; border-radius: 0 0 8px 8px; transition: transform .15s; }
+  #bar { position: absolute; z-index: 1; top: 0; left: 0; right: 0; width: max-content; margin: 0 auto; transform: translateY(-110%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .125rem; max-width: 100%; padding: .35rem .5rem; background: #15181a; color: #e6e9e8; border: 1px solid #ffffff1f; border-top: 0; border-radius: 0 0 12px 12px; box-shadow: 0 8px 24px -8px #000a; transition: transform .2s cubic-bezier(.2, .8, .2, 1); }
   #bar[data-on="1"], #bar:focus-within, #bar:hover { transform: none; }
-  #bar button { border-color: transparent; padding: .3rem .65rem; font-size: .875rem; }
-  #bar select { font: inherit; font-size: .875rem; color: inherit; background: #15181a; border: 1px solid #ffffff2e; border-radius: 6px; padding: .3rem .4rem; }
-  #bar button:hover { background: #ffffff1a; }
-  #name { font-weight: 600; padding: 0 .6rem; }
+  #bar button { display: grid; justify-items: center; gap: .15rem; min-width: 3.25rem; padding: .35rem .4rem; border-color: transparent; color: #c3cbcd; font-size: .6875rem; line-height: 1.3; white-space: nowrap; }
+  #bar button:hover { background: #ffffff1a; color: #fff; }
+  #bar button[aria-pressed="true"] { color: #7de0cd; background: #4fc3ae24; }
+  #bar #mic[aria-pressed="true"], #bar #record[aria-pressed="true"] { color: #ffb3a5; background: #e5604a33; }
+  #bar #leave { color: #ffb3a5; }
+  #bar #leave:hover { background: #7a2d1c; color: #fff; }
+  #bar i { align-self: stretch; width: 1px; margin: .35rem .3rem; background: #ffffff1f; }
+  #bar i:not(:has(~ :not([hidden]))) { display: none; }
+  #picks { display: flex; flex-wrap: wrap; justify-content: center; gap: .35rem; padding: 0 .25rem; }
+  #picks:not(:has(select:not([hidden]))), #picks:not(:has(select:not([hidden]))) + i { display: none; }
+  #bar select { max-width: 8.5rem; font: inherit; font-size: .8125rem; color: inherit; background: #1d2224; border: 1px solid #ffffff2e; border-radius: 6px; padding: .35rem .6rem; }
+  #bar select:hover { border-color: #ffffff5c; }
+  #name { max-width: 14rem; font-weight: 600; padding: 0 .6rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #watch-only { color: #98a3a6; font-size: .875rem; padding-right: .5rem; }
+  /* Too narrow for the names of the buttons: their tooltips have them. */
+  @container stage (max-width: 1150px) {
+    #bar select { max-width: 7.5rem; }
+    #bar button { min-width: 2.25rem; min-height: 2.5rem; align-content: center; padding: .35rem; }
+    #bar i { margin-inline: .1rem; }
+    #bar button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+  @container stage (max-width: 620px) {
+    #bar i { display: none; }
+    #bar button { flex: 1; }
+    #name { flex: 1 0 100%; max-width: 100%; text-align: center; padding-block: .25rem; }
+    #picks { flex-wrap: nowrap; width: 100%; margin-bottom: .25rem; }
+    #bar select { flex: 1; min-width: 0; min-height: 2.5rem; }
+  }
   #stats { position: absolute; left: .75rem; bottom: .75rem; margin: 0; padding: .5rem .7rem; background: #15181ad9; color: #e6e9e8; border-radius: 6px; font: .8rem/1.45 ui-monospace, monospace; font-variant-numeric: tabular-nums; pointer-events: none; white-space: pre-wrap; }
   #sound-hint { position: absolute; bottom: 1rem; right: 1rem; padding: .4rem .7rem; background: #000a; color: #fff; border-radius: 6px; pointer-events: none; }
   #notice { position: absolute; bottom: 1rem; left: 50%; transform: translateX(-50%); max-width: calc(100% - 2rem); padding: .6rem .9rem; background: #7a2d1c; color: #fff; border-radius: 6px; }
   #share-badge { position: absolute; top: .75rem; right: .75rem; display: flex; align-items: center; gap: .5rem; padding: .3rem .75rem; font-size: .8125rem; background: #15181ae6; color: #e6e9e8; border-color: #ffffff2e; border-radius: 99px; }
   #share-badge::before, .live::before { content: ""; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: #e5604a; }
   #badges { position: absolute; top: .75rem; left: .75rem; display: flex; gap: .5rem; pointer-events: none; }
+  /* Below the bar while it is there. */
+  #share-badge, #badges { transition: translate .2s cubic-bezier(.2, .8, .2, 1); }
+  #bar:is([data-on="1"], :hover, :focus-within) ~ :is(#share-badge, #badges) { translate: 0 3.75rem; }
   #badges div { padding: .3rem .7rem; font-size: .875rem; background: #7a2d1c; color: #fff; border-radius: 6px; font-variant-numeric: tabular-nums; }
-  #drop { position: absolute; inset: .75rem; display: grid; place-items: center; background: #15181ad9; color: #e6e9e8; border: 2px dashed #4fc3ae; border-radius: 8px; pointer-events: none; }
-  .icon { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  #drop { position: absolute; inset: .75rem; display: grid; place-items: center; background: #15181ad9; color: #e6e9e8; border: 2px dashed #4fc3ae; border-radius: 12px; font-size: 1.125rem; font-weight: 600; pointer-events: none; }
 
   #side { flex: none; display: flex; background: var(--bg); color: var(--fg); border-left: 1px solid var(--line); font-size: .875rem; }
   #rail { order: 1; width: 4.75rem; display: flex; flex-direction: column; gap: .25rem; padding: .5rem .375rem; }
   #tabs { display: contents; }
   #rail button { position: relative; display: grid; justify-items: center; gap: .2rem; width: 100%; padding: .55rem 0; border: 0; border-radius: 8px; color: var(--dim); font-size: .6875rem; line-height: 1.2; }
-  #rail button:hover { background: var(--card); color: var(--fg); }
-  #rail [aria-selected="true"], #rail [aria-selected="true"]:hover { background: var(--card); color: var(--accent); }
+  #rail button:hover { background: var(--hover); color: var(--fg); }
+  #rail [aria-selected="true"], #rail [aria-selected="true"]:hover { background: var(--tint); color: var(--accent); }
   #side-toggle { margin-bottom: .25rem; }
   #side[data-open="1"] #side-toggle .icon { transform: rotate(180deg); }
-  .count { position: absolute; top: .3rem; left: calc(50% + .35rem); min-width: 1.05rem; padding: 0 .25rem; border-radius: 99px; background: var(--accent); color: #10201d; font-size: .6875rem; font-weight: 600; line-height: 1.05rem; text-align: center; }
+  .count { position: absolute; top: .3rem; left: calc(50% + .35rem); min-width: 1.05rem; padding: 0 .25rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .6875rem; font-weight: 600; line-height: 1.05rem; text-align: center; }
   .count:empty { display: none; }
   #pages { width: 20rem; border-right: 1px solid var(--line); min-height: 0; }
   #side:not([data-open="1"]) #pages { display: none; }
@@ -172,7 +284,7 @@
   .card progress { margin: .75rem 0 .4rem; }
   .fields { display: grid; grid-template-columns: 1fr auto; gap: .5rem 1rem; align-items: center; }
   .fields label { margin: 0; font-weight: 400; }
-  .fields select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .5rem; min-width: 9rem; }
+  .fields select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--edge); border-radius: 6px; padding: .35rem .5rem; min-width: 9rem; }
   .fields select:disabled { opacity: .55; }
   .fields p { grid-column: 1 / -1; font-size: .75rem; }
   #figures dl { display: grid; grid-template-columns: 1fr auto; margin: 0; }
@@ -191,13 +303,16 @@
 
   .rows { margin: 0 -.5rem; gap: .125rem; }
   .rows li { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr) auto; gap: .2rem .7rem; align-items: center; padding: .45rem .5rem; border-radius: 8px; }
-  .rows li:hover { background: var(--card); }
+  .rows li:hover { background: var(--hover); }
   .rows .text { min-width: 0; }
   .rows .text > span, .rows small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rows small, .recordings .text > span { white-space: normal !important; overflow-wrap: anywhere; }
   .rows small { color: var(--dim); font-size: .75rem; font-variant-numeric: tabular-nums; }
   .rows .print { font-family: ui-monospace, monospace; font-size: .6875rem; }
   .rows progress { grid-column: 2 / -1; }
+  .give { grid-column: 2 / -1; display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 2.25rem; cursor: pointer; }
+  #guests { gap: .5rem; }
+  #control-note { margin-top: 1rem; font-size: .8125rem; }
   .tile { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; border-radius: 8px; background: color-mix(in srgb, var(--hue, var(--dim)) 18%, transparent); color: var(--hue, var(--dim)); font-size: .625rem; font-weight: 700; }
   .tile.round { position: relative; border-radius: 50%; font-size: .8125rem; }
   .tile[data-on]::after { content: ""; position: absolute; right: -.1rem; bottom: -.1rem; width: .7rem; height: .7rem; border-radius: 50%; border: 2px solid var(--bg); background: var(--dim); }
@@ -211,16 +326,17 @@
   #folder { font-size: .75rem; margin: .6rem 0 1.25rem; overflow-wrap: anywhere; }
   #rec-note:not(:empty) { margin-bottom: 1rem; }
   #bar #side-open { display: none; }
-  :fullscreen #bar #side-open { display: block; }
+  :fullscreen #bar #side-open { display: grid; }
   :fullscreen #side:not([data-open="1"]) { display: none; }
   @media (max-width: 760px) {
-    #bar #side-open { display: block; }
+    #bar #side-open { display: grid; }
     #side { position: absolute; z-index: 2; inset: 0 0 0 auto; max-width: 100%; }
     #side:not([data-open="1"]) { display: none; }
     #pages { width: min(20rem, 100vw - 4.75rem); }
   }
   @media (prefers-reduced-motion: reduce) {
     *, ::before { transition: none !important; }
+    .machine:hover { translate: none; }
     #busy::before { width: 100%; animation: none; opacity: .6; }
   }
 </style>
@@ -228,73 +344,103 @@
 <body>
 <header id="top">
   <div id="brand" translate="no"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="3" width="22" height="18" rx="4" fill="#0d6a5c"/><path d="m10 8.5 5.5 3.5-5.5 3.5z" fill="#fff"/></svg>Deskstream</div>
+  <nav id="nav" aria-label="Sections" hidden>
+    <a id="nav-machines" href="#machines"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg>Machines</a>
+    <a id="nav-recordings" href="#recordings"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg>Recordings</a>
+    <a id="nav-access" href="#access" hidden><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>Access</a>
+    <a id="nav-browser" href="#browser"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>This browser</a>
+  </nav>
   <button id="logout" hidden>Log out</button>
 </header>
 <main id="home" hidden>
-  <div>
+  <section id="sec-machines" aria-labelledby="machines-title">
     <div class="title">
-      <h1>Your machines</h1>
-      <button id="again" class="act" aria-label="Check again which machines are online" title="Check again"><svg class="icon" aria-hidden="true"><use href="#i-again"/></svg></button>
+      <div><h1 id="machines-title">Your machines</h1><p id="online" role="status"></p></div>
+      <div class="acts">
+        <button id="again" class="act" aria-label="Check again which machines are online" title="Check again"><svg class="icon" aria-hidden="true"><use href="#i-again"/></svg></button>
+        <button id="add" class="plus" aria-expanded="false" aria-controls="add-panel"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add machine</button>
+      </div>
     </div>
-    <div id="empty" hidden></div>
+    <div id="add-panel" class="panel" hidden>
+      <h2 id="add-title"></h2>
+      <div id="ways">
+        <div id="join">
+          <h3>From that machine</h3>
+          <p>Run this on the machine you want to see:</p>
+          <div class="command"><code id="join-command" translate="no"></code><button id="join-command-copy" aria-label="Copy the command">Copy</button></div>
+          <p>Once it has joined, <button id="again-too" class="inline">check again</button>.</p>
+        </div>
+        <div>
+          <h3>With a pairing code</h3>
+          <p>Run <code translate="no">deskstream pair</code> on the machine, then type the code it prints.</p>
+          <form id="pair">
+            <input id="code" class="field" aria-label="Pairing code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="XXXX-XXXX" maxlength="16" aria-describedby="code-error">
+            <button class="primary">Connect</button>
+            <p id="code-error" class="error" role="alert"></p>
+          </form>
+        </div>
+      </div>
+    </div>
     <ul id="machines"></ul>
-    <section id="saved" aria-labelledby="saved-title" hidden>
-      <h2 id="saved-title">Recordings in this browser</h2>
+  </section>
+  <section id="sec-recordings" aria-labelledby="saved-title" hidden>
+    <div class="title"><div><h1 id="saved-title">Recordings</h1><p>Kept in this browser until you delete them.</p></div></div>
+    <div id="saved" class="panel">
       <ul class="recordings rows"></ul>
-    </section>
-  </div>
-  <div id="tools">
-    <section id="test" aria-labelledby="test-title" hidden>
-      <h2 id="test-title">Picture quality</h2>
-      <p>Find the best settings for the connection and screen you are on now.</p>
-      <div id="test-result" role="status"></div>
-      <button id="test-use" class="primary" hidden>Use these settings</button>
-      <button id="test-run">Test this connection</button>
-    </section>
-    <section aria-labelledby="pair-title">
-      <h2 id="pair-title">Pair with a code</h2>
-      <p>Run <code translate="no">deskstream pair</code> on a machine to get one.</p>
-      <button id="pair-show" hidden>Enter a pairing code</button>
-      <form id="pair">
-        <input id="code" class="field" aria-label="Pairing code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="XXXX-XXXX" maxlength="16" aria-describedby="code-error">
-        <p id="code-error" class="error" role="alert"></p>
-        <button>Connect</button>
+      <div id="no-saved" class="none"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg><strong>Nothing recorded yet</strong><p>Open a machine and choose Record. The file goes to your downloads, and a copy stays here.</p></div>
+    </div>
+  </section>
+  <section id="sec-access" aria-labelledby="access-title" hidden>
+    <h1 id="access-title">Network access</h1>
+    <p class="lead">Addresses allowed here connect straight to the server, which is faster. All others get no answer there.</p>
+    <dl class="rights">
+      <div><dt>Stream</dt><dd>Computers at this address can share their screen.</dd></div>
+      <div id="right-watch"><dt>Watch and control</dt><dd>Logged-in browsers at this address get direct video.</dd></div>
+    </dl>
+    <div id="access" class="panel">
+      <div id="ip-head" aria-hidden="true"><span>Address</span><span data-list="stream">Stream</span><span data-list="watch">Watch and control</span></div>
+      <p id="ips-state" role="status">Loading</p>
+      <ul id="ips" aria-label="Allowed addresses"></ul>
+      <form id="ip-form">
+        <input id="ip" class="field" aria-label="IP address or network to allow" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="Add an address, like 203.0.113.7" maxlength="64" aria-describedby="ip-error">
+        <label class="may" data-list="stream"><input class="switch" type="checkbox" role="switch" aria-label="New address: stream" data-list="stream" checked><span>Stream</span></label>
+        <label class="may" data-list="watch"><input class="switch" type="checkbox" role="switch" aria-label="New address: watch and control" data-list="watch" checked><span>Watch and control</span></label>
+        <button class="primary">Allow</button>
+        <p id="ip-error" class="error" role="alert"></p>
       </form>
-    </section>
-    <section id="allowed" aria-labelledby="allowed-title" hidden>
-      <h2 id="allowed-title">Allowed IPs</h2>
-      <p>These can connect straight to the server, which is faster. All others get no answer there.</p>
-      <div class="allow" data-list="stream">
-        <h3 id="allow-stream-title">Who streams</h3>
-        <p>Computers that share their screen.</p>
-        <ul aria-labelledby="allow-stream-title"></ul>
-        <form>
-          <input class="field" aria-label="IP address: who streams" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allow-stream-error">
-          <p id="allow-stream-error" class="error" role="alert"></p>
-          <button>Allow</button>
-        </form>
-        <button class="mine" hidden></button>
+    </div>
+    <p id="access-six" class="note" hidden>Direct connections need the IPv4 address of this network. This page was opened over IPv6, so type the IPv4 address in.</p>
+    <p id="access-off" class="note" hidden>Direct video is off in this browser, so it watches through the proxy. Turn it on under <a href="#browser">This browser</a>.</p>
+  </section>
+  <section id="sec-browser" aria-labelledby="browser-title" hidden>
+    <h1 id="browser-title">This browser</h1>
+    <p class="lead">Settings kept in this browser. They apply to every machine you open with it.</p>
+    <div class="group">
+      <h2>Picture</h2>
+      <div class="panel">
+        <div class="setting"><div><label for="set-height">Resolution limit</label><p>A lower one is smoother on a slow connection.</p></div><select id="set-height" class="select"><option value="0">Full resolution</option><option value="1440">Up to 1440p</option><option value="1080">Up to 1080p</option><option value="720">Up to 720p</option></select></div>
+        <div class="setting"><div><label for="set-mbps">Bitrate limit</label><p>Automatic follows the connection.</p></div><select id="set-mbps" class="select"><option value="0">Automatic bitrate</option><option value="60">Up to 60 Mbps</option><option value="40">Up to 40 Mbps</option><option value="20">Up to 20 Mbps</option><option value="10">Up to 10 Mbps</option><option value="5">Up to 5 Mbps</option></select></div>
+        <div id="test" class="setting">
+          <div><strong>Find the best settings</strong><p>Measures the connection and the screen you are on now.</p></div>
+          <button id="test-run">Test this connection</button>
+          <div id="test-result" role="status"></div>
+          <button id="test-use" class="primary" hidden>Use these settings</button>
+        </div>
       </div>
-      <div class="allow" data-list="watch">
-        <h3 id="allow-watch-title">Who watches and controls</h3>
-        <p>Browsers that have logged in.</p>
-        <label id="direct"><input id="direct-on" type="checkbox"><span><strong>Direct video</strong> Off: this browser watches through the proxy.</span></label>
-        <ul aria-labelledby="allow-watch-title"></ul>
-        <form>
-          <input class="field" aria-label="IP address: who watches and controls" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allow-watch-error">
-          <p id="allow-watch-error" class="error" role="alert"></p>
-          <button>Allow</button>
-        </form>
-        <button class="mine" hidden></button>
+    </div>
+    <div id="direct-group" class="group" hidden>
+      <h2>Connection</h2>
+      <div class="panel">
+        <label id="direct" class="setting"><span class="text"><strong>Direct video</strong><small id="direct-about">Gets the picture straight from the server, where this network is allowed to. Off: through the proxy.</small></span><input id="direct-on" class="switch" type="checkbox" role="switch" aria-label="Direct video" aria-describedby="direct-about"></label>
       </div>
-      <p id="allowed-other" hidden>Direct connections need the IPv4 address of this network. This page was opened over IPv6, so type the IPv4 address in.</p>
-    </section>
-    <section aria-labelledby="fp-title">
-      <h2 id="fp-title">This browser’s fingerprint</h2>
-      <p>Your machines know this browser by it.</p>
-      <code id="fp" translate="no"></code>
-    </section>
-  </div>
+    </div>
+    <div class="group">
+      <h2>Identity</h2>
+      <div class="panel">
+        <div class="setting"><div><strong>Fingerprint</strong><p>Your machines know this browser by it.</p><code id="fp" translate="no"></code></div><button id="fp-copy" class="copy" aria-label="Copy the fingerprint">Copy</button></div>
+      </div>
+    </div>
+  </section>
 </main>
 <main id="login" class="narrow" hidden>
   <h1>Log in</h1>
@@ -347,6 +493,19 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
   <symbol id="i-again" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1.5 6M20 5v6h-6"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6v5.5c0 4.3 2.9 7.6 7 9 4.1-1.4 7-4.7 7-9V6zM9 12l2.2 2.200L15.2 10"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h8M18 7h2M4 17h2M12 17h8"/><circle cx="15" cy="7" r="2.75"/><circle cx="9" cy="17" r="2.75"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></symbol>
+  <symbol id="i-mouse" viewBox="0 0 24 24"><rect x="6.5" y="3" width="11" height="18" rx="5.5"/><path d="M12 7v3.5"/></symbol>
+  <symbol id="i-keys" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01M8 14h8"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.5 9.500zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.500a7.8 7.8 0 0 1 0 11"/></symbol>
+  <symbol id="i-silent" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.5 9.500zM16 9.500l5 5M21 9.500l-5 5"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.500a6.5 6.5 0 0 0 13 0M12 18v3"/></symbol>
+  <symbol id="i-record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></symbol>
+  <symbol id="i-side" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M14.5 4.500v15"/></symbol>
+  <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15.5 8l4 4-4 4M19 12H9.5"/></symbol>
 </svg>
 <div id="viewer" hidden>
   <div id="stage">
@@ -354,22 +513,22 @@
     <div id="bar">
       <span id="name"></span>
       <span id="watch-only" hidden>watching only</span>
-      <select id="display" aria-label="Display" title="Changes the picture for everyone watching" hidden></select>
-      <select id="height" aria-label="Resolution limit">
-        <option value="0">Full resolution</option><option value="1440">Up to 1440p</option><option value="1080">Up to 1080p</option><option value="720">Up to 720p</option>
-      </select>
-      <select id="mbps" aria-label="Bitrate limit">
-        <option value="0">Automatic bitrate</option><option value="60">Up to 60 Mbps</option><option value="40">Up to 40 Mbps</option><option value="20">Up to 20 Mbps</option><option value="10">Up to 10 Mbps</option><option value="5">Up to 5 Mbps</option>
-      </select>
-      <button id="full">Full screen</button>
-      <button id="lock" title="For games: the mouse sends movement instead of position. Escape releases it.">Capture mouse</button>
-      <button id="attention" title="Presses Ctrl+Alt+Del on that computer" hidden>Ctrl+Alt+Del</button>
-      <button id="info">Statistics</button>
-      <button id="mute" hidden>Mute sound</button>
-      <button id="mic" aria-pressed="false" hidden>Microphone</button>
-      <button id="record" hidden>Record</button>
-      <button id="side-open" aria-expanded="false" aria-controls="side" hidden>Sidebar</button>
-      <button id="leave">Disconnect</button>
+      <div id="picks">
+        <select id="display" aria-label="Display" title="Changes the picture for everyone watching" hidden></select>
+        <select id="height" aria-label="Resolution limit" title="Resolution limit"><option value="0">Full resolution</option><option value="1440">Up to 1440p</option><option value="1080">Up to 1080p</option><option value="720">Up to 720p</option></select>
+        <select id="mbps" aria-label="Bitrate limit" title="Bitrate limit"><option value="0">Automatic bitrate</option><option value="60">Up to 60 Mbps</option><option value="40">Up to 40 Mbps</option><option value="20">Up to 20 Mbps</option><option value="10">Up to 10 Mbps</option><option value="5">Up to 5 Mbps</option></select>
+      </div>
+      <i></i>
+      <button id="full" title="Full screen"><svg class="icon" aria-hidden="true"><use href="#i-full"/></svg><span>Full screen</span></button>
+      <button id="lock" title="Capture mouse, for games: it sends movement instead of position. Escape releases it."><svg class="icon" aria-hidden="true"><use href="#i-mouse"/></svg><span>Capture mouse</span></button>
+      <button id="attention" title="Presses Ctrl+Alt+Del on that computer" hidden><svg class="icon" aria-hidden="true"><use href="#i-keys"/></svg><span>Ctrl+Alt+Del</span></button>
+      <button id="mute" title="Mute sound" hidden><svg class="icon" aria-hidden="true"><use href="#i-sound"/></svg><span>Mute sound</span></button>
+      <button id="mic" title="Microphone" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg><span>Microphone</span></button>
+      <button id="record" title="Record" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-record"/></svg><span>Record</span></button>
+      <button id="info" title="Statistics" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg><span>Statistics</span></button>
+      <button id="side-open" title="Sidebar" aria-expanded="false" aria-controls="side" hidden><svg class="icon" aria-hidden="true"><use href="#i-side"/></svg><span>Sidebar</span></button>
+      <i></i>
+      <button id="leave" title="Disconnect"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><span>Disconnect</span></button>
     </div>
     <button id="share-badge" title="Show who is watching" hidden></button>
     <div id="badges"><div id="rec-badge" hidden></div><div id="mic-badge" role="status" hidden>Your microphone is on</div></div>
@@ -396,7 +555,7 @@
           <div id="share-off" class="none">
             <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>
             <strong>Let someone watch</strong>
-            <p>They see and hear this machine, but cannot control it. Each link lets in one person.</p>
+            <p>They see and hear this machine. Each link lets in one person.</p>
             <button id="share" class="primary">Start sharing</button>
           </div>
           <div id="share-on" hidden>
@@ -419,6 +578,7 @@
           <ul class="rows"><li><span class="tile round" data-on="1" style="--hue: var(--accent)">Y</span><div class="text"><span>You</span><small>Owner</small></div></li></ul>
           <h3>Guests</h3>
           <ul id="guests" class="rows"></ul>
+          <p id="control-note" hidden>With mouse and keyboard, a guest can do almost anything you can do there. You can take them back at any moment.</p>
           <div id="no-guests" class="none"><svg class="icon" aria-hidden="true"><use href="#i-people"/></svg><p id="no-guests-text"></p><button id="to-share">Go to share link</button></div>
         </div>
       </section>

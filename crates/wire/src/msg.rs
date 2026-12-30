@@ -12,11 +12,12 @@ pub struct Challenge {
 
 #[derive(Serialize, Deserialize)]
 pub struct Auth {
-    /// "host", "stream", "viewer", "find", "list", "test", "code", "join" or "enroll"
+    /// "host", "stream", "viewer", "way", "find", "list", "test", "code", "join" or "enroll"
     pub role: String,
     pub key: String,
     pub sig: String,
-    /// viewer: which machine to open. join: name this machine would like.
+    /// viewer: which machine to open. way: the same, for a browser that came with a link and asks to
+    /// be let in past the proxy. join: name this machine would like.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +127,7 @@ pub enum ToViewer {
         fps: u32,
         /// This viewer may share with guests: `Share`, `Invite` and `Kick` are understood.
         share: bool,
-        /// This viewer is a guest and only watches.
+        /// This viewer is a guest, who only watches unless an owner gives them `input`.
         guest: bool,
         /// This viewer may open another connection and begin it with `ToHost::Files`.
         files: bool,
@@ -147,7 +148,17 @@ pub enum ToViewer {
     Error { text: String },
     /// To owners, whenever it changes. `yours`: it ends when this viewer leaves.
     /// `links` holds `e2e::pair_id` of the links nobody has used yet.
-    Sharing { on: bool, yours: bool, guests: Vec<Guest>, links: Vec<String> },
+    /// `control`: `ToHost::Control` is understood, and there is a mouse and keyboard to give.
+    Sharing {
+        on: bool,
+        yours: bool,
+        guests: Vec<Guest>,
+        links: Vec<String>,
+        #[serde(default)]
+        control: bool,
+    },
+    /// To a guest, when an owner gives them mouse and keyboard or takes them back.
+    Control { on: bool },
     /// A new link for one guest.
     Invite { secret: String, secs: u64 },
     /// To owners. `current` counts from 0.
@@ -175,6 +186,9 @@ pub struct Guest {
     /// Unix time in seconds.
     pub added: u64,
     pub watching: bool,
+    /// They may use mouse and keyboard.
+    #[serde(default)]
+    pub control: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +215,8 @@ pub enum ToHost {
     Share { on: bool },
     Invite,
     Kick { guest: String },
+    /// Give this guest mouse and keyboard, or take them back. Owners only.
+    Control { guest: String, on: bool },
     /// Show another display from `Displays`, to everyone watching. Owners only.
     Display { id: usize },
     /// Begin or stop to speak. Takes over from another viewer. Owners only.

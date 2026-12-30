@@ -176,6 +176,9 @@ struct Shared {
     /// The owner's connection that shares with guests. Ends with it. Locked after `viewers`, and
     /// held while guests' access is given or taken, so none can slip in as sharing stops.
     sharing: Mutex<Option<Id>>,
+    /// Keys of the guests who may use mouse and keyboard. Locked last. Held while their input is
+    /// passed on, so that none follows once it was taken back.
+    control: Mutex<HashSet<[u8; 32]>>,
     trust: Trust,
     /// What the encoder produces now. Locked after `viewers`.
     codec: Mutex<Option<Codec>>,
@@ -275,6 +278,7 @@ impl Shared {
             fingerprint: e2e::fingerprint(&g.key()),
             added: g.added,
             watching: viewers.values().any(|v| v.key == g.key()),
+            control: self.controls(&g.key()),
         }).collect()
     }
 
@@ -284,7 +288,7 @@ impl Shared {
         let guests = self.guests(viewers);
         let links: Vec<String> = self.trust.offers().iter().filter(|o| o.role == Role::Guest).map(|o| e2e::pair_id(&o.secret)).collect();
         for (id, v) in viewers.iter().filter(|(_, v)| !v.guest()) {
-            let _ = v.out.try_send(ToViewer::Sharing { on: by.is_some(), yours: by == Some(*id), guests: guests.clone(), links: links.clone() });
+            let _ = v.out.try_send(ToViewer::Sharing { on: by.is_some(), yours: by == Some(*id), guests: guests.clone(), links: links.clone(), control: self.has_input.load(Relaxed) });
         }
     }
 
@@ -372,6 +376,7 @@ impl Shared {
 
     /// Forgets all guests and their links. Call with `sharing` locked.
     fn end_guests(&self) {
+        self.control.lock().unwrap().clear();
         match self.trust.end_guests() {
             Ok((keys, links)) => {
                 keys.into_iter().for_each(|k| self.link().revoke(k));
@@ -397,12 +402,45 @@ impl Shared {
 
     fn kick(&self, viewers: &mut Viewers, fingerprint: &str) -> Result<()> {
         if let Some(key) = self.trust.remove_guest(fingerprint)? {
+            self.control.lock().unwrap().remove(&key);
             self.link().revoke(key);
             self.cut(viewers, |v| v.key == key, "The owner ended your access.");
             eprintln!("guest {fingerprint} was removed");
         }
         self.announce(viewers);
         Ok(())
+    }
+
+    fn controls(&self, guest: &[u8; 32]) -> bool {
+        self.control.lock().unwrap().contains(guest)
+    }
+
+    /// Gives a guest mouse and keyboard, or takes them back and lets go of what they hold.
+    async fn give_control(&self, fingerprint: &str, on: bool) {
+        let ids: Vec<Id> = {
+            let viewers = self.viewers.lock().unwrap();
+            let key = self.trust.guests().iter().map(|g| g.key()).find(|k| e2e::fingerprint(k) == fingerprint);
+            // Sharing may have stopped meanwhile, which forgets all of them.
+            if let Some(key) = key.filter(|_| self.sharing.lock().unwrap().is_some() && (!on || self.has_input.load(Relaxed))) {
+                let mut c = self.control.lock().unwrap();
+                if if on { c.insert(key) } else { c.remove(&key) } {
+                    eprintln!("guest {fingerprint} {} mouse and keyboard", if on { "may use" } else { "may no longer use" });
+                }
+                drop(c);
+                viewers.iter().filter(|(_, v)| v.guest() && v.key == key).map(|(id, v)| {
+                    let _ = v.out.try_send(ToViewer::Control { on });
+                    *id
+                }).collect()
+            } else {
+                vec![]
+            }
+        };
+        if !on {
+            for id in ids {
+                let _ = self.input.send((id, Input::ReleaseAll)).await;
+            }
+        }
+        self.announce(&self.viewers.lock().unwrap());
     }
 
     /// Notes what is being encoded, and parts with guests who cannot play it.
@@ -424,7 +462,10 @@ impl Shared {
 
     fn forget_guest(&self, key: &[u8; 32]) {
         match self.trust.remove_guest(&e2e::fingerprint(key)) {
-            Ok(Some(key)) => self.link().revoke(key),
+            Ok(Some(key)) => {
+                self.control.lock().unwrap().remove(&key);
+                self.link().revoke(key);
+            }
             Ok(None) => {}
             Err(e) => eprintln!("cannot remove a guest: {e:#}"),
         }
@@ -595,13 +636,15 @@ fn cannot_play(codec: Codec) -> String {
     format!("This browser cannot play the shared video, which is {name}. Ask for a new link and open it in another browser.")
 }
 
-/// What a guest may not send. The page has no such controls for guests, but only this counts.
+/// What a guest may not send, with mouse and keyboard or without. The page has no such controls for
+/// guests, but only this counts.
 fn owners_only(m: &ToHost) -> Option<&'static str> {
     match m {
         ToHost::Clip { .. } => Some("clipboard"),
         ToHost::Share { .. } => Some("share"),
         ToHost::Invite => Some("invite"),
         ToHost::Kick { .. } => Some("kick"),
+        ToHost::Control { .. } => Some("control"),
         ToHost::Quality { .. } => Some("quality"),
         ToHost::Display { .. } => Some("display"),
         ToHost::Files { .. } => Some("files"),
@@ -1058,6 +1101,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let sh = Arc::new(Shared {
         unlocked: Default::default(),
         sharing: Mutex::new(None),
+        control: Default::default(),
         trust,
         codec: Mutex::new(None),
         note: Mutex::new(None),
@@ -1328,7 +1372,9 @@ fn on_datagram(sh: &Shared, link: usize, d: &[u8]) {
             eprintln!("viewer {id}: {f:?} -> {:.1} Mbps, {:.0}% FEC", v.rate.target / 1e6, v.rate.parity);
         }
     } else if let Some(ev @ (Input::Move { .. } | Input::Relative { .. })) = Input::parse(m) {
-        if v.guest() {
+        // Held until it is passed on.
+        let c = sh.control.lock().unwrap();
+        if v.guest() && !c.contains(&v.key) {
             return;
         }
         let _ = sh.input.try_send((id, ev));
@@ -1410,7 +1456,8 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         Ok(b)
     };
     let guest = role == Role::Guest;
-    // Guests have no PIN: what they may do is little, and only while an owner shares.
+    // Guests have no PIN: what they may do is little, unless an owner gives them more, and only while
+    // that owner shares.
     let lock = pin::stored(&sh.cfg.dir).filter(|_| !guest);
     let (codecs, unlock) = match serde_json::from_slice(&read(&mut r).await?)? {
         ToHost::Hello { mut codecs, more, unlock } => {
@@ -1476,7 +1523,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
     let s = &sh.cfg.share;
     let info = ToViewer::Info {
         name: sh.links[link].server.name().unwrap_or_default(),
-        input: !guest && sh.has_input.load(Relaxed),
+        input: sh.has_input.load(Relaxed) && (!guest || sh.controls(&who)),
         clipboard: !guest && s.clipboard,
         audio: s.audio,
         fps: s.fps,
@@ -1534,12 +1581,20 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                 v.heard = Instant::now();
             }
             if m.first() != Some(&b'{') {
-                if guest {
-                    refuse("input");
+                let ev = Input::parse(&m);
+                if !guest {
+                    if let Some(ev) = ev {
+                        let _ = sh.input.send((vid, ev)).await;
+                    }
                     continue;
                 }
-                if let Some(ev) = Input::parse(&m) {
-                    let _ = sh.input.send((vid, ev)).await;
+                // First the room for it, then the question whether they may, with nothing in between.
+                let Ok(room) = sh.input.reserve().await else { continue };
+                let c = sh.control.lock().unwrap();
+                match ev {
+                    _ if !c.contains(&who) => refuse("input"),
+                    Some(ev) => room.send((vid, ev)),
+                    None => {}
                 }
                 continue;
             }
@@ -1594,6 +1649,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                         crate::service::press_keys();
                     }
                 }
+                ToHost::Control { guest, on } => sh.give_control(&guest, on).await,
                 ToHost::Kick { guest } => sh.kick(&mut sh.viewers.lock().unwrap(), &guest)?,
                 ToHost::Ping { id } => {
                     if let Some(v) = sh.viewers.lock().unwrap().get(&vid) {
@@ -1673,6 +1729,7 @@ mod tests {
         let sh = Shared {
             unlocked: Default::default(),
             sharing: Mutex::new(None),
+            control: Default::default(),
             trust: Trust::new(&cfg.dir),
             codec: Mutex::new(None),
         note: Mutex::new(None),
@@ -1832,6 +1889,63 @@ mod tests {
         assert!(bye(&mut guests[1]).is_some() && sh.viewers.lock().unwrap().is_empty());
         assert!(sh.trust.guests().is_empty() && sh.trust.offers().is_empty() && !sh.trust.sharing());
         assert_eq!(sh.trust.role(&[1; 32]), Some(Role::Owner));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guests_get_control_only_from_an_owner_and_lose_it_with_their_access() {
+        let (mut sh, dir) = shared();
+        let (tx, mut input) = mpsc::channel(8);
+        sh.input = tx;
+        let (owner, mut o) = someone(1, Role::Owner, BOTH);
+        sh.trust.add(&[1; 32], Role::Owner).unwrap();
+        sh.admit(1, owner).unwrap();
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        let mut rx = vec![];
+        for n in [2, 3] {
+            sh.trust.add(&[n; 32], Role::Guest).unwrap();
+            let (g, r) = someone(n, Role::Guest, BOTH);
+            sh.admit(n as Id, g).unwrap();
+            rx.push(r);
+        }
+        fn told(rx: &mut mpsc::Receiver<ToViewer>) -> Option<bool> {
+            std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|m| if let ToViewer::Control { on } = m { Some(on) } else { None }).last()
+        }
+        let print = |n: u8| e2e::fingerprint(&[n; 32]);
+        assert!(!sh.controls(&[2; 32]) && !sh.controls(&[3; 32]), "nobody has it at first");
+
+        sh.give_control(&print(2), true).await;
+        assert!(sh.controls(&[2; 32]) && !sh.controls(&[3; 32]));
+        assert_eq!((told(&mut rx[0]), told(&mut rx[1])), (Some(true), None));
+        let listed = std::iter::from_fn(|| o.try_recv().ok()).filter_map(|m| if let ToViewer::Sharing { guests, control, .. } = m { Some((control, guests)) } else { None }).last().unwrap();
+        assert!(listed.0 && listed.1.iter().all(|g| g.control == (g.fingerprint == print(2))));
+        assert!(input.try_recv().is_err());
+
+        // Taken back: what they hold is let go.
+        sh.give_control(&print(2), false).await;
+        assert!(!sh.controls(&[2; 32]) && told(&mut rx[0]) == Some(false));
+        assert_eq!(input.try_recv().unwrap(), (2, Input::ReleaseAll));
+
+        // A kick and the end of sharing take it as well.
+        sh.give_control(&print(2), true).await;
+        sh.give_control(&print(3), true).await;
+        sh.kick(&mut sh.viewers.lock().unwrap(), &print(2)).unwrap();
+        assert!(!sh.controls(&[2; 32]) && sh.controls(&[3; 32]));
+        sh.give_control(&print(2), true).await;
+        assert!(!sh.controls(&[2; 32]), "no guest any more");
+        sh.stop_sharing(&mut sh.viewers.lock().unwrap());
+        assert!(!sh.controls(&[3; 32]));
+        sh.give_control(&print(3), true).await;
+        sh.give_control(&print(1), true).await;
+        assert!(sh.control.lock().unwrap().is_empty());
+        assert_eq!(owners_only(&ToHost::Control { guest: print(3), on: true }), Some("control"));
+
+        // Nothing to give where nobody may use the mouse.
+        sh.start_sharing(&sh.viewers.lock().unwrap(), 1);
+        sh.trust.add(&[4; 32], Role::Guest).unwrap();
+        sh.has_input.store(false, Relaxed);
+        sh.give_control(&print(4), true).await;
+        assert!(!sh.controls(&[4; 32]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

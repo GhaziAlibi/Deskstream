@@ -82,7 +82,7 @@ try {
   };
   const busy = (p) => until('busy', async () => /is busy/.test(await says(p)));
   const state = (p) => p.evaluate(() => document.querySelector('.machine span')?.textContent);
-  const type = async (p, code) => { await p.fill('#code', code); await p.press('#code', 'Enter'); };
+  const type = async (p, code) => { if (await p.isHidden('#code')) await p.click('#add'); await p.fill('#code', code); await p.press('#code', 'Enter'); };
   const [me, you] = [await person(), await person()];
   let pa, pb;
 

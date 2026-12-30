@@ -258,7 +258,7 @@ where
     // What a proxy checks, such as a login, must not depend on the way somebody takes.
     let past_the_proxy = p.door == Door::Computers || p.door == Door::Quic && relay.cfg.public_url.is_some();
     let browser = match a.role.as_str() {
-        "viewer" | "find" | "list" | "code" => true,
+        "viewer" | "way" | "find" | "list" | "code" => true,
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,
     };
@@ -274,8 +274,25 @@ where
     // Whoever is on one of the lists gets an answer. Which one it is matters from here on.
     let list = if browser { List::Watch } else { List::Stream };
     let ip = guard.1;
+    // Who came with a link was told the way after the proxy had let them through, see "way".
+    let guest = Some((a.host.clone().unwrap_or_default(), key_text.clone()))
+        .filter(|g| p.door == Door::Quic && a.role == "viewer" && a.login.is_none() && relay.allowed.as_ref().is_some_and(|l| l.guest(g, ip)));
+    let a_guest = a.role == "viewer" && a.login.is_none();
     let _barrier = match relay.allowed.clone().filter(|_| p.door == Door::Quic) {
-        Some(a) if !a.has(list, ip) => {
+        Some(a) if let Some(guest) = guest.clone() => {
+            let (link, stay) = (p.link.clone(), a.stay(guest.clone()));
+            Some(Stops(tokio::spawn(async move {
+                let _stay = stay;
+                while a.guest(&guest, ip) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                // The machine says goodbye first, and why.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                link.close(3, "this guest may not watch any more");
+            })))
+        }
+        // A guest whose time is up may still come through the proxy, and be let in anew.
+        Some(a) if !a.has(list, ip) || a_guest => {
             let what = if browser { "watch" } else { "stream" };
             let url = relay.cfg.public_url.as_deref().unwrap_or("the page");
             let r = AuthResult { elsewhere: true, ..refuse(format!("The address {ip} may not {what} over a direct connection. Allow it on {url}")) };
@@ -300,7 +317,7 @@ where
     // Never without a login, see `config::load`.
     let login_opens = relay.cfg.login_opens && logged_in;
     // Machines have no login; "viewer" is also open to those who have a link, except past the proxy.
-    let needs = past_the_proxy && browser || match a.role.as_str() {
+    let needs = past_the_proxy && browser && guest.is_none() || match a.role.as_str() {
         "find" | "list" | "code" => true,
         "test" => relay.store.host_named_by_key(&key_text).is_none(),
         _ => false,
@@ -424,6 +441,25 @@ where
             let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() };
             frame::write_json(&mut p.w, &ok).await?;
             host(relay, name, key_text, p).await?;
+        }
+        // For a browser that came with a link: past the proxy, it may only come from the address it has
+        // now, and only while it watches. Where that leads is in config.json from then on.
+        "way" => {
+            let wanted = a.host.unwrap_or_default();
+            let paired = a.pair.is_some_and(|id| {
+                relay.hosts.lock().unwrap().get(&wanted).is_some_and(|h| h.offers.lock().unwrap().get(&id).is_some_and(|o| o.until > Instant::now()))
+            });
+            let guest = (wanted, key_text);
+            let returns = || relay.store.may_view(&guest.0, &guest.1) && relay.passes.lock().unwrap().get(&guest).is_some_and(|until| *until > Instant::now());
+            let r = match relay.allowed.as_ref().filter(|_| p.door == Door::Page && relay.cfg.direct_video.is_some()) {
+                Some(allowed) if paired || returns() => {
+                    allowed.expect(guest, ip);
+                    AuthResult { ok: true, ..Default::default() }
+                }
+                _ => refuse("There is no direct way for this browser."),
+            };
+            frame::write_json(&mut p.w, &r).await?;
+            p.w.shutdown().await?;
         }
         "viewer" => {
             let wanted = a.host.unwrap_or_default();
@@ -618,7 +654,11 @@ where
                     relay.store.grant(&h.name, &wire::b64(&key), true)?;
                 }
                 HostCmd::Revoke { key } => {
-                    relay.passes.lock().unwrap().remove(&(h.name.clone(), key.clone()));
+                    let guest = (h.name.clone(), key.clone());
+                    relay.passes.lock().unwrap().remove(&guest);
+                    if let Some(a) = &relay.allowed {
+                        a.forget(&guest);
+                    }
                     relay.store.grant(&h.name, &key, false)?;
                 }
                 HostCmd::Login { opens } => relay.store.set_login_opens(&h.name, opens)?,

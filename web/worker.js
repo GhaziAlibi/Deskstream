@@ -23,6 +23,9 @@ onmessage = async ({ data: m }) => {
     try { post('list', { hosts: await list(m) }); } catch (e) { post('list', problem(e)); }
   } else if (m.t === 'code') {
     try { post('code', await joinCode(m)); } catch (e) { post('code', problem(e)); }
+  } else if (m.t === 'way') {
+    // Whether this is refused, and why, shows when the machine is opened.
+    try { const secret = m.secret && unb64(m.secret); (await connect(m, 'way', { host: m.name, pair: secret && await pairId(secret) }))[0].close(); post('way', { ok: true }); } catch { post('way', { ok: false }); }
   } else if (m.t === 'find') {
     try { post('found', await find(m)); } catch (e) { post('found', problem(e)); }
   } else if (m.t === 'test') {
@@ -301,7 +304,8 @@ class Viewer {
         // The machine reads nothing else while it waits for the PIN.
         if (m.t === 'unlocked') this.quality(this.m.quality);
         post(m.t, m);
-        if (m.t === 'info' && this.m.direct && !this.net.direct && !told) {
+        // Guests can do nothing about it.
+        if (m.t === 'info' && this.m.direct && this.m.ticket && !this.net.direct && !told) {
           told = true;
           post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network to watch, or turn direct video off.' });
         }
@@ -322,6 +326,7 @@ class Viewer {
     else if (m.t === 'record') this.record(m);
     else if (m.t === 'mic') this.speak(m);
     else if (m.t === 'kick') this.send({ t: 'kick', guest: m.guest });
+    else if (m.t === 'control') this.send({ t: 'control', guest: m.guest, on: m.on });
   }
 
   async speak({ on, port }) {

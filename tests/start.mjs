@@ -277,7 +277,7 @@ try {
     client(['share', 'start']);
     const p = await visit(await person());
     await enter(p);
-    await shows(p, 'home', 'None yet');
+    await shows(p, 'home', 'No machines yet');
     assert(!(await role(p, 'list', { login: await p.evaluate(async () => (await (await fetch('config.json')).json()).ticket) })).hosts);
     const file = join(dir, 'state/devices.json'), all = JSON.parse(readFileSync(file, 'utf8'));
     all[name].login_opens = true;

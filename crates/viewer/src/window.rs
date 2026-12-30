@@ -352,6 +352,12 @@ impl Window {
     fn hear(&mut self, m: ToWindow) -> Option<Option<String>> {
         match m {
             ToWindow::Offer(o) => self.offer = o,
+            ToWindow::Control(on) => {
+                if !on && self.captured {
+                    self.capture(false);
+                }
+                self.offer.input = on;
+            }
             ToWindow::Displays(list, current) => {
                 if self.displays.0.len() > 1 && self.displays.1 != current
                     && let Some(d) = list.get(current)

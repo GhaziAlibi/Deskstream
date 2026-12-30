@@ -25,7 +25,7 @@ Build order: guests, displays, files, recording, microphone. Guests come first b
 **Behaviour**
 
 - Browsers paired with `deskstream pair`, including all existing ones, are owners.
-- Guests get picture and sound only: no input, clipboard, files, microphone, display switching or Share controls.
+- Guests get picture and sound only: no clipboard, files, microphone, display switching or Share controls. An owner can give a guest mouse and keyboard under Members, and take them back. That ends with their access.
 - A kick cuts the guest off, revokes the key and changes the media key. The used link cannot let them back in.
 - "Sharing" here means guest access, not the `deskstream share` program, which must already be running. Sharing is off until the owner clicks Share, and no guest can join while it is off.
 - Sharing also stops when the owner who started it closes the browser or loses the connection, and when `deskstream share` ends.

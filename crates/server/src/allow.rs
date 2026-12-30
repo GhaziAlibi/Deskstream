@@ -11,9 +11,13 @@ use std::{
     pin::Pin,
     sync::{Arc, RwLock},
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
+use std::collections::HashMap;
 
 const MOST: usize = 64;
+/// How long a guest may take to come, or to come back after a lost connection.
+const GRACE: Duration = Duration::from_secs(60);
 
 /// What an address may do there.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -27,7 +31,38 @@ pub enum List {
 
 /// The lists. People edit them on the page, and they are kept in the state directory.
 #[derive(Debug)]
-pub struct Allowed([Kept; 2]);
+pub struct Allowed {
+    lists: [Kept; 2],
+    /// Those who came with a link, by machine and key. Only for as long as they watch.
+    guests: RwLock<HashMap<(String, String), Pass>>,
+}
+
+#[derive(Debug)]
+struct Pass {
+    ip: IpAddr,
+    /// Shared with every connection it has now.
+    open: Arc<()>,
+    /// Good until then without one.
+    until: Instant,
+}
+
+impl Pass {
+    fn good(&self) -> bool {
+        Arc::strong_count(&self.open) > 1 || self.until > Instant::now()
+    }
+}
+
+/// A guest who is connected.
+pub struct Stay(Arc<Allowed>, (String, String), Arc<()>);
+
+impl Drop for Stay {
+    fn drop(&mut self) {
+        // Not if they were sent away, even if a new link let them in again.
+        if let Some(p) = self.0.guests.write().unwrap().get_mut(&self.1).filter(|p| Arc::ptr_eq(&p.open, &self.2)) {
+            p.until = Instant::now() + GRACE;
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Kept {
@@ -68,26 +103,57 @@ impl Allowed {
                 streams.clone()
             }
         };
-        Ok(Arc::new(Self([(stream, streams), (watch, watches)].map(|(path, nets)| Kept { path, nets: RwLock::new(nets) }))))
+        let lists = [(stream, streams), (watch, watches)].map(|(path, nets)| Kept { path, nets: RwLock::new(nets) });
+        Ok(Arc::new(Self { lists, guests: Default::default() }))
     }
 
     pub fn has(&self, list: List, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        self.0[list as usize].nets.read().unwrap().iter().any(|n| n.contains(ip))
+        self.lists[list as usize].nets.read().unwrap().iter().any(|n| n.contains(ip))
     }
 
-    /// Whether it is on any of them.
+    /// Whether it is on any of them, or a guest's.
     fn knows(&self, ip: IpAddr) -> bool {
-        self.has(List::Stream, ip) || self.has(List::Watch, ip)
+        self.has(List::Stream, ip) || self.has(List::Watch, ip) || self.guest_at(ip)
+    }
+
+    /// Lets a guest come from this address for a moment. The caller has checked their link.
+    pub fn expect(&self, guest: (String, String), ip: IpAddr) {
+        let mut g = self.guests.write().unwrap();
+        g.retain(|_, p| p.good());
+        let p = g.entry(guest).or_insert(Pass { ip, open: Arc::default(), until: Instant::now() });
+        (p.ip, p.until) = (ip.to_canonical(), Instant::now() + GRACE);
+    }
+
+    /// Whether a guest is expected or watching from here.
+    pub fn guest_at(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.guests.read().unwrap().values().any(|p| p.ip == ip && p.good())
+    }
+
+    /// Whether this guest was let in, and this is their address or one of those who watch.
+    pub fn guest(&self, guest: &(String, String), ip: IpAddr) -> bool {
+        let good = self.guests.read().unwrap().get(guest).filter(|p| p.good()).map(|p| p.ip);
+        good.is_some_and(|at| at == ip.to_canonical() || self.has(List::Watch, ip))
+    }
+
+    /// Keeps their address open while they are connected.
+    pub fn stay(self: &Arc<Self>, guest: (String, String)) -> Option<Stay> {
+        let open = self.guests.read().unwrap().get(&guest)?.open.clone();
+        Some(Stay(self.clone(), guest, open))
+    }
+
+    pub fn forget(&self, guest: &(String, String)) {
+        self.guests.write().unwrap().remove(guest);
     }
 
     pub fn list(&self, list: List) -> Vec<String> {
-        self.0[list as usize].nets.read().unwrap().iter().map(Net::to_string).collect()
+        self.lists[list as usize].nets.read().unwrap().iter().map(Net::to_string).collect()
     }
 
     /// The error is for the person who asked.
     pub fn change(&self, c: Change) -> Result<(), String> {
-        let kept = &self.0[c.list as usize];
+        let kept = &self.lists[c.list as usize];
         let mut nets = kept.nets.write().unwrap();
         let mut new = nets.clone();
         if let Some(s) = c.remove {
@@ -207,6 +273,44 @@ mod tests {
         for bad in [r#"{"add":"1.2.3.4"}"#, r#"{"list":"all","add":"1.2.3.4"}"#] {
             assert!(serde_json::from_str::<Change>(bad).is_err(), "{bad}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_guest_is_let_in_only_where_expected_and_only_for_the_visit() {
+        let dir = folder();
+        let a = Allowed::load(&dir).unwrap();
+        let (home, other): (IpAddr, IpAddr) = ("203.0.113.9".parse().unwrap(), "203.0.113.10".parse().unwrap());
+        let (g, stranger) = (("desk".to_string(), "k".to_string()), ("desk".to_string(), "x".to_string()));
+        assert!(!a.knows(home));
+        a.expect(g.clone(), home);
+        assert!(a.knows(home) && !a.knows(other) && a.guest_at(home));
+        assert!(a.guest(&g, home) && !a.guest(&g, other) && !a.guest(&stranger, home));
+        assert!(!a.has(Stream, home) && !a.has(Watch, home), "on neither list");
+        // Also from an address that anybody may watch from.
+        a.change(add(Watch, "203.0.113.10")).unwrap();
+        assert!(a.guest(&g, other) && !a.guest(&stranger, other));
+
+        // The moment to come is over, unless they came.
+        let late = |a: &Allowed| a.guests.write().unwrap().values_mut().for_each(|p| p.until = Instant::now());
+        let stay = a.stay(g.clone()).unwrap();
+        late(&a);
+        assert!(a.guest(&g, home), "while connected");
+        drop(stay);
+        assert!(a.guest(&g, home), "a lost connection");
+        late(&a);
+        assert!(!a.guest(&g, home) && !a.knows(home));
+
+        a.expect(g.clone(), home);
+        let stay = a.stay(g.clone()).unwrap();
+        a.forget(&g);
+        assert!(!a.guest(&g, home) && !a.knows(home), "kicked");
+        // With a new link. What is left of the first visit does not count for it.
+        a.expect(g.clone(), home);
+        late(&a);
+        assert!(!a.guest(&g, home));
+        drop(stay);
+        assert!(!a.guest(&g, home));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

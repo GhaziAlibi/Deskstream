@@ -90,6 +90,7 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
         let header = |name: &str| header(&head, name);
         let path = path.split('?').next().unwrap();
         let from = || client_ip(header(&relay.cfg.client_ip_header).filter(|_| relay.cfg.public_url.is_some())).unwrap_or(ip);
+        let expected = || relay.allowed.as_ref().is_some_and(|a| a.guest_at(from()));
         let allowed = relay.allowed.as_ref().filter(|_| path == "/allowed");
         if allowed.is_some() && relay.login.as_ref().is_none_or(|l| l.ticket(header("cookie")).is_none()) {
             respond(&mut s, "403 Forbidden", "text/plain", b"").await?;
@@ -181,20 +182,21 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             let hash = tls.cert_hash.read().unwrap().as_ref().filter(|_| !tcp).map(|h| wire::b64(h));
             let ticket = relay.login.as_ref().and_then(|l| l.ticket(header("cookie")));
             let locked = relay.login.is_some() && ticket.is_none();
-            // Nobody else learns the address of a server that is behind a proxy.
-            let direct = relay.cfg.direct_video.filter(|_| ticket.is_some()).map(|at| {
+            // Nobody else learns the address of a server that is behind a proxy. Guests do once their
+            // link was good for "way".
+            let direct = relay.cfg.direct_video.filter(|_| ticket.is_some() || expected()).map(|at| {
                 serde_json::json!({ "origin": format!("https://{at}"), "certHash": tls.cert_hash.read().unwrap().as_ref().map(|h| wire::b64(h)) })
             });
-            let body = serde_json::json!({ "direct": direct, "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "loginOpens": relay.cfg.login_opens, "allowed": relay.allowed.is_some() }).to_string();
+            let body = serde_json::json!({ "direct": direct, "certHash": hash, "tcp": tcp, "locked": locked, "ticket": ticket, "way": relay.cfg.direct_video.is_some() && ticket.is_none(), "loginOpens": relay.cfg.login_opens, "allowed": relay.allowed.is_some() }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some(allowed) = allowed {
             let ip = from();
             let show = |l| serde_json::json!({ "ips": allowed.list(l), "yours": (!allowed.has(l, ip)).then(|| Net::of(ip).to_string()) });
             // Without direct video, no browser connects there.
             let watch = relay.cfg.direct_video.map(|_| show(List::Watch));
-            let body = serde_json::json!({ "stream": show(List::Stream), "watch": watch }).to_string();
+            let body = serde_json::json!({ "you": Net::of(ip).to_string(), "stream": show(List::Stream), "watch": watch }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
-        } else if let (Some(at), "/worker.js", true) = (relay.cfg.direct_video, path, relay.login.as_ref().is_some_and(|l| l.ticket(header("cookie")).is_some())) {
+        } else if let (Some(at), "/worker.js", true) = (relay.cfg.direct_video, path, relay.login.as_ref().is_some_and(|l| l.ticket(header("cookie")).is_some()) || expected()) {
             let (_, ty, body) = FILES.iter().find(|f| f.0 == path).unwrap();
             answer(&mut s, "200 OK", ty, PRIVATE, &format!(" https://{at}"), body.as_bytes()).await?;
         } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {

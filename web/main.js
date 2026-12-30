@@ -23,7 +23,8 @@ const quality = {
   set(q) { try { localStorage.quality = JSON.stringify(q); } catch {} this.show(); },
   show() {
     const q = this.get();
-    for (const [id, v, unit] of [['height', q.height ?? 0, 'p'], ['mbps', q.mbps ?? 0, ' Mbps']]) {
+    // In the viewer, and in the settings of this browser.
+    for (const [id, v, unit] of ['', 'set-'].flatMap((at) => [[`${at}height`, q.height ?? 0, 'p'], [`${at}mbps`, q.mbps ?? 0, ' Mbps']])) {
       const s = $(id);
       // A tested value may not be one of the usual ones.
       if (![...s.options].some((o) => +o.value === v)) s.add(new Option(`Up to ${v}${unit}`, v));
@@ -37,6 +38,17 @@ const direct = {
   get on() { try { return localStorage.direct !== '0'; } catch { return !this.off; } },
   set on(v) { this.off = !v; try { localStorage.direct = v ? '1' : '0'; } catch {} },
 };
+/** What the worker is to answer when it was asked for the way past the proxy. */
+let asked = null;
+/** For who came with a link: has the server expect this browser past the proxy, and learns where that is. */
+async function findWay(m, secret) {
+  const ok = await new Promise((ok) => { asked = ok; send('way', { ...base, direct: null, ...m, secret }); setTimeout(ok, 5000); });
+  if (!ok || !base || base.direct) return;
+  const cfg = await fetch('config.json', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+  if (!cfg?.direct || !base) return;
+  base.direct = cfg.direct;
+  newWorker();
+}
 /** What a connection that carries a picture or files needs to know. */
 const way = () => ({ ...base, direct: direct.on ? base.direct : null });
 
@@ -58,7 +70,7 @@ const unlocked = new Map();
 
 // ---------------------------------------------------------------- pages
 
-function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; $('top').hidden = page === 'viewer'; if (page !== 'home') $('logout').hidden = true; }
+function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; $('top').hidden = page === 'viewer'; $('nav').hidden = page !== 'home'; if (page !== 'home') $('logout').hidden = true; }
 /** `busy` shows that something is still going on. */
 function status(title, detail = '', retry = null, busy = false) {
   $('status-title').textContent = title;
@@ -70,6 +82,25 @@ function status(title, detail = '', retry = null, busy = false) {
   $('join-code').hidden = $('join-copy').hidden = true;
   show('status');
 }
+const SECTIONS = { machines: 'Deskstream', recordings: 'Recordings', access: 'Network access', browser: 'This browser' };
+/** Shows the part of the first page that the address names. */
+function section() {
+  const at = location.hash.slice(1), now = at in SECTIONS && !$(`nav-${at}`).hidden ? at : 'machines';
+  for (const k in SECTIONS) {
+    $(`sec-${k}`).hidden = k !== now;
+    if (k === now) $(`nav-${k}`).setAttribute('aria-current', 'page'); else $(`nav-${k}`).removeAttribute('aria-current');
+  }
+  document.title = now === 'machines' ? 'Deskstream' : `${SECTIONS[now]}, Deskstream`;
+  if (now === 'access') access.load();
+  if (now === 'recordings') recording.list();
+}
+/** Puts text on the clipboard, and says so on the button that was clicked. */
+const copies = (id, text) => {
+  $(id).onclick = async () => {
+    try { await navigator.clipboard.writeText(text()); $(id).textContent = 'Copied'; setTimeout(() => $(id).textContent = 'Copy', 2000); }
+    catch { $(id).textContent = 'Not allowed'; }
+  };
+};
 /** The next try to get back to a machine. */
 let again = 0;
 const home = () => {
@@ -89,7 +120,7 @@ async function start() {
     status('Loading', '', null, true);
     try {
       const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed, direct: params.has('tcp') ? null : cfg.direct };
+      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed, way: cfg.way && !params.has('tcp'), direct: params.has('tcp') ? null : cfg.direct };
       newWorker();
     } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
   }
@@ -156,65 +187,122 @@ async function showHome() {
   const all = await store.machines();
   $('fp').textContent = await fingerprint(await publicKey(base.identity));
   $('machines').replaceChildren(...all.map(machineRow));
+  adding = false;
   counted();
-  $('pair-show').hidden = !base.loginOpens;
-  $('pair').hidden = base.loginOpens;
   $('logout').hidden = !base.ticket;
   recording.list();
-  $('allowed').hidden = !base.allowed || !base.ticket;
+  $('nav-access').hidden = !base.allowed || !base.ticket;
+  $('direct-group').hidden = !base.direct;
   $('direct-on').checked = direct.on;
-  if (!$('allowed').hidden) listAllowed();
+  access.forget();
   show('home');
+  section();
   if (all.length || base.loginOpens) send('list', base);
 }
+$('direct-on').onchange = () => { direct.on = $('direct-on').checked; };
+copies('fp-copy', () => $('fp').textContent);
+copies('join-command-copy', () => $('join-command').textContent);
+
+// ---------------------------------------------------------------- network access
 
 /** The addresses that may connect directly to a server that is behind a proxy: to stream, and to watch. */
-async function listAllowed() {
-  const r = await fetch('allowed', { cache: 'no-store' }).catch(() => null), all = r?.ok ? await r.json() : null;
-  let sixth = false;
-  for (const box of document.querySelectorAll('.allow')) {
-    const list = box.dataset.list, mine = box.querySelector('.mine');
-    if (!all) { box.querySelector('.error').textContent = 'The list could not be loaded. Reload the page.'; continue; }
-    box.hidden = !all[list];
-    if (box.hidden) continue;
-    const { ips, yours } = all[list];
-    box.querySelector('ul').replaceChildren(...ips.map((ip) => allowedRow(ip, () => changeAllowed(box, { remove: ip }))));
-    mine.hidden = !yours;
-    mine.textContent = `Allow this network, ${yours}`;
-    mine.onclick = () => changeAllowed(box, { add: yours });
-    sixth ||= !!yours?.includes(':');
-  }
-  // The direct address answers only over the one or the other.
-  $('allowed-other').hidden = !(sixth && base.direct && !base.direct.origin.includes('['));
-}
-function allowedRow(ip, gone) {
-  const li = document.createElement('li'), remove = document.createElement('button');
-  remove.className = 'act danger';
-  remove.title = 'Remove';
-  const calm = () => { delete remove.dataset.sure; remove.replaceChildren(icon('bin')); remove.setAttribute('aria-label', `Remove ${ip}`); };
-  calm();
-  remove.onblur = calm;
-  remove.onclick = () => {
-    if (remove.dataset.sure) return gone();
-    remove.dataset.sure = 1; remove.textContent = 'Remove?'; remove.setAttribute('aria-label', `Really remove ${ip}?`);
-  };
-  li.append(el('span', '', ip), remove);
-  return li;
-}
-async function changeAllowed(box, d) {
-  const r = await post('allowed', { list: box.dataset.list, ...d }).catch(() => null);
-  box.querySelector('.error').textContent = r?.ok ? '' : r?.status === 422 ? await r.text() : 'The server did not accept this. Reload the page and try again.';
-  box.querySelector('input.field').setAttribute('aria-invalid', !r?.ok);
-  if (r?.ok) await listAllowed();
-  return r?.ok;
-}
-$('direct-on').onchange = () => { direct.on = $('direct-on').checked; };
-for (const box of document.querySelectorAll('.allow')) box.querySelector('form').onsubmit = async (e) => {
-  e.preventDefault();
-  const field = box.querySelector('input.field'), ip = field.value.trim();
-  if (ip && await changeAllowed(box, { add: ip })) field.value = '';
-  field.focus();
+const access = {
+  rows: new Map(),  // address -> its row. One that lost its rights stays until the page is left, to give them back.
+  forget() {
+    this.rows.clear();
+    $('ips').replaceChildren();
+    $('ips-state').textContent = 'Loading';
+    $('ips-state').hidden = false;
+    $('ip-error').textContent = '';
+  },
+  async load() {
+    const r = await fetch('allowed', { cache: 'no-store' }).catch(() => null), d = r?.ok ? await r.json() : null;
+    $('ips-state').hidden = !!d;
+    $('ip-form').hidden = !d;
+    if (!d) { $('ips-state').textContent = 'The list could not be loaded. Reload the page.'; $('ips').replaceChildren(); this.rows.clear(); return; }
+    const { you, stream, watch } = d;
+    $('access').dataset.watch = watch ? 1 : 0;
+    $('right-watch').hidden = !watch;
+    for (const ip of new Set([you, ...stream.ips, ...(watch?.ips ?? [])])) {
+      if (!this.rows.has(ip)) { this.rows.set(ip, this.row(ip, ip === you)); $('ips').append(this.rows.get(ip).li); }
+    }
+    for (const [ip, row] of this.rows) {
+      let wider = false, any = false;
+      for (const s of row.switches) {
+        const l = d[s.dataset.list], own = !!l?.ips.includes(ip);
+        // Allowed as part of a network, which has a row of its own.
+        const part = ip === you && !!l && !l.yours && !own;
+        s.checked = own || part;
+        s.disabled = part;
+        wider ||= part;
+        any ||= own;
+      }
+      row.note.textContent = [ip === you ? 'The network you are on now' : '', wider ? 'part of a network below' : ''].filter(Boolean).join(', ') || (any ? '' : 'No longer allowed');
+      row.remove.hidden = ip === you;
+      row.any = any;
+    }
+    // The direct address answers only over the one or the other.
+    $('access-six').hidden = !(you.includes(':') && base?.direct && !base.direct.origin.includes('['));
+    $('access-off').hidden = !watch || !base?.direct || direct.on;
+  },
+  row(ip, yours) {
+    const li = el('li'), note = el('small'), remove = el('button', 'act danger'), addr = el('span', '', ip);
+    const calm = () => { delete remove.dataset.sure; remove.replaceChildren(icon('bin')); remove.title = 'Remove'; remove.setAttribute('aria-label', `Remove ${ip}`); };
+    const switches = [['stream', 'Stream'], ['watch', 'Watch and control']].map(([list, name]) => {
+      const s = el('input', 'switch');
+      s.type = 'checkbox';
+      s.setAttribute('role', 'switch');
+      s.setAttribute('aria-label', `${ip}: ${name.toLowerCase()}`);
+      s.dataset.list = list;
+      s.onchange = () => this.change([{ list, [s.checked ? 'add' : 'remove']: ip }]);
+      return s;
+    });
+    calm();
+    remove.onblur = calm;
+    remove.onclick = async () => {
+      const row = this.rows.get(ip);
+      if (row.any && !remove.dataset.sure) {
+        remove.dataset.sure = 1; remove.textContent = 'Remove?'; remove.setAttribute('aria-label', `Really remove ${ip}?`);
+        return;
+      }
+      if (row.any && !await this.change(switches.filter((s) => s.checked).map((s) => ({ list: s.dataset.list, remove: ip })))) return;
+      li.remove();
+      this.rows.delete(ip);
+      $('ip').focus();
+    };
+    if (yours) li.dataset.you = 1;
+    li.append(el('div', 'who', addr, note), ...switches.map((s) => {
+      const l = el('label', 'may', s, el('span', '', s.dataset.list === 'stream' ? 'Stream' : 'Watch and control'));
+      l.dataset.list = s.dataset.list;
+      return l;
+    }), remove);
+    return { li, note, remove, switches, any: false };
+  },
+  /** Whether the server took all of them. */
+  async change(all) {
+    let why = '';
+    for (const d of all) {
+      const r = await post('allowed', d).catch(() => null);
+      if (!r?.ok) { why = r?.status === 422 ? await r.text() : 'The server did not accept this. Reload the page and try again.'; break; }
+    }
+    $('ip-error').textContent = why;
+    await this.load();
+    return !why;
+  },
 };
+$('ip-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const ip = $('ip').value.trim(), lists = [...$('ip-form').querySelectorAll('.switch')].filter((s) => s.checked && s.checkVisibility()).map((s) => s.dataset.list);
+  if (ip && !lists.length) $('ip-error').textContent = 'Turn on what this address may do.';
+  else if (ip) {
+    const ok = await access.change(lists.map((list) => ({ list, add: ip })));
+    $('ip').setAttribute('aria-invalid', !ok);
+    if (ok) $('ip').value = '';
+  }
+  $('ip').focus();
+};
+
+// ---------------------------------------------------------------- machines
 
 function machineRow(m) {
   const li = document.createElement('li'), go = document.createElement('button'), forget = document.createElement('button');
@@ -237,27 +325,32 @@ function machineRow(m) {
   return li;
 }
 
+/** Whether the panel for a new machine was opened. Without machines it is always there. */
+let adding = false;
 /** What the first page says and offers, depending on whether there are machines. */
 function counted() {
   const none = !$('machines').children.length;
-  $('empty').hidden = !none;
+  $('add-panel').hidden = !none && !adding;
+  $('add-title').textContent = none ? 'No machines yet' : 'Add a machine';
+  $('add').hidden = none;
+  $('add').setAttribute('aria-expanded', adding);
+  $('join').hidden = !base.loginOpens;
+  $('join-command').textContent = `deskstream join ${base.origin}`;
   $('machines').hidden = none;
   $('again').hidden = none && !base.loginOpens;
-  $('empty').replaceChildren(el('strong', '', 'None yet'), ...(base.loginOpens
-    ? [el('p', '', 'On the machine you want to see, run'), el('code', '', `deskstream join ${base.origin}`), el('p', '', 'Once it has joined, check again here.')]
-    : [el('p', '', 'On the machine you want to see, run'), el('code', '', 'deskstream pair'), el('p', '', 'Then enter the code it prints on this page.')]));
   $('test').hidden = none;
+  if (none) $('online').textContent = '';
 }
-
-$('again').onclick = () => {
-  for (const li of $('machines').children) { li.state.textContent = 'Checking…'; li.state.dataset.on = ''; }
-  send('list', base);
+$('add').onclick = () => {
+  adding = !adding;
+  counted();
+  if (adding && !base.loginOpens) $('code').focus();
 };
 
-$('pair-show').onclick = () => {
-  $('pair-show').hidden = true;
-  $('pair').hidden = false;
-  $('code').focus();
+$('again').onclick = $('again-too').onclick = () => {
+  for (const li of $('machines').children) { li.state.textContent = 'Checking…'; li.state.dataset.on = ''; }
+  $('online').textContent = 'Checking…';
+  send('list', base);
 };
 
 $('pair').onsubmit = (e) => {
@@ -346,9 +439,17 @@ function onList({ hosts, error }) {
     // It would only come back.
     li.forget.hidden = offered.has(li.name) && !other;
   }
+  const all = $('machines').children.length, on = $('machines').querySelectorAll('[data-on="1"]').length;
+  $('online').textContent = error ? 'The relay cannot be reached. Check again in a moment.' : all ? `${on} of ${all} online` : '';
 }
 
-addEventListener('hashchange', () => { if (location.hash.length > 1) start(); });
+addEventListener('hashchange', () => {
+  const at = location.hash.slice(1);
+  if (at && !(at in SECTIONS)) return start();
+  if (!$('home').hidden) return section();
+  // Back from a machine, with the button of the browser.
+  if (view) { view.leaving = true; send('close'); } else if (base && !base.locked) start();
+});
 
 // ---------------------------------------------------------------- viewing
 
@@ -357,13 +458,18 @@ const mute = {
   get on() { try { return localStorage.mute === '1'; } catch { return !!this.kept; } },
   set on(v) { this.kept = v; try { localStorage.mute = v ? '1' : '0'; } catch {} this.show(); },
   show() {
-    $('mute').textContent = this.on ? 'Unmute sound' : 'Mute sound';
+    label('mute', this.on ? 'Unmute sound' : 'Mute sound', this.on ? 'silent' : 'sound');
     // Fades within a few milliseconds, as a sudden stop clicks.
     view?.gain?.gain.setTargetAtTime(this.on ? 0 : 1, view.audio.currentTime, 0.005);
     view?.hint?.();
   },
 };
 $('mute').onclick = () => { mute.on = !mute.on; };
+/** Names a button of the bar, also where there is room only for its icon. */
+function label(id, text, name) {
+  $(id).lastElementChild.textContent = $(id).title = text;
+  if (name) $(id).querySelector('use').setAttribute('href', `#i-${name}`);
+}
 
 function open(m, secret) {
   clearTimeout(again);
@@ -384,8 +490,10 @@ function open(m, secret) {
   const off = canvas.transferControlToOffscreen();
   const { port1, port2 } = new MessageChannel();
   view.port = port2;
-  send('open', { ...way(), ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
   bind(canvas);
+  const v = view, go = () => send('open', { ...way(), ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
+  if (!base.way || !direct.on) return go();
+  findWay(m, secret).then(() => { if (view === v) v.leaving ? ended() : go(); });
 }
 
 async function startSound() {
@@ -442,6 +550,7 @@ async function hear({ data: d }) {
   if (d.login && d.t !== 'end') return askLogin(d.error);
   if (d.t === 'list') return onList(d);
   if (d.t === 'found') return onFound(d);
+  if (d.t === 'way') return asked?.(d.ok);
   if (d.t === 'code') return onCode(d);
   if (d.t === 'testing') { $('test-result').textContent = `Trying ${d.mbps} Mbps`; return; }
   if (d.t === 'tested') return onTested(d);
@@ -485,10 +594,24 @@ async function hear({ data: d }) {
   } else if (d.t === 'notice') notice(d.text);
   else if (d.t === 'displays') displays(d);
   else if (d.t === 'sharing') sharing.show(d);
+  else if (d.t === 'control') controlled(d.on);
   else if (d.t === 'mic') mic.hear(d);
   else if (d.t === 'invite') sharing.invite(d);
   else if (d.t === 'bye') { Object.assign(view, { bye: d.text, busy: d.busy }); send('close'); }
   else if (d.t === 'end') ended(d.error, d.login);
+}
+
+/** A guest was given mouse and keyboard, or no longer has them. */
+function controlled(on) {
+  if (!on) {
+    releaseAll();
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+  view.input = on;
+  $('watch-only').hidden = on;
+  $('lock').hidden = !on;
+  notice(on ? 'You can use the mouse and keyboard now.' : 'You can only watch now.');
+  wake();
 }
 
 let noticeTimer;
@@ -596,12 +719,13 @@ $('full').onclick = async () => {
   navigator.keyboard?.lock?.().catch(() => {});
 };
 $('lock').onclick = () => view.canvas.requestPointerLock({ unadjustedMovement: true })?.catch?.(() => view.canvas.requestPointerLock());
-$('info').onclick = () => { $('stats').hidden = !$('stats').hidden; if (lastStats) onStats(lastStats); };
+$('info').onclick = () => { $('stats').hidden = !$('stats').hidden; $('info').setAttribute('aria-pressed', !$('stats').hidden); if (lastStats) onStats(lastStats); };
 for (const id of ['height', 'mbps']) $(id).onchange = () => {
   quality.set({ height: +$('height').value, mbps: +$('mbps').value });
   send('quality', { quality: quality.get() });
   $(id).blur();
 };
+for (const id of ['set-height', 'set-mbps']) $(id).onchange = () => quality.set({ height: +$('set-height').value, mbps: +$('set-mbps').value });
 function displays({ list, current }) {
   $('display').replaceChildren(...list.map((d, i) => new Option(`Display ${i + 1}${d.width ? ` (${d.width} × ${d.height})` : ''}`, i)));
   $('display').value = current;
@@ -724,6 +848,7 @@ const sharing = {
     $('members-count').textContent = watching || '';
     $('guests').replaceChildren(...rows);
     $('no-guests').hidden = rows.length > 0;
+    $('control-note').hidden = !rows.length || !s?.control;
     $('no-guests-text').textContent = s?.on ? 'Nobody has joined yet. Send someone the invite link.' : 'Nobody else can watch now.';
   },
   show(s) {
@@ -743,7 +868,7 @@ const sharing = {
     const watching = s.guests.filter((g) => g.watching).length;
     $('share-badge').textContent = `${s.yours ? 'You are sharing' : 'Shared with guests'}: ${watching} watching`;
     $('share-title').textContent = s.yours ? 'You are sharing' : 'Shared with guests';
-    $('share-by').textContent = s.yours ? 'Guests can watch but not control. Sharing stops when you close this page.' : 'Another of your browsers started sharing. It stops when that one leaves.';
+    $('share-by').textContent = s.yours ? `${s.control ? 'Guests only watch, unless you give them control under Members.' : 'Guests can watch but not control.'} Sharing stops when you close this page.` : 'Another of your browsers started sharing. It stops when that one leaves.';
     const rows = s.guests.map((g) => {
       if (!this.numbers.has(g.fingerprint)) this.numbers.set(g.fingerprint, Math.max(0, ...this.numbers.values()) + 1);
       const n = this.numbers.get(g.fingerprint), name = `Guest ${n}`, tile = el('span', 'tile round', String(n));
@@ -753,9 +878,24 @@ const sharing = {
       kick.onclick = () => { kick.disabled = true; send('kick', { guest: g.fingerprint }); };
       const print = el('small', 'print', g.fingerprint);
       print.title = 'Fingerprint of their browser';
-      return row(tile, name, [el('small', '', `${g.watching ? 'Watching' : 'Not connected'}, joined ${when(g.added * 1000)}`), print], kick);
+      const li = row(tile, name, [el('small', '', `${!g.watching ? 'Not connected' : g.control ? 'Watching and controlling' : 'Watching'}, joined ${when(g.added * 1000)}`), print], kick);
+      if (s.control) {
+        const on = el('input', 'switch');
+        on.type = 'checkbox';
+        on.id = `control-${n}`;
+        on.setAttribute('role', 'switch');
+        on.setAttribute('aria-label', `${name}: mouse and keyboard`);
+        on.checked = g.control;
+        // Shows what the machine says, which it does in a moment.
+        on.onchange = () => { on.disabled = true; send('control', { guest: g.fingerprint, on: on.checked }); };
+        li.append(el('label', 'give', el('span', '', 'Mouse and keyboard'), on));
+      }
+      return li;
     });
+    const at = document.activeElement?.id;
     this.draw(rows);
+    // The list is made anew.
+    if (at?.startsWith('control-')) $(at)?.focus();
   },
   invite({ secret, secs }) {
     if (!view || !this.state?.on) return;
@@ -959,7 +1099,7 @@ const mic = {
     else if (d.on && !d.yours && this.used) { this.stop(); notice('Another of your browsers uses its microphone now.'); }
   },
   show() {
-    $('mic').textContent = this.on ? 'Turn microphone off' : 'Microphone';
+    label('mic', this.on ? 'Microphone on' : 'Microphone');
     $('mic').setAttribute('aria-pressed', this.on);
     $('mic-badge').hidden = !this.on;
   },
@@ -994,7 +1134,9 @@ const recording = {
       s.disabled = this.on || (k !== 'size' && !this.settings.size);
     }
     $('rec-hint').hidden = this.settings.size > 0;
-    $('record').textContent = $('rec-start').textContent = this.on ? 'Stop recording' : 'Record';
+    $('rec-start').textContent = this.on ? 'Stop recording' : 'Record';
+    label('record', $('rec-start').textContent);
+    $('record').setAttribute('aria-pressed', this.on);
     $('rec-start').classList.toggle('primary', !this.on);
   },
   memory: new Map(),  // name -> Blob, where the browser has no storage for them
@@ -1060,8 +1202,7 @@ const recording = {
       del.classList.add('danger');
       return row(tile, name.replace(/\.mp4$/, ''), [el('small', '', `${size(file.size)}, MP4`)], act('down', `Save ${name}`, () => save(file, name)), del);
     }));
-    $('saved').hidden = !all.length;
-    $('no-recs').hidden = all.length > 0;
+    $('no-saved').hidden = $('no-recs').hidden = all.length > 0;
   },
 };
 $('record').onclick = $('rec-start').onclick = () => { if (recording.on) send('record', { on: false }); else recording.start(); };

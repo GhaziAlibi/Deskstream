@@ -20,6 +20,8 @@ const PUBLIC = `https://127.0.0.1:${PROXY}`, DIRECT = `https://127.0.0.1:${PORT}
 const USER = 'me', PASSWORD = 'correct horse', VISITOR = '203.0.113.9';
 // The proxy has an address of its own, so that a computer on 127.0.0.1 can get in only over QUIC.
 const FROM = '127.0.0.2';
+/** Whom the proxy names as the visitor. */
+let visitor = VISITOR;
 const relayToml = join(dir, 'server.toml'), clientToml = join(dir, 'desk/client.toml'), home = join(dir, 'home');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const kids = [];
@@ -50,12 +52,12 @@ const to = { host: '127.0.0.1', port: PORT, localAddress: FROM, rejectUnauthoriz
 function startProxy() {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2', '-subj', '/CN=127.0.0.1', '-keyout', join(dir, 'p.key'), '-out', join(dir, 'p.pem')], { stdio: 'ignore' });
   const s = createServer({ key: readFileSync(join(dir, 'p.key')), cert: readFileSync(join(dir, 'p.pem')) }, (q, a) => {
-    q.pipe(request({ ...to, method: q.method, path: q.url, headers: { ...q.headers, 'x-forwarded-for': VISITOR }, agent: false }, (r) => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }).on('error', () => a.destroy()));
+    q.pipe(request({ ...to, method: q.method, path: q.url, headers: { ...q.headers, 'x-forwarded-for': visitor }, agent: false }, (r) => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }).on('error', () => a.destroy()));
   });
   s.on('upgrade', (q, near) => {
     sockets.add(near);
     const far = tls(to, () => {
-      far.write(`GET ${q.url} HTTP/1.1\r\n${Object.entries(q.headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}X-Forwarded-For: ${VISITOR}\r\n\r\n`);
+      far.write(`GET ${q.url} HTTP/1.1\r\n${Object.entries(q.headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}X-Forwarded-For: ${visitor}\r\n\r\n`);
       near.pipe(far).pipe(near);
     });
     for (const x of [near, far]) x.on('error', () => { near.destroy(); far.destroy(); });
@@ -128,32 +130,36 @@ try {
 
   browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
   const me = await browser.newContext({ ignoreHTTPSErrors: true }), p = await me.newPage();
-  const ips = () => p.evaluate(() => [...document.querySelectorAll('.allow[data-list=stream] li span')].map((e) => e.textContent));
+  /** The addresses on one list, as the page shows them. */
+  const shown = (page, list) => page.evaluate((l) => [...document.querySelectorAll('#ips li')].filter((li) => li.querySelector(`input[data-list=${l}]`).checked).map((li) => li.querySelector('.who span').textContent), list);
+  const ips = () => shown(p, 'stream');
+  const turn = (page, ip, list) => page.locator('#ips li', { hasText: ip }).locator(`input[data-list=${list}]`);
   const listed = (want) => until(`the list ${want}`, async () => JSON.stringify(await ips()) === JSON.stringify(want), 5000).catch(async (e) => { throw new Error(`${e.message}; it is ${await ips()}`); });
   await p.goto(PUBLIC);
   await p.waitForSelector('#login:not([hidden])');
   await check('the list shows only after the login', async () => {
-    assert(!await p.isVisible('#allowed'));
+    assert(!await p.isVisible('#nav-access') && !await p.isVisible('#access'));
     await p.fill('#user', USER); await p.fill('#password', PASSWORD); await p.click('#login-send');
-    await p.waitForSelector('#allowed:not([hidden])');
+    await p.click('#nav-access');
+    await p.waitForSelector('#ips li');
     await listed([]);
-    assert(!await p.isVisible('.allow[data-list=watch]'), 'no browser connects there without direct video');
+    assert(!await turn(p, VISITOR, 'watch').isVisible(), 'no browser connects there without direct video');
   });
   await check('one click allows the address the page is open from', async () => {
-    assert.equal(await until('the button', () => p.textContent('.allow[data-list=stream] .mine')), `Allow this network, ${VISITOR}`);
-    await p.click('.allow[data-list=stream] .mine');
+    assert.match(await p.locator('#ips li').first().innerText(), new RegExp(`${VISITOR.replaceAll('.', '\\.')}\\s+The network you are on now`));
+    await turn(p, VISITOR, 'stream').click();
     await listed([VISITOR]);
-    assert(!await p.isVisible('.allow[data-list=stream] .mine'), 'no need to offer it again');
+    assert.deepEqual(JSON.parse((await p.evaluate(() => fetch('allowed').then((r) => r.text())))).stream.ips, [VISITOR]);
   });
   await check('something that is not an address is refused, and says why', async () => {
-    await p.fill('.allow[data-list=stream] input', 'my house'); await p.press('.allow[data-list=stream] input', 'Enter');
-    await until('the reason', async () => (await p.textContent('.allow[data-list=stream] .error')).includes('neither an IP address'));
+    await p.fill('#ip', 'my house'); await p.press('#ip', 'Enter');
+    await until('the reason', async () => (await p.textContent('#ip-error')).includes('neither an IP address'));
     await listed([VISITOR]);
   });
   await check('an address typed in lets its computer in at once, over QUIC, and no other', async () => {
-    await p.fill('.allow[data-list=stream] input', '127.0.0.1'); await p.press('.allow[data-list=stream] input', 'Enter');
+    await p.fill('#ip', '127.0.0.1'); await p.press('#ip', 'Enter');
     await listed([VISITOR, '127.0.0.1']);
-    assert.equal(await p.textContent('.allow[data-list=stream] .error'), '');
+    assert.equal(await p.textContent('#ip-error'), '');
     assert.deepEqual([await answers('127.0.0.1'), await answers('127.0.0.3')], [true, false]);
     await until('desk online', () => relay.log.includes('desk: online'), 40000);
   });
@@ -164,7 +170,7 @@ try {
     await until('desk online again', () => relay.log.includes('desk: online'), 40000);
   });
   await check('removing an address asks first, then cuts its computer off', async () => {
-    const button = p.locator('.allow[data-list=stream] li', { hasText: '127.0.0.1' }).locator('button');
+    const button = p.locator('#ips li', { hasText: '127.0.0.1' }).locator('button');
     await button.click();
     assert.equal(await button.textContent(), 'Remove?');
     assert.equal((await ips()).length, 2);
@@ -201,12 +207,25 @@ try {
   const change = (list, what, ip = '127.0.0.1') => v.evaluate((d) => fetch('allowed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) }).then((r) => r.status), { list, [what]: ip });
   const now = (page = v) => page.textContent('#stats').then((t) => t.match(/over (QUIC|TCP)/)?.[1]);
   await v.goto(PUBLIC);
-  await check('there is a field for who streams and one for who watches, each with its own list', async () => {
-    await v.waitForSelector('.allow[data-list=watch]:not([hidden])');
-    const rows = () => v.evaluate(() => [...document.querySelectorAll('.allow')].map((b) => [...b.querySelectorAll('li span')].map((e) => e.textContent).join()));
-    await v.fill('.allow[data-list=watch] input.field', '198.51.100.7'); await v.press('.allow[data-list=watch] input.field', 'Enter');
-    await until('it in the second list only', async () => { const [s, w] = await rows(); return !s.includes('198.51.100.7') && w.includes('198.51.100.7'); }, 5000);
-    if (process.env.SHOT) await v.locator('#allowed').screenshot({ path: process.env.SHOT.replace('.png', '-two.png') });
+  await check('each address has a switch for streaming and one for watching, each with its own list', async () => {
+    await v.click('#nav-access');
+    await v.waitForSelector('#ips li');
+    const lists = (ip) => v.evaluate(() => fetch('allowed').then((r) => r.json())).then((d) => [d.stream, d.watch].map((l) => l.ips.includes(ip)));
+    const is = (want) => until(`switches ${want}`, async () => JSON.stringify(await lists('198.51.100.7')) === JSON.stringify(want), 5000);
+    await v.click('#ip-form input[data-list=stream]');
+    await v.fill('#ip', '198.51.100.7'); await v.press('#ip', 'Enter');
+    await is([false, true]);
+    await turn(v, '198.51.100.7', 'stream').click();
+    await is([true, true]);
+    if (process.env.SHOT) await v.locator('#sec-access').screenshot({ path: process.env.SHOT.replace('.png', '-two.png') });
+    // Without any right it stays in view, to give them back.
+    await turn(v, '198.51.100.7', 'stream').click();
+    await is([false, true]);
+    await turn(v, '198.51.100.7', 'watch').click();
+    await is([false, false]);
+    await until('it says so', async () => (await v.locator('#ips li', { hasText: '198.51.100.7' }).innerText()).includes('No longer allowed'), 5000);
+    await turn(v, '198.51.100.7', 'watch').click();
+    await is([false, true]);
     assert.equal(await change('watch', 'remove', '198.51.100.7'), 204);
   });
   await check('an address that may only stream: its computer gets in, its browser goes through the proxy', async () => {
@@ -235,7 +254,8 @@ try {
   await check('direct video: the switch on the page turns it off and on again', async () => {
     const flip = async (want) => {
       await v.goto('about:blank'); await v.goto(PUBLIC);
-      await v.waitForSelector('#direct:not([hidden])');
+      await v.click('#nav-browser');
+      await v.waitForSelector('#direct');
       assert.equal(await v.isChecked('#direct-on'), !want);
       await v.click('#direct');
       assert.equal(await v.isChecked('#direct-on'), want);
@@ -262,6 +282,44 @@ try {
     await v.goto(`${PUBLIC}/#view=desk`);
     await v.waitForSelector('#login:not([hidden])', { timeout: 15000 });
     await v.unroute('**/config.json');
+  });
+  await check('a guest watches directly from an address on no list, for as long as they are a guest', async () => {
+    assert.equal(await change('watch', 'remove'), 204);
+    const told = async (from) => JSON.parse((await ask('GET', '/config.json', null, { 'X-Forwarded-For': from })).text).direct;
+    const invite = async (old = '') => { const l = await until('invite', async () => { const x = await v.inputValue('#link'); return x !== old && x; }); return l; };
+    const guest = async (link, from) => {
+      visitor = from;
+      const c = await browser.newContext({ ignoreHTTPSErrors: true }), g = await c.newPage();
+      await g.goto(link);
+      await g.waitForSelector('#viewer:not([hidden])', { timeout: 20000 });
+      await g.click('#info');
+      const by = await until('the statistics', async () => (await g.textContent('#stats')).match(/([1-9][\d.]*) Mbps over (QUIC|TCP)/)?.[2]);
+      return [c, g, by];
+    };
+    assert.equal(await via(), 'TCP', 'the owner is on no list now');
+    await v.click('#tab-share'); await v.click('#share');
+    const one = await invite();
+    assert.equal(await told('127.0.0.1'), null, 'a link alone tells nothing');
+    const [c, g, by] = await guest(one, '127.0.0.1');
+    assert.equal(by, 'QUIC');
+    assert((await told('127.0.0.1')).origin.endsWith(`:${PORT}`) && await told('203.0.113.50') === null);
+    await g.reload();
+    await g.waitForSelector('#viewer:not([hidden])', { timeout: 20000 });
+    await until('QUIC again', async () => (await g.isHidden('#stats') && await g.click('#info'), await now(g)) === 'QUIC');
+    // Another address than the one the picture would go to: through the proxy, without a word.
+    await v.click('#invite-new');
+    const [c2, g2, by2] = await guest(await invite(one), VISITOR);
+    assert.equal(by2, 'TCP');
+    assert(await g2.isHidden('#notice'));
+    visitor = VISITOR;
+    await v.click('#tab-members');
+    await v.locator('#guests li').first().locator('button').click();
+    await v.locator('#guests li').nth(1).waitFor({ state: 'detached' });
+    await v.click('#tab-share'); await v.click('#share-stop');
+    for (const x of [g, g2]) await until('sent away', () => x.evaluate(() => /ended your access|stopped sharing/.test(document.getElementById('status').innerText)));
+    assert.equal(await told('127.0.0.1'), null, 'not a guest any more');
+    await c.close(); await c2.close();
+    assert.equal(await change('watch', 'add'), 204);
   });
   await check('taken off the list of those who watch, a browser changes to the proxy at once, and the computer stays', async () => {
     await v.goto('about:blank');

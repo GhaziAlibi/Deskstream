@@ -229,6 +229,49 @@ try {
       assert(s.fps > 100, line(s));
       return `${line(s)}; pointer at ${two}, then ${one}`;
     });
+    await check('a guest gets mouse and keyboard from the owner, and loses them again', async () => {
+      const owner = await fresh('#view=desk');
+      await watch(owner, 1);
+      const [c, g] = await person(await shareOn(owner));
+      await watch(g, 1);
+      const box = await g.locator('#screen').boundingBox();
+      const act = async () => { await g.mouse.move(box.x + 300, box.y + 300); await g.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await g.keyboard.press('KeyB'); };
+      let from = calls().length;
+      const got = () => calls().slice(from);
+      // Also what the page would not send.
+      const force = () => g.evaluate(() => { for (const [b, fast] of [[[5, 0, 46, 1]], [[1, 128, 0, 128, 0], true]]) window.__worker.postMessage({ t: 'input', b: Uint8Array.from(b), fast }); });
+      await act(); await force(); await sleep(700);
+      assert(!/key|abs/.test(got()), got());
+      assert(await g.locator('#watch-only').evaluate((e) => !e.hidden) && await g.locator('#lock').evaluate((e) => e.hidden));
+
+      await openTab(owner, 'members');
+      const on = owner.locator('#guests input[role=switch]');
+      assert(!await on.isChecked());
+      await on.click();
+      await until('told', () => g.evaluate(() => document.getElementById('watch-only').hidden), 3000);
+      await act();
+      await until('their input', () => /key 48 1\nkey 48 0/.test(got()) && /abs 6(39|40)/.test(got()), 3000).catch(() => { throw new Error(got()); });
+      if (process.env.SHOT) await owner.screenshot({ path: process.env.SHOT.replace('.png', '-control.png') });
+      // Nothing else comes with it.
+      await g.evaluate(() => { for (const m of [{ t: 'clip', text: 'x' }, { t: 'share', on: false }, { t: 'invite' }]) window.__worker.postMessage(m); });
+      for (const what of ['clipboard', 'share', 'invite']) await until(`refused ${what}`, () => share.log.includes(`refused ${what} from guest`), 3000);
+      await g.reload();
+      await watch(g, 1);
+      await until('kept', () => g.evaluate(() => document.getElementById('watch-only').hidden), 3000);
+
+      // Taken back in the middle: what was held is let go, and nothing follows.
+      await g.keyboard.down('ShiftLeft');
+      await until('held', () => /key 42 1/.test(got()), 3000);
+      await until('on', () => on.isChecked(), 3000);
+      await on.click();
+      await until('let go', () => /key 42 0/.test(got()), 3000);
+      await until('told', () => g.evaluate(() => !document.getElementById('watch-only').hidden), 3000);
+      from = calls().length;
+      await act(); await force(); await sleep(700);
+      assert(!/key|abs/.test(got()), got());
+      await c.close();
+      await owner.close();
+    });
     await check('sound', async () => {
       const q = await fresh('#view=desk');
       await watch(q, 1);
@@ -362,7 +405,8 @@ try {
       return out.join(' and ') + ' fps';
     });
     await check('stopping from the desktop stays stopped', async () => {
-      execFileSync('pkill', ['-USR1', '-f', 'portal/backend[.]py']);
+      // Only the one of this desktop, as others may run beside it.
+      execFileSync('pkill', ['-USR1', '-f', `portal/backend[.]py .*${process.env.PORTAL}`]);
       await until('exit', () => share.exitCode === 0, 5000).catch(() => { throw new Error(share.log); });
       assert.match(share.log, /stopped from the desktop/);
     });
@@ -974,11 +1018,13 @@ try {
   });
   await check('connection test and quality menus in the browser', async () => {
     const p = await fresh('');
+    await p.click('#nav-browser');
     await p.click('#test-run');
     await until('result', () => p.evaluate(() => !document.getElementById('test-use').hidden), 40000);
     const text = await p.locator('#test-result').innerText();
     if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT.replace('.png', '-test.png') });
     assert.match(text, /Download: \d+ Mbps/);
+    await p.click('#nav-machines');
     await p.click('.machine');
     await watch(p, 1);
     await p.mouse.move(640, 5);
@@ -1131,6 +1177,7 @@ try {
     const h = await fresh('');
     await until('the third', async () => await h.locator('#saved li').count() === 3);
     const cut = h.waitForEvent('download');
+    await h.click('#nav-recordings');
     await h.locator('#saved [aria-label^="Save"]').first().click();
     const rest = inspect(await (await cut).path(), true);
     assert(rest.times.at(-1) > 1.5, `${rest.times.at(-1)} s`);

@@ -164,7 +164,7 @@ This also works with any other HTTP proxy that carries WebSockets. HTTP proxies 
 
 For less delay, a computer can go past Cloudflare over QUIC instead: let it reach UDP port 8443, through a VPN such as Tailscale or by opening it in the firewall, and use `deskstream join ADDRESS`. Links still have the public name.
 
-If that port is open to the internet, add `only_allowed_ips = true` to `server.toml`, above `[login]`, which it needs. The page then has a list, **Who streams** under **Allowed IPs**, for whoever has logged in. Computers can connect directly only from those addresses, at first from none. All others get no answer on the UDP port, so nobody can find the server behind Cloudflare by trying addresses. It does not stop a flood of traffic. When your own address changes, open the page from that network and allow the new one.
+If that port is open to the internet, add `only_allowed_ips = true` to `server.toml`, above `[login]`, which it needs. The page then has a section **Access**, for whoever has logged in, with a **Stream** switch for each address. Computers can connect directly only from those addresses, at first from none. All others get no answer on the UDP port, so nobody can find the server behind Cloudflare by trying addresses. It does not stop a flood of traffic. When your own address changes, open the page from that network and allow the new one.
 
 To let the picture skip the proxy too, add the address of the server, with that port:
 
@@ -172,7 +172,7 @@ To let the picture skip the proxy too, add the address of the server, with that 
 direct_video = "203.0.113.5:8443"
 ```
 
-Browsers that have logged in then get picture, sound and input over QUIC straight from the server, if their address is on a second list, **Who watches and controls**. An address on only one of the lists can do only that. Whoever is taken off is cut off at once, and a browser goes on through the proxy. Everybody else, guests with a link included, goes through the proxy as before. The page has a switch for it, **Direct video**, which each browser remembers; **Statistics** shows which way is in use: QUIC or TCP. The page may be opened over IPv6 while this address is IPv4: then allow the IPv4 address of your network by hand. Only those who have logged in are told the server's address.
+Browsers that have logged in then get picture, sound and input over QUIC straight from the server, if **Watch and control**, a second switch, is on for their address. An address with only one of the two can do only that. Whoever loses it is cut off at once, and a browser goes on through the proxy. Guests with a link need not be on a list: once the proxy has let them through and the link is good, the server answers their address too, until a minute after they leave, or until you kick them or stop sharing. A guest who opened the page over IPv6 while the server's address is IPv4 goes through the proxy. Everybody else does as before. The page has a switch for it, **Direct video** under **This browser**, which each browser remembers; **Statistics** shows which way is in use: QUIC or TCP. The page may be opened over IPv6 while this address is IPv4: then allow the IPv4 address of your network by hand. Only those who have logged in, and guests, are told the server's address.
 
 In Docker, `deploy/compose.cloudflare.yaml` replaces steps 1 and 2 on the server. It takes the token of a tunnel made in Cloudflare's dashboard. There, send the domain to `https://relay:8443`, and turn on "No TLS Verify" and "Protect with Access". Above it, add the same domain with the path `computer`, without "Protect with Access".
 
@@ -302,7 +302,7 @@ The machine has a different key for each server, so that none can log in to anot
 
 `deskstream tune` measures upload, download and round trip to the relay, then how fast the encoder is at 720p to 2160p. It suggests the largest picture that keeps the frame rate, and what stands in the way of a larger one. `--apply` saves the result and leaves the rest of the file alone. Add `--pause` to stop sharing meanwhile, as both use the same link and encoder. It cannot see past the relay's `max_mbps_per_session`, so raise that first on a fast line.
 
-On the device you watch from, "Test this connection" on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
+On the device you watch from, "Test this connection" under **This browser** on the relay's page does the same for its download, and shows what the browser says it can decode and how fast the screen refreshes. "Use these settings" saves the result for that browser. The resolution and bitrate menus there and in the viewer change it at any time. A viewer can only lower what the machine's config allows, and with several paired viewers the lowest choice applies to all.
 
 ### Several displays
 
@@ -316,7 +316,7 @@ Downloads start slowly and give way to the video. Transfers end when you leave t
 
 ### Recording
 
-**Record** in the viewer saves picture and sound as MP4. Size, frame rate and quality are set under **Recordings** in the sidebar, for each browser: 720p, 60 fps and high quality unless you change them. The browser encodes the recording itself, which takes some processor time on the device you watch from. When you stop, the file goes to your downloads. A copy stays in the browser, listed under **Recordings** in the sidebar and on the first page, until you delete it. If the browser is closed in the middle, what was recorded so far is in that list too, except for about the last second.
+**Record** in the viewer saves picture and sound as MP4. Size, frame rate and quality are set under **Recordings** in the sidebar, for each browser: 720p, 60 fps and high quality unless you change them. The browser encodes the recording itself, which takes some processor time on the device you watch from. When you stop, the file goes to your downloads. A copy stays in the browser, listed under **Recordings** in the sidebar and on the relay's page, until you delete it. If the browser is closed in the middle, what was recorded so far is in that list too, except for about the last second.
 
 The size **As received** saves the stream without encoding it again. A change of size or codec then starts a new file, for example when you switch displays or a slow network lowers the resolution. The machine also sends a full picture once a minute, so that players can jump, and small text blurs for a moment each time. Browsers that cannot encode H.264 always record this way.
 
@@ -334,7 +334,7 @@ On Windows, apps only see microphones that a driver provides. Install a virtual 
 
 ### Letting guests watch
 
-In the sidebar, **Share** lets other people watch and gives you a link for one guest, which works once and for 5 minutes. Guests get picture and sound, and no control. **Members** lists them, with a Kick button for each. Sharing ends, and every guest with it, when you click **Stop sharing**, close the page or lose the connection.
+In the sidebar, **Share** lets other people watch and gives you a link for one guest, which works once and for 5 minutes. Guests get picture and sound. **Members** lists them, with a Kick button for each, and a switch that gives one **mouse and keyboard** (if `allow_input` is on). With those, a guest can do almost anything you can do there, so give them only to people you trust. You can take them back at any moment. Clipboard, files and microphone stay yours. Sharing ends, and every guest with it, when you click **Stop sharing**, close the page or lose the connection.
 
 A guest's connection never lowers the quality for you, and a guest whose browser cannot play the current codec is refused. Each guest adds a full copy of the stream to the relay's upload. On the machine, `deskstream invite` prints one more link while sharing is on, and `deskstream kick FINGERPRINT` removes a guest.
 
