@@ -1,5 +1,5 @@
 // `join`, `share start` and `share stop`, which ask nothing: sharing runs in the background, starts at
-// login and replaces itself, and a browser that has logged in to the page opens the machine without
+// login if that is wanted and replaces itself, and a browser that has logged in to the page opens the machine without
 // pairing.
 //   node tests/start.mjs
 import { execFileSync, spawn } from 'node:child_process';
@@ -64,10 +64,11 @@ stop() { [ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null; rm -f "$pid"; }
 case "$1" in
   show-environment|daemon-reload) ;;
   is-enabled) [ -f "$on" ] ;;
-  is-active) [ -f "$pid" ] ;;
+  is-active) [ -f "$pid" ] && echo active ;;
   cat) [ -f "$unit" ] ;;
   enable) touch "$on" ;;
-  disable) rm -f "$on"; stop ;;
+  disable) rm -f "$on"; [ "$2" = --now ] && stop; true ;;
+  stop) stop ;;
   restart) stop; run=$(sed -n 's/^ExecStart=//p' "$unit"); eval "setsid $run >> ${dir}/service.log 2>&1 < /dev/null &"; echo $! > "$pid" ;;
   *) exit 1 ;;
 esac
@@ -147,8 +148,19 @@ try {
     assert(b.exitCode === 1 && status().shared, b.log);
     await online();
   });
-  await check('it starts at every login', () => {
-    assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && existsSync(join(dir, 'enabled')));
+  await check('it starts at every login only if that is wanted', () => {
+    const enabled = () => existsSync(join(dir, 'enabled'));
+    assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && !enabled());
+    client(['set', 'on_start=true']);
+    assert(enabled());
+    assert.equal(client(['share', 'stop']), 'Stopped.\n');
+    assert(enabled() && client(['share', 'stop']).includes('not being shared'), 'the next login shares again');
+    client(['set', 'enabled=false']);
+    assert(!enabled(), 'what is not allowed does not start');
+    client(['share', 'start']);
+    assert(enabled());
+    client(['set', 'on_start=false']);
+    assert(!enabled() && runs(pid()), 'it goes on for now');
   });
 
   browser = await chromium.launch({ args: ['--enable-quic'], executablePath: process.env.CHROME_BIN });

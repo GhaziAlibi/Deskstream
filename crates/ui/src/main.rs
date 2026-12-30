@@ -17,7 +17,7 @@ mod watch;
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
-use std::{fs::File, path::{Path, PathBuf}, process::{Command, Stdio}};
+use std::{fs::File, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
 
 const USAGE: &str = "\
 deskstream-ui           open the window
@@ -27,6 +27,8 @@ Both take [--config FILE].";
 
 /// Another copy asks the one with the window to show it.
 const SHOW: &str = "window.show";
+/// The icon asks it to end, as everything does.
+const QUIT: &str = "window.quit";
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,7 +46,10 @@ fn main() -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => window(path, notice),
         ["tray"] => match only(&path, "tray.lock")? {
-            Some(_held) => tray::run(path),
+            Some(_held) => {
+                tray::share_on_start(&path);
+                tray::run(path)
+            }
             None => Ok(()),
         },
         ["help" | "--help" | "-h"] => {
@@ -77,6 +82,7 @@ fn window(path: PathBuf, notice: Option<String>) -> Result<()> {
         return client::config::write_private(&show, notice.unwrap_or_default().as_bytes());
     };
     let _ = std::fs::remove_file(show);
+    let _ = std::fs::remove_file(path.with_file_name(QUIT));
     if let Err(e) = start_tray(&path) {
         eprintln!("no icon: {e:#}");
     }
@@ -96,6 +102,21 @@ fn window(path: PathBuf, notice: Option<String>) -> Result<()> {
         Ok(Box::new(app::App::new(path, notice, &cc.egui_ctx)))
     }))
     .map_err(|e| anyhow::anyhow!("cannot open a window: {e}"))
+}
+
+/// Ends the window, if there is one, and waits until it has.
+fn close_window(path: &Path) -> Result<()> {
+    let quit = path.with_file_name(QUIT);
+    let until = Instant::now() + Duration::from_secs(5);
+    while only(path, "window.lock")?.is_none() {
+        if Instant::now() > until {
+            bail!("the window does not close");
+        }
+        client::config::write_private(&quit, b"")?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(quit);
+    Ok(())
 }
 
 /// Ends at once if there is one already.

@@ -41,7 +41,7 @@ pub struct State {
     /// Whether an owner shares with guests now.
     pub guests: bool,
     pub login_screen: bool,
-    /// Windows: whether sharing starts when somebody logs in. Elsewhere that goes with starting it.
+    /// Windows: whether sharing starts when somebody logs in. Elsewhere `on_start` says that.
     pub at_login: Option<bool>,
 }
 

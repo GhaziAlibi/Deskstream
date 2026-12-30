@@ -1,6 +1,6 @@
 //! The window: what it knows, and what goes on around the pages.
 
-use crate::{SHOW, command::{Question, Running}, glyph::{self, Glyph}, jobs::{self, Done, Job, News, Pairing}, list::List, pages, theme::{self, colors, strong}, watch::Watch};
+use crate::{QUIT, SHOW, command::{self, Question, Running}, glyph::{self, Glyph}, jobs::{self, Done, Job, News, Pairing}, list::List, pages, theme::{self, colors, strong}, watch::Watch};
 use client::{config::Share, join, say::Offer, status::{Paired, State}, watching::Watcher};
 use eframe::egui::{self, Align, Align2, CentralPanel, Color32, Context, Frame, Key, Label, Layout, Margin, Modifiers, Panel, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
 use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
@@ -8,18 +8,16 @@ use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, mpsc}, time::
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Sharing,
-    Browsers,
     Servers,
     Settings,
     More,
 }
 
-const PAGES: [(Page, &str, Glyph, Key); 5] = [
+const PAGES: [(Page, &str, Glyph, Key); 4] = [
     (Page::Sharing, "Sharing", Glyph::Screen, Key::Num1),
-    (Page::Browsers, "Browsers", Glyph::Browser, Key::Num2),
-    (Page::Servers, "Servers", Glyph::Server, Key::Num3),
-    (Page::Settings, "Settings", Glyph::Sliders, Key::Num4),
-    (Page::More, "More", Glyph::Tools, Key::Num5),
+    (Page::Servers, "Servers", Glyph::Server, Key::Num2),
+    (Page::Settings, "Settings", Glyph::Sliders, Key::Num3),
+    (Page::More, "More", Glyph::Tools, Key::Num4),
 ];
 
 pub struct Notice {
@@ -81,8 +79,6 @@ pub struct Typed {
     /// From `deskstream-server enroll`, with the key of the server.
     pub enroll: String,
     pub key: String,
-    /// Another machine to open.
-    pub machine: String,
     pub user: String,
     pub password: String,
     pub password_again: String,
@@ -101,10 +97,8 @@ pub struct App {
     pub log: Option<String>,
     /// The login for a server, to put in its config.
     pub login: Option<String>,
-    /// The server to pair a browser with, of several.
+    /// The server that the last code was for. `None`: all of them.
     pub pair_at: Option<String>,
-    /// The server that another machine is on.
-    pub view_at: Option<String>,
     /// How long to measure each format, in seconds.
     pub seconds: u32,
     pub ask: Option<(join::Ask, mpsc::Sender<String>)>,
@@ -122,7 +116,7 @@ pub struct App {
     show: Arc<Mutex<Option<String>>>,
 }
 
-/// How often to see whether another copy wants this window shown.
+/// How often to see whether another copy wants this window shown, or gone.
 const EVERY: Duration = Duration::from_millis(700);
 
 impl App {
@@ -137,9 +131,14 @@ impl App {
         let watch = Watch::new(path.clone(), move || c.request_repaint());
         let state = watch.now();
         let show = Arc::new(Mutex::new(None));
-        let (asked, w, c) = (path.with_file_name(SHOW), Arc::downgrade(&show), ctx.clone());
+        let (asked, quit, w, c) = (path.with_file_name(SHOW), path.with_file_name(QUIT), Arc::downgrade(&show), ctx.clone());
         std::thread::spawn(move || {
             while let Some(w) = w.upgrade() {
+                if quit.exists() {
+                    // From here, as a window that is hidden may not get to draw, and so to close.
+                    command::end_all();
+                    std::process::exit(0);
+                }
                 if let Ok(text) = std::fs::read_to_string(&asked) {
                     let _ = std::fs::remove_file(&asked);
                     *w.lock().unwrap() = Some(text);
@@ -161,7 +160,6 @@ impl App {
             log: None,
             login: None,
             pair_at: None,
-            view_at: None,
             seconds: 10,
             ask: None,
             running: None,
@@ -200,6 +198,12 @@ impl App {
         self.notice = None;
         self.work.push_back(Work { job: job.clone(), words, since: Instant::now(), done: None });
         let _ = self.jobs.send(job);
+    }
+
+    /// Makes a code for one more browser.
+    pub fn pair(&mut self, at: Option<String>) {
+        self.pair_at = at.clone();
+        self.job(Job::Offer(at), "Making a code");
     }
 
     /// Whether such a job goes on. Only what it is about has to wait for it, not the whole window.
@@ -320,9 +324,8 @@ impl App {
                     text += " To watch, open that page on another device and log in.";
                 } else if j.new {
                     // No browser knows this server yet.
-                    self.page = Page::Browsers;
-                    self.pair_at = None;
-                    self.job(Job::Offer(None), "Making a code");
+                    self.page = Page::Servers;
+                    self.pair(None);
                 }
                 if j.own {
                     text += " The browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.";
@@ -348,7 +351,7 @@ impl App {
     /// Closes the dialog, and forgets what was typed there.
     pub fn close(&mut self) {
         (self.dialog, self.log, self.login) = (None, None, None);
-        self.typed = Typed { machine: std::mem::take(&mut self.typed.machine), code: std::mem::take(&mut self.typed.code), answer: std::mem::take(&mut self.typed.answer), ..Typed::default() };
+        self.typed = Typed { code: std::mem::take(&mut self.typed.code), answer: std::mem::take(&mut self.typed.answer), ..Typed::default() };
         if self.notice.as_ref().is_some_and(|n| n.bad) {
             self.notice = None;
         }
@@ -397,7 +400,6 @@ impl App {
         }
         match self.page {
             Page::Sharing => pages::sharing::draw(self, ui),
-            Page::Browsers => pages::browsers::draw(self, ui),
             Page::Servers => pages::servers::draw(self, ui),
             Page::Settings => pages::settings::draw(self, ui),
             Page::More => pages::more::draw(self, ui),
@@ -459,7 +461,6 @@ impl App {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if self.running.is_none() && self.state.joined {
                 match self.page {
-                    Page::Browsers => pages::browsers::action(self, ui),
                     Page::Servers => pages::servers::action(self, ui),
                     _ => {}
                 }
@@ -517,12 +518,12 @@ impl App {
             return self.code(&ctx);
         }
         if self.offered.is_some() {
-            return pages::browsers::offered(self, &ctx);
+            return pages::servers::offered(self, &ctx);
         }
         match &self.dialog {
             None => {}
             Some(Dialog::Sure(_)) => self.are_you_sure(&ctx),
-            Some(Dialog::Pin) => pages::browsers::pin(self, &ctx),
+            Some(Dialog::Pin) => pages::settings::set_pin(self, &ctx),
             Some(Dialog::Join) => pages::servers::join(self, &ctx),
             Some(Dialog::Login) => pages::more::make_login(self, &ctx),
             Some(Dialog::LoginScreen) => pages::more::login_screen(self, &ctx),

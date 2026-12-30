@@ -7,8 +7,31 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
+
+/// A command that goes on for longer. `None`: not started yet, or over.
+pub type Going = Arc<Mutex<Option<Child>>>;
+
+static GOING: Mutex<Vec<Weak<Mutex<Option<Child>>>>> = Mutex::new(vec![]);
+
+/// Has `end_all` end this one too.
+pub fn going(child: Option<Child>) -> Going {
+    let c = Arc::new(Mutex::new(child));
+    let mut all = GOING.lock().unwrap();
+    all.retain(|c| c.strong_count() > 0);
+    all.push(Arc::downgrade(&c));
+    c
+}
+
+/// Before this program ends at once, as they would outlive it.
+pub fn end_all() {
+    for c in GOING.lock().unwrap().iter().filter_map(Weak::upgrade) {
+        if let Some(c) = &mut *c.lock().unwrap() {
+            let _ = c.kill();
+        }
+    }
+}
 
 #[derive(Default)]
 struct Output {
@@ -23,7 +46,7 @@ struct Output {
 pub struct Running {
     pub title: &'static str,
     out: Arc<Mutex<Output>>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Going,
     stdin: Option<ChildStdin>,
 }
 
@@ -109,7 +132,7 @@ pub fn as_root(args: &[&str]) -> Result<Command> {
 /// `resume`: the command pauses sharing, which has to go on also when it is cancelled.
 pub fn run(title: &'static str, mut command: Command, resume: Option<PathBuf>, changed: impl Fn() + Send + 'static) -> Running {
     let out = Arc::new(Mutex::new(Output::default()));
-    let child = Arc::new(Mutex::new(None));
+    let child = going(None);
     let (stdin, mut theirs) = match std::io::pipe() {
         Ok((r, w)) => (Some(w), Some(r)),
         Err(_) => (None, None),

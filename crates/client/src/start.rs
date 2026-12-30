@@ -1,4 +1,4 @@
-//! `deskstream share start` and `share stop`: sharing in the background, now and after every login.
+//! `deskstream share start` and `share stop`: sharing in the background, and with `on_start` also after every login.
 //! `join` ends with the first. Nothing here asks anything.
 
 use crate::config::{self, Config, Server};
@@ -57,6 +57,7 @@ pub async fn begin(path: &Path) -> Result<Config> {
     if !cfg.share.enabled {
         bail!("sharing is off; set enabled = true under [share] in {}", path.display());
     }
+    service::at_login(path, cfg.share.starts())?;
     if !config::shared(&cfg.dir)? || out_of_date(path, &cfg) {
         stop(&cfg.dir).await?;
         cfg.servers().iter().for_each(Server::forget_state);
@@ -228,14 +229,16 @@ pub async fn asked_to_stop(_dir: &Path) {
     std::future::pending::<()>().await
 }
 
-/// Ends sharing, now and after every login. `false`: there was none.
+/// Ends sharing. It starts again by itself only where `on_start` says so. `false`: there was none.
 pub async fn halt(path: &Path) -> Result<bool> {
     if !path.exists() {
         bail!("this computer is on no server yet. Run: deskstream join SERVER");
     }
-    let cfg = config::load(path)?;
-    let service = service::stop(path)?;
-    let other = stop(&cfg.dir).await?;
+    // Without reading the config, as a mistake in it must not keep sharing going.
+    let path = std::path::absolute(path)?;
+    let again = config::load(&path).is_ok_and(|c| c.share.starts());
+    let service = service::stop(&path, again)?;
+    let other = stop(path.parent().context("bad config path")?).await?;
     Ok(service || other)
 }
 
@@ -250,6 +253,7 @@ pub async fn leave(path: &Path, url: &str) -> Result<Server> {
     let cfg = config::load(path)?;
     if cfg.servers().len() == 1 && cfg.find(url).is_some() {
         halt(path).await?;
+        service::at_login(path, false)?;
     }
     config::remove_server(path, url)
 }
@@ -260,6 +264,7 @@ pub async fn refresh(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let cfg = config::load(path)?;
+    service::at_login(path, cfg.share.starts())?;
     if !config::shared(&cfg.dir)? {
         return Ok(false);
     }
@@ -297,7 +302,7 @@ pub async fn paused(path: &Path, work: impl Future<Output = Result<()>>) -> Resu
     r
 }
 
-/// Starting at login, as a systemd user unit.
+/// In the background and at login, as a systemd user unit.
 #[cfg(target_os = "linux")]
 mod service {
     use super::*;
@@ -326,7 +331,7 @@ mod service {
         std::path::absolute(path).ok() == std::path::absolute(config::default_path()).ok() && ok(&["show-environment"])
     }
 
-    pub fn start() -> Result<()> {
+    fn install() -> Result<()> {
         if !ok(&["cat", UNIT]) {
             // Not installed by a package.
             let base = config::default_path().parent().and_then(Path::parent).context("no config folder")?.join("systemd/user");
@@ -338,8 +343,23 @@ mod service {
             std::fs::write(base.join(UNIT), unit)?;
             must(&["daemon-reload"])?;
         }
-        must(&["enable", UNIT])?;
+        Ok(())
+    }
+
+    pub fn start() -> Result<()> {
+        install()?;
         must(&["restart", UNIT])
+    }
+
+    /// Whether it starts after every login. Leaves alone what runs now.
+    pub fn at_login(path: &Path, on: bool) -> Result<()> {
+        if !possible(path) || ok(&["is-enabled", UNIT]) == on {
+            return Ok(());
+        }
+        if on {
+            install()?;
+        }
+        must(&[if on { "enable" } else { "disable" }, UNIT])
     }
 
     pub fn log() -> Result<String> {
@@ -348,13 +368,19 @@ mod service {
         Ok(String::from_utf8_lossy(&o.context("cannot run journalctl")?.stdout).into_owned())
     }
 
-    /// `false`: it was not in use.
-    pub fn stop(path: &Path) -> Result<bool> {
-        if !possible(path) || !ok(&["is-enabled", UNIT]) && !ok(&["is-active", UNIT]) {
+    /// `again`: after the next login. `false`: it was not in use.
+    pub fn stop(path: &Path, again: bool) -> Result<bool> {
+        if !possible(path) {
             return Ok(false);
         }
-        must(&["disable", "--now", UNIT])?;
-        Ok(true)
+        // Also between two tries, where it fails again and again.
+        let state = systemctl(&["is-active", UNIT])?.stdout;
+        let ran = matches!(state.trim_ascii(), b"active" | b"activating" | b"reloading" | b"deactivating");
+        if !ran && !ok(&["is-enabled", UNIT]) {
+            return Ok(false);
+        }
+        must(if again { &["stop", UNIT] } else { &["disable", "--now", UNIT] })?;
+        Ok(ran || !again)
     }
 }
 
@@ -372,7 +398,10 @@ mod service {
     pub fn log() -> Result<String> {
         Ok(String::new())
     }
-    pub fn stop(_: &Path) -> Result<bool> {
+    pub fn at_login(_: &Path, _: bool) -> Result<()> {
+        Ok(())
+    }
+    pub fn stop(_: &Path, _: bool) -> Result<bool> {
         Ok(false)
     }
 }

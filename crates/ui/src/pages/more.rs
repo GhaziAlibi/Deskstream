@@ -35,20 +35,16 @@ fn login(app: &mut App, ui: &mut Ui) {
         {
             app.fail(format!("{e:#}"));
         }
-        theme::rule(ui);
-        match app.state.at_login {
-            Some(now) => {
-                let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::AtLogin(*on)));
-                let mut on = chosen.unwrap_or(now);
-                ui.add_enabled_ui(chosen.is_none(), |ui| {
-                    if theme::switch(ui, &mut on, "Share this screen", "Works once this computer has joined a server").changed() {
-                        app.job(Job::AtLogin(on), "Saving");
-                    }
-                });
-            }
-            None => {
-                Row::new("Share this screen").more("Starts again by itself, unless you stopped it").right(0.0).show(ui, |_| {});
-            }
+        // Elsewhere that is under Settings.
+        if let Some(now) = app.state.at_login {
+            theme::rule(ui);
+            let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::AtLogin(*on)));
+            let mut on = chosen.unwrap_or(now);
+            ui.add_enabled_ui(chosen.is_none(), |ui| {
+                if theme::switch(ui, &mut on, "Share this screen", "Works once this computer has joined a server").changed() {
+                    app.job(Job::AtLogin(on), "Saving");
+                }
+            });
         }
     });
 }

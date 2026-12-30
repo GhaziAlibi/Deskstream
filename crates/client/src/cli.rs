@@ -11,7 +11,7 @@ use wire::msg::AuthResult;
 
 const USAGE: &str = "\
 deskstream join SERVER    put this computer on your server, and share its screen
-deskstream share start    share it, now and after every login
+deskstream share start    share it, until you stop it or log out
 deskstream share stop     stop that
 deskstream list           list your servers
 deskstream leave SERVER   leave one, by its number in the list or its address
@@ -26,6 +26,7 @@ More commands, all with [--config FILE]:
   set KEY=VALUE...    change some, such as fps=60 clipboard=true
   share               share in this window, until Ctrl+C
   share log           print what sharing had to say, when something is wrong
+  set on_start=true   share whenever Deskstream starts, and on Linux after every login
   share at-login on   Windows: share after every login; `off` stops that
   login-opens on [SERVER]
                       let browsers that log in to the server's page open this machine without pairing;
@@ -142,7 +143,7 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
         ["share", "log"] => text(json, start::log(&path)?),
         #[cfg(windows)]
         ["share", "at-login", on @ ("on" | "off")] => crate::at_login::set_sharing(on == "on"),
-        ["share", "at-login", ..] => bail!("use `deskstream share start` and `share stop`: on this system, sharing starts again by itself after a login, unless it was stopped"),
+        ["share", "at-login", ..] => bail!("on this system, use: deskstream set on_start=true"),
         ["status", "--follow"] => status::follow(&path),
         ["status"] if json => say(&Said::Status(Box::new(status::look(&path)))),
         ["status"] => {

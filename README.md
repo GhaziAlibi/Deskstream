@@ -29,7 +29,7 @@ That also starts sharing, in the background. Later:
 
 ```sh
 deskstream share stop
-deskstream share start      # now and, on Linux with systemd, after every login
+deskstream share start
 ```
 
 `share start` also applies an update or a change to the config. Plain `deskstream` says how things are.
@@ -72,7 +72,7 @@ Or download it from the [releases](https://github.com/GhaziAlibi/Deskstream/rele
 | Arch, CachyOS | `deskstream-linux-arch-x86_64.tar.gz` | `sudo pacman -S --needed ffmpeg pipewire opus libdrm libva sdl3 libglvnd libxkbcommon-x11 wayland` |
 | Ubuntu 24.04 | `deskstream-linux-ubuntu-24.04-x86_64.tar.gz` | `sudo apt install libavcodec60 libavfilter9 libswscale7 libpipewire-0.3-0t64 libopus0 libdrm2 libva2 libegl1 libxkbcommon0 libwayland-egl1` |
 
-The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and the window in the Start menu, and can start sharing at login. To update, stop sharing first, and quit the icon beside the clock. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
+The Windows installer needs no administrator rights. It puts `deskstream` on the PATH and the window in the Start menu, and can start sharing at login. To update, quit the icon beside the clock first, which also stops sharing. It is not signed, so Windows may warn about an unknown publisher: check the file against `SHA256SUMS`, then choose More info, Run anyway.
 
 The Linux files fit only the FFmpeg version of that system. If yours says that `libavcodec.so` is missing, compile it.
 
@@ -95,21 +95,20 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
 ```
 
-**Start sharing at login:** on Linux with systemd, `join` and `share start` set it up, and `share stop` takes it back. On Windows, choose it in the installer or in the window under **More**, or use `deploy/windows-autostart.ps1` with the `.zip`.
+**Start sharing by itself:** off, until you turn on **Share when Deskstream starts** under **Settings**, or run `deskstream set on_start=true`. This computer is then shared whenever the icon beside the clock starts and, on Linux with systemd, after every login, also after `share stop`. To share at login on Windows, choose it in the installer or in the window under **More**, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
 ## The window
 
 `deskstream-ui`, or **Deskstream** in the menu of programs, does what the `deskstream` command does, on the computer that is shared, by running that command behind each button. Close it whenever you like: sharing goes on without it.
 
-- **Sharing**: start and stop, and see who is watching.
-- **Browsers**: pair with a code or a link, at one server or all, remove browsers, set the PIN, and links for guests.
-- **Servers**: join, also with a code from `deskstream-server enroll`, leave, open another computer, and whether [logging in is enough](#login-instead-of-pairing).
-- **Settings**: everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
+- **Sharing**: start and stop, see who is watching, and links for guests.
+- **Servers**: join, also with a code from `deskstream-server enroll`, leave, and whether [logging in is enough](#login-instead-of-pairing). Where it is not, pair browsers with a code or a link, and remove them.
+- **Settings**: the [PIN](#pin), and everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
 - **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), make a [login](#login) for the server, and what sharing had to say and how long each step took when something is wrong.
 
-Ctrl+1 to Ctrl+5 open these pages, and Ctrl+W closes the window. Right-click a browser to copy its fingerprint.
+Ctrl+1 to Ctrl+4 open these pages, and Ctrl+W closes the window. Right-click a browser to copy its fingerprint.
 
-An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed; under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
+An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed. **Quit** in its menu ends everything: it closes the window and stops sharing, like `share stop`. Under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
 
 In a terminal, `deskstream status` says who is watching, and `deskstream set fps=60 clipboard=true` changes settings. For programs of your own, `--json` makes `deskstream` print a line of JSON for each thing, and `deskstream --json status --follow` prints one whenever something changes.
 
@@ -237,6 +236,7 @@ server = "https://203.0.113.5:8443"
 
 [share]
 enabled = true
+on_start = false        # share whenever Deskstream starts, and on Linux after every login
 allow_input = true      # mouse and keyboard
 clipboard = false       # text, both ways
 files = false           # send files to and get them from Downloads/Deskstream

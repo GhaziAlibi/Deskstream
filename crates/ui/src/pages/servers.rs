@@ -1,8 +1,9 @@
-//! The servers this computer is on.
+//! The servers this computer is on, and who may open it through them.
 
-use crate::{app::{App, Dialog}, glyph::Glyph, jobs::Job, theme::{self, Row}};
+use crate::{app::{App, Dialog, begin}, glyph::Glyph, jobs::Job, theme::{self, Row, colors}};
 use client::status::Place;
-use eframe::egui::{Align, Button, ComboBox, Context, Layout, Spinner, Ui, vec2};
+use eframe::egui::{Button, Context, Frame, Label, RichText, Spinner, Ui};
+use std::time::Instant;
 
 /// Beside the title.
 pub fn action(app: &mut App, ui: &mut Ui) {
@@ -24,7 +25,10 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         let leaving = app.doing(|j| *j == Job::Leave(p.url.clone()));
         ui.push_id(&p.url, |ui| ui.add_enabled_ui(!leaving, |ui| theme::group(ui, |ui| server(app, ui, &p, many))));
     }
-    view(app, ui);
+    // Where logging in is enough, pairing adds nothing.
+    if app.state.places.iter().any(|p| p.login_opens != Some(true)) {
+        paired(app, ui);
+    }
 }
 
 fn server(app: &mut App, ui: &mut Ui, p: &Place, many: bool) {
@@ -46,32 +50,29 @@ fn server(app: &mut App, ui: &mut Ui, p: &Place, many: bool) {
     // What was chosen, also before it is saved.
     let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::LoginOpens(p.url.clone(), *on)));
     let mut on = chosen.unwrap_or(p.login_opens == Some(true));
-    let r = theme::switch(ui, &mut on, "Logging in there is enough", "Browsers that log in to its page need no pairing, if the server allows that");
+    let r = theme::switch(ui, &mut on, "Logging in there is enough", "Whoever logs in to its page can open this computer, if the server allows that. Otherwise browsers have to be paired");
     if r.changed() && chosen.is_none() {
         app.job(Job::LoginOpens(p.url.clone(), on), "Saving");
     }
-}
-
-/// Watches another machine from here.
-fn view(app: &mut App, ui: &mut Ui) {
-    if app.state.places.is_empty() {
+    if on {
         return;
     }
-    theme::section(ui, "Open another computer");
-    theme::group(ui, |ui| theme::block(ui, |ui| {
-        let l = theme::small(ui, "Its name, as on the page of the server");
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-            let name = app.typed.machine.trim().to_string();
-            let ready = !name.is_empty() && !app.doing(|j| matches!(j, Job::View(..)));
-            let open = ui.add_enabled_ui(ready, |ui| ui.button("Open it").clicked()).inner;
-            which(ui, "view", &app.state.places, &mut app.view_at, None);
-            let r = theme::input(ui, &mut app.typed.machine, "", false, ui.available_width()).labelled_by(l.id);
-            if open || ready && theme::entered(ui, &r) {
-                let at = app.view_at.clone().unwrap_or_else(|| app.state.places[0].url.clone());
-                app.job(Job::View(name, at), "Opening");
-            }
-        });
-    }));
+    theme::rule(ui);
+    Row::new("Let in a browser").more("With a code or a link, which works once").right(150.0).show(ui, |ui| {
+        let idle = !app.doing(|j| matches!(j, Job::Offer(_)));
+        if ui.add_enabled(idle, Button::new("Pair a browser")).clicked() {
+            app.pair(Some(p.url.clone()));
+        }
+    });
+}
+
+/// The same browsers at all servers.
+fn paired(app: &mut App, ui: &mut Ui) {
+    theme::section(ui, "Paired browsers");
+    let mut all = std::mem::take(&mut app.browsers);
+    theme::group(ui, |ui| all.draw(ui, |ui| super::nothing(ui, "No browser is paired yet"), |ui, v| super::browser(app, ui, v)));
+    app.browsers = all;
+    theme::small(ui, "A browser shows its own fingerprint on the page of the server.");
 }
 
 /// One more server.
@@ -97,24 +98,54 @@ pub fn join(app: &mut App, ctx: &Context) {
     }
 }
 
-/// Chooses one of several servers. `all`: what to call none of them in particular, where that is
-/// possible. Otherwise that is the first.
-pub fn which(ui: &mut Ui, id: &str, places: &[Place], at: &mut Option<String>, all: Option<&str>) {
-    // It may have been left.
-    if at.as_ref().is_some_and(|u| !places.iter().any(|p| p.url == *u)) {
-        *at = None;
-    }
-    if places.len() < 2 {
-        return;
-    }
-    let page = |u: &str| places.iter().find(|p| p.url == u).map(|p| p.page.as_str());
-    let now = at.as_deref().and_then(page).or(all).unwrap_or(&places[0].page).to_string();
-    ComboBox::from_id_salt(id).selected_text(now).show_ui(ui, |ui| {
-        if let Some(all) = all {
-            ui.selectable_value(at, None, all);
+/// A code to pair with, until it is used.
+pub fn offered(app: &mut App, ctx: &Context) {
+    let Some(o) = &app.offered else { return };
+    let (mut open, mut copy) = (None, None);
+    let ((close, again), left) = theme::dialog(ctx, "offered", "Pair a browser", 420.0, |ui| {
+        if let Some(end) = &o.end {
+            ui.label(end);
+            return theme::buttons(ui, |ui| {
+                let close = theme::primary(ui, "Done");
+                begin(ui, &close);
+                (close.clicked(), ui.button("Another code").clicked())
+            });
         }
-        for p in places {
-            ui.selectable_value(at, Some(p.url.clone()), &p.page);
+        ui.label("On the device to watch from, open");
+        for s in &o.offer.at {
+            if ui.link(&s.page).clicked() {
+                open = Some(s.page.clone());
+            }
         }
+        ui.label("and type this code:");
+        let c = colors(ui);
+        Frame::new().fill(c.well).stroke((1.0, c.line)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+            ui.vertical_centered(|ui| ui.add(Label::new(RichText::new(&o.offer.code).monospace().size(27.0)).selectable(true)));
+        });
+        ui.label("Or open the link there, which needs no typing:");
+        for s in &o.offer.at {
+            let name = if o.offer.at.len() > 1 { format!("Copy the link for {}", s.page) } else { "Copy the link".into() };
+            if ui.button(name).clicked() {
+                copy = Some(s.link.clone());
+            }
+        }
+        if !app.state.shared {
+            theme::wrong(ui, "This screen is not shared now, so the code does not work yet.");
+        }
+        let time = o.until.saturating_duration_since(Instant::now()).as_secs();
+        theme::small(ui, format!("Works once, for {}:{:02} more, while this screen is shared. Whoever has it can use it, so keep it private.", time / 60, time % 60));
+        theme::buttons(ui, |ui| (ui.button("Close").clicked(), false))
     });
+    if let Some(page) = open {
+        app.open(&page);
+    }
+    if let Some(link) = copy {
+        app.copy(link);
+    }
+    if close || again || left {
+        app.offered = None;
+    }
+    if again {
+        app.pair(app.pair_at.clone());
+    }
 }

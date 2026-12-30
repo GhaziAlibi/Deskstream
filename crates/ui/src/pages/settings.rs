@@ -1,8 +1,8 @@
-//! What viewers may do, and the picture they get. Everything is saved together, as sharing has to start
-//! again for it.
+//! What viewers may do, and the picture they get. Everything but the PIN is saved together, as sharing has
+//! to start again for it.
 
-use crate::{app::App, jobs::Job, theme::{self, Row, colors}};
-use eframe::egui::{Align, ComboBox, DragValue, Label, Layout, RichText, Slider, Ui, vec2};
+use crate::{app::{App, Dialog, begin}, glyph::Glyph, jobs::Job, theme::{self, Row, colors}};
+use eframe::egui::{Align, ComboBox, Context, DragValue, Label, Layout, RichText, Slider, Ui, vec2};
 use wire::packet::Codec;
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
@@ -13,6 +13,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let s = &mut app.edited;
     theme::group(ui, |ui| {
         theme::switch(ui, &mut s.enabled, "Sharing is allowed", "Nothing is shared while this is off");
+        theme::rule(ui);
+        let more = if cfg!(windows) { "Otherwise only when you start it" } else { "Also after you log in to this computer. Otherwise only when you start it" };
+        ui.add_enabled_ui(s.enabled, |ui| theme::switch(ui, &mut s.on_start, "Share when Deskstream starts", more));
     });
     theme::section(ui, "People who open this computer can");
     theme::group(ui, |ui| {
@@ -29,6 +32,8 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             theme::block(ui, |ui| theme::field(ui, "Output of the virtual cable", &mut s.microphone_device, "CABLE Input", false));
         }
     });
+    pin(app, ui);
+    let s = &mut app.edited;
     theme::section(ui, "Picture");
     theme::group(ui, |ui| {
         let native = [("native", "As on the screen"), ("2160p", "2160p"), ("1440p", "1440p"), ("1080p", "1080p"), ("720p", "720p")];
@@ -88,6 +93,57 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             theme::rule(ui);
             theme::switch(ui, &mut s.zero_copy, "Skip the copy through memory", "AMD and Intel only. Experimental");
         });
+    }
+}
+
+/// Asked for by this computer, whatever the server let through.
+fn pin(app: &mut App, ui: &mut Ui) {
+    theme::section(ui, "PIN");
+    theme::group(ui, |ui| {
+        let more = match (app.state.pin, app.state.locked_out) {
+            (_, true) => "There were too many wrong PINs from browsers that only logged in. Set the PIN again to let them try",
+            (true, _) => "Browsers must enter it on every visit",
+            _ => "Optional. Browsers would have to enter it on every visit",
+        };
+        let row = Row::new(if app.state.pin { "A PIN is set" } else { "No PIN" }).more(more).bad(app.state.locked_out).glyph(Glyph::Lock).right(if app.state.pin { 180.0 } else { 110.0 });
+        row.show(ui, |ui| {
+            let idle = !app.doing(|j| matches!(j, Job::SetPin(_) | Job::RemovePin));
+            ui.add_enabled_ui(idle, |ui| {
+                if app.state.pin && theme::sign(ui, Glyph::Bin, "Remove the PIN", true).clicked() {
+                    app.sure("Remove the PIN?", "Browsers then open this computer without it.", "Remove", |app| app.job(Job::RemovePin, "Removing the PIN"));
+                }
+                if ui.button(if app.state.pin { "Change the PIN" } else { "Set a PIN" }).clicked() {
+                    app.ask_in(Dialog::Pin);
+                }
+            });
+        });
+    });
+}
+
+pub fn set_pin(app: &mut App, ctx: &Context) {
+    let going = app.doing(|j| matches!(j, Job::SetPin(_)));
+    let ((set, stop), left) = theme::dialog(ctx, "pin", if app.state.pin { "Change the PIN" } else { "Set a PIN" }, 360.0, |ui| {
+        ui.label("Browsers must enter it on every visit.");
+        let first = theme::field(ui, "New PIN, at least 6 characters", &mut app.typed.pin, "", true);
+        begin(ui, &first);
+        let r = theme::field(ui, "Again", &mut app.typed.again, "", true);
+        let same = app.typed.pin == app.typed.again;
+        if !same && !app.typed.again.is_empty() && !app.typed.pin.starts_with(&app.typed.again) {
+            theme::wrong(ui, "The two are different.");
+        }
+        app.trouble(ui);
+        let ready = app.typed.pin.chars().count() >= 6 && same && !going;
+        let enter = ready && theme::entered(ui, &r);
+        theme::buttons(ui, |ui| {
+            let stop = ui.button("Cancel").clicked();
+            (ui.add_enabled_ui(ready, |ui| theme::primary(ui, "Set the PIN").clicked()).inner || enter, stop)
+        })
+    });
+    if set {
+        app.job(Job::SetPin(app.typed.pin.clone()), "Setting the PIN");
+    }
+    if stop || left {
+        app.close();
     }
 }
 

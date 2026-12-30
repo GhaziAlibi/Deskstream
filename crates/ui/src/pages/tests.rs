@@ -67,7 +67,7 @@ fn a_new_computer_is_asked_for_a_server() {
     w.run_steps(3);
     click(&mut w, "Join");
     assert!(w.query_by_label_contains("must start with https").is_some());
-    for (_, page) in [(0, Page::Browsers), (1, Page::Servers), (2, Page::Settings), (3, Page::More)] {
+    for page in [Page::Servers, Page::Settings, Page::More] {
         go(&mut w, page);
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -107,7 +107,7 @@ fn browsers_are_paired_and_removed() {
     t.add(&[7; 32], Role::Owner).unwrap();
     let fp = wire::e2e::fingerprint(&[7; 32]);
     let mut w = window(&path);
-    click(&mut w, "Browsers");
+    click(&mut w, "Servers");
     assert!(w.query_by_label(&fp).is_some());
     click(&mut w, "Remove");
     assert_eq!(t.all().len(), 1, "asked first");
@@ -131,8 +131,14 @@ fn browsers_are_paired_and_removed() {
     click(&mut w, "Done");
     until(&mut w, "it is in the list", |w| w.query_by_label(&new).is_some());
 
-    // Until it is open, what is below it moves.
-    w.run_steps(20);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pin_is_set_and_removed() {
+    let (dir, path) = configured();
+    let mut w = window(&path);
+    click(&mut w, "Settings");
     click(&mut w, "Set a PIN");
     for (label, text) in [("New PIN, at least 6 characters", "246810"), ("Again", "246810")] {
         let f = w.get_by_role_and_label(What::PasswordInput, label);
@@ -145,6 +151,13 @@ fn browsers_are_paired_and_removed() {
     assert!(client::pin::matches(&client::pin::stored(&dir).unwrap(), "246810"));
     until(&mut w, "the dialog is closed", |w| w.state().as_ref().unwrap().dialog.is_none());
     assert!(w.state().as_ref().unwrap().typed.pin.is_empty());
+    w.run_steps(3);
+    assert!(w.query_by_label("Save").is_none(), "it is saved already");
+    click(&mut w, "Remove the PIN");
+    assert!(client::pin::stored(&dir).is_some(), "asked first");
+    click(&mut w, "Remove");
+    until(&mut w, "no PIN", |w| !w.state().as_ref().unwrap().state.pin);
+    assert!(client::pin::stored(&dir).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -155,10 +168,11 @@ fn nothing_moves_while_a_browser_is_removed() {
     (1..=3).for_each(|n| t.add(&[n; 32], Role::Owner).unwrap());
     let fp = [1, 2, 3].map(|n| wire::e2e::fingerprint(&[n; 32]));
     let mut w = window(&path);
-    click(&mut w, "Browsers");
+    click(&mut w, "Servers");
+    const BELOW: &str = "A browser shows its own fingerprint on the page of the server.";
     let place = |w: &Window, label: &str| w.get_by_label(label).rect().left_top();
-    let title = |w: &Window| w.get_all_by_label("Browsers").last().unwrap().rect();
-    let (top, first, second, pin) = (title(&w), place(&w, &fp[0]), place(&w, &fp[1]), place(&w, "PIN"));
+    let title = |w: &Window| w.get_all_by_label("Servers").last().unwrap().rect();
+    let (top, first, second, below) = (title(&w), place(&w, &fp[0]), place(&w, &fp[1]), place(&w, BELOW));
     w.get_all_by_role_and_label(What::Button, "Remove").nth(1).unwrap().click();
     w.run_steps(3);
     assert!(w.query_by_label_contains(&format!("{} can no longer open", fp[1])).is_some());
@@ -166,12 +180,12 @@ fn nothing_moves_while_a_browser_is_removed() {
     w.step();
     w.step();
     // The command is slower than two pictures.
-    assert_eq!((place(&w, &fp[1]), place(&w, "PIN")), (second, pin));
-    let mut last = pin.y;
+    assert_eq!((place(&w, &fp[1]), place(&w, BELOW)), (second, below));
+    let mut last = below.y;
     until(&mut w, "it is gone", |w| w.query_by_label(&fp[1]).is_none());
     w.run_steps(20);
     for _ in 0..3 {
-        let now = place(&w, "PIN").y;
+        let now = place(&w, BELOW).y;
         assert!(now <= last, "it only ever moves up");
         last = now;
         w.step();
@@ -246,22 +260,34 @@ fn logs_and_logins_are_shown() {
 }
 
 #[test]
-fn one_of_several_servers_is_chosen() {
+fn each_server_makes_its_own_codes() {
     let (dir, path) = configured();
     std::fs::write(&path, config::add_server(&std::fs::read_to_string(&path).unwrap(), "https://b.example", None)).unwrap();
     let mut w = window(&path);
-    let b = w.state().as_ref().unwrap().state.places[1].url.clone();
-    w.state_mut().as_mut().unwrap().pair_at = Some(b);
-    go(&mut w, Page::Browsers);
-    click(&mut w, "Pair a browser");
-    until(&mut w, "it was never there", |w| w.state().as_ref().unwrap().notice.as_ref().is_some_and(|n| n.text.contains("knows its name")));
     go(&mut w, Page::Servers);
-    assert!(w.query_by_label("Open another computer").is_some());
-    client::config::remove_server(&path, "https://b.example").unwrap();
-    until(&mut w, "one is left", |w| w.state().as_ref().unwrap().state.places.len() == 1);
-    go(&mut w, Page::Browsers);
-    assert!(w.state().as_ref().unwrap().pair_at.is_none());
-    click(&mut w, "Pair a browser");
+    w.get_all_by_role_and_label(What::Button, "Pair a browser").nth(1).unwrap().click();
+    until(&mut w, "it was never there", |w| w.state().as_ref().unwrap().notice.as_ref().is_some_and(|n| n.text.contains("knows its name")));
+    w.get_all_by_role_and_label(What::Button, "Pair a browser").next().unwrap().click();
     until(&mut w, "a code", |w| w.query_by_label("Copy the link").is_some());
+    assert!(w.state().as_ref().unwrap().offered.as_ref().unwrap().offer.at.iter().all(|s| s.page.contains("a.example")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nothing_is_paired_where_logging_in_is_enough() {
+    let (dir, path) = configured();
+    Trust::new(&dir).add(&[7; 32], Role::Owner).unwrap();
+    let mut w = window(&path);
+    click(&mut w, "Servers");
+    assert!(w.query_by_label("Pair a browser").is_some() && w.query_by_label("Paired browsers").is_some());
+    for on in [true, false] {
+        w.get_by_role_and_label(What::CheckBox, "Logging in there is enough").click();
+        until(&mut w, "it is saved", |w| {
+            let app = w.state().as_ref().unwrap();
+            app.idle() && (app.state.places[0].login_opens == Some(true)) == on
+        });
+        w.run_steps(3);
+        assert_eq!((w.query_by_label("Pair a browser").is_none(), w.query_by_label("Paired browsers").is_none()), (on, on));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

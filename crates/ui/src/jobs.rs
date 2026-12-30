@@ -1,10 +1,10 @@
 //! What the buttons do: each runs a `deskstream` command, one after another on a thread of its own, so
 //! that the window never waits.
 
-use crate::command::{deskstream, lines};
+use crate::command::{Going, deskstream, going, lines};
 use anyhow::{Context, Result, bail};
 use client::{join, say::{Offer, Said}, status::State};
-use std::{io::Write, path::{Path, PathBuf}, process::{Child, Stdio}, sync::{Arc, Mutex, mpsc}};
+use std::{io::Write, path::{Path, PathBuf}, process::Stdio, sync::{Arc, mpsc}};
 
 #[derive(Clone, PartialEq)]
 pub enum Job {
@@ -27,8 +27,6 @@ pub enum Job {
     Offer(Option<String>),
     Invite,
     Open(String),
-    /// Another machine, and the server it is on.
-    View(String, String),
     Password { user: String, password: String },
     /// What sharing had to say.
     Log,
@@ -72,11 +70,13 @@ pub enum News {
 }
 
 /// The command that waits for a browser to use a code. It ends with this.
-pub struct Pairing(Arc<Mutex<Child>>);
+pub struct Pairing(Going);
 
 impl Drop for Pairing {
     fn drop(&mut self) {
-        let _ = self.0.lock().unwrap().kill();
+        if let Some(c) = &mut *self.0.lock().unwrap() {
+            let _ = c.kill();
+        }
     }
 }
 
@@ -182,7 +182,6 @@ fn run(path: &Path, job: Job, tell: &Tell) -> Result<Done> {
         Job::Offer(server) => offer(path, server.as_deref(), tell),
         Job::Invite => text(&["invite"], "").map(Done::Invite),
         Job::Open(url) => just(&["open", &url]),
-        Job::View(name, url) => just(&["view", &name, &url]),
         Job::Password { user, password } => text(&["password", &user], &password).map(Done::Login),
         Job::Log => text(&["share", "log"], "").map(Done::Log),
         Job::Timing => text(&["log"], "").map(Done::Log),
@@ -196,17 +195,17 @@ fn offer(path: &Path, server: Option<&str>, tell: &Tell) -> Result<Done> {
     let mut child = deskstream(path, &args)?.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("cannot start deskstream")?;
     let mut said = lines(child.stdout.take().context("no output")?);
     let first = said.next();
-    let child = Arc::new(Mutex::new(child));
     let offer = match first {
         Some(Said::Offer(o)) => o,
         other => {
-            let _ = child.lock().unwrap().wait();
+            let _ = child.wait();
             match other {
                 Some(Said::Error(e)) => bail!(e),
                 _ => bail!("`deskstream pair` gave no answer"),
             }
         }
     };
+    let child = going(Some(child));
     let pairing = Pairing(child.clone());
     let (tell, code) = (tell.clone(), offer.code.clone());
     std::thread::spawn(move || {
@@ -220,7 +219,9 @@ fn offer(path: &Path, server: Option<&str>, tell: &Tell) -> Result<Done> {
             };
             tell(News::Paired { code: code.clone(), end });
         }
-        let _ = child.lock().unwrap().wait();
+        if let Some(c) = &mut *child.lock().unwrap() {
+            let _ = c.wait();
+        }
     });
     Ok(Done::Offer(offer, pairing))
 }

@@ -1,7 +1,7 @@
 //! The icon beside the clock: shows whether this screen is shared and watched, also while the window is
 //! closed. A program of its own, as a window that is closed then costs nothing.
 
-use crate::{icon::{self, Look}, jobs, watch::Watch};
+use crate::{close_window, icon::{self, Look}, jobs, watch::Watch};
 use anyhow::{Context, Result};
 use client::status::State;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
@@ -22,7 +22,7 @@ fn menu(s: &State) -> Vec<(String, Option<Act>)> {
     if s.joined && s.problem.is_none() {
         m.push(if s.shared { ("Stop sharing".into(), Some(Act::Stop)) } else { ("Share this screen".into(), Some(Act::Start)) });
     }
-    m.push((if s.shared { "Quit, and go on sharing" } else { "Quit" }.into(), Some(Act::Quit)));
+    m.push((if s.shared { "Quit, and stop sharing" } else { "Quit" }.into(), Some(Act::Quit)));
     m
 }
 
@@ -42,6 +42,24 @@ fn open(path: &Path, notice: Option<&str>, token: Option<String>) -> Result<()> 
     Ok(())
 }
 
+/// Ends all of Deskstream. The window goes first, as what runs there may begin to share again.
+fn quit(path: &Path) -> Result<()> {
+    let closed = close_window(path);
+    // Whatever came of that, the screen must not stay shared.
+    if path.exists() {
+        jobs::simply(path, &["share", "stop"])?;
+    }
+    closed
+}
+
+/// Shares this screen without being asked, where the settings say so.
+pub fn share_on_start(path: &Path) {
+    let s = client::status::look(path);
+    if s.share.starts() && !s.shared {
+        act(path, Act::Start, None);
+    }
+}
+
 /// Starts and stops on a thread, as both take a moment. What goes wrong is shown in the window.
 fn act(path: &Path, act: Act, token: Option<String>) {
     let path = path.to_path_buf();
@@ -51,7 +69,7 @@ fn act(path: &Path, act: Act, token: Option<String>) {
             Act::Open => open(&path, None, token),
             Act::Start => sharing("start"),
             Act::Stop => sharing("stop"),
-            Act::Quit => std::process::exit(0),
+            Act::Quit => quit(&path).map(|()| std::process::exit(0)),
         };
         if let Err(e) = r {
             eprintln!("{e:#}");
@@ -183,7 +201,7 @@ mod tests {
         assert_eq!(acts(&s), [Act::Open, Act::Start, Act::Quit]);
         s.shared = true;
         assert_eq!(acts(&s), [Act::Open, Act::Stop, Act::Quit]);
-        assert!(menu(&s)[0].1.is_none() && menu(&s)[3].0.contains("go on sharing"));
+        assert!(menu(&s)[0].1.is_none() && menu(&s)[3].0.contains("stop sharing"));
         s.problem = Some("x".into());
         assert_eq!(acts(&s), [Act::Open, Act::Quit]);
     }

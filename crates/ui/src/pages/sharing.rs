@@ -1,8 +1,8 @@
-//! Whether this screen is shared, and who is watching.
+//! Whether this screen is shared, who is watching, and guests.
 
 use crate::{app::{App, Page, begin}, glyph::{self, Glyph}, jobs::Job, theme::{self, Row, colors, strong}};
 use client::{status::Place, trust};
-use eframe::egui::{Align, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{Align, Button, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     if !app.state.joined {
@@ -12,13 +12,14 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
 
     theme::section(ui, "Watching now");
     let mut all = std::mem::take(&mut app.watchers);
-    theme::group(ui, |ui| all.draw(ui, |ui| super::browsers::nothing(ui, "Nobody"), |ui, w| {
+    theme::group(ui, |ui| all.draw(ui, |ui| super::nothing(ui, "Nobody"), |ui, w| {
         let what = if w.guest { "Guest" } else if w.by_login { "Logged in to the server" } else { "Paired browser" };
         let more = format!("{what}, since {}, through {}", trust::ago(w.since), w.page);
         // One that only logged in can come back at any time, so there is nothing to take away.
-        super::browsers::entry(app, ui, &w.fingerprint, &more, if w.guest { Glyph::Person } else { Glyph::Browser }, (!w.by_login).then_some(w.guest));
+        super::entry(app, ui, &w.fingerprint, &more, if w.guest { Glyph::Person } else { Glyph::Browser }, (!w.by_login).then_some(w.guest));
     }));
     app.watchers = all;
+    guests(app, ui);
 
     theme::section(ui, "Viewers can");
     theme::group(ui, |ui| {
@@ -48,6 +49,32 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     // The times above grow.
     ui.ctx().request_repaint_after_secs(30.0);
+}
+
+fn guests(app: &mut App, ui: &mut Ui) {
+    theme::section(ui, "Guests");
+    if !app.state.guests {
+        theme::small(ui, "Guests watch through a link, for as long as you share with them. To begin, open this computer in a browser and click Share there.");
+        return;
+    }
+    theme::group(ui, |ui| {
+        let more = if app.invite.is_some() { "The link lets one guest watch, and works for 5 minutes" } else { "A link lets one guest watch" };
+        Row::new("You are sharing with guests").more(more).right(230.0).show(ui, |ui| {
+            let idle = !app.doing(|j| *j == Job::Invite);
+            if ui.add_enabled(idle, Button::new(if app.invite.is_some() { "New link" } else { "New link for a guest" })).clicked() {
+                app.job(Job::Invite, "Making a link");
+            }
+            if let Some(link) = app.invite.clone()
+                && theme::primary(ui, "Copy the link").clicked()
+            {
+                app.copy(link);
+            }
+        });
+        theme::rule(ui);
+        let mut all = std::mem::take(&mut app.guests);
+        all.draw(ui, |ui| super::nothing(ui, "No guest has used a link yet"), |ui, v| super::browser(app, ui, v));
+        app.guests = all;
+    });
 }
 
 /// Whether it is reached, and whether that is bad.
@@ -147,7 +174,7 @@ pub fn form(app: &mut App, ui: &mut Ui) -> bool {
     let r = theme::field(ui, "Address of the server", &mut app.typed.address, "203.0.113.5 or stream.example.com", false);
     begin(ui, &r);
     let mut enter = theme::entered(ui, &r);
-    theme::small(ui, if cfg!(windows) { "Joining also starts sharing this screen." } else { "Joining also starts sharing this screen, now and after every login." });
+    theme::small(ui, "Joining also starts sharing this screen.");
     ui.collapsing("I have a code from the server", |ui| {
         theme::small(ui, "From `deskstream-server enroll`. Without one, the server says here if it needs a code.");
         let code = theme::field(ui, "Code from the server", &mut app.typed.enroll, "ABCD-EFGH-JKLM", false);

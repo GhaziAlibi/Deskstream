@@ -154,6 +154,8 @@ impl Server {
 #[serde(default, deny_unknown_fields)]
 pub struct Share {
     pub enabled: bool,
+    /// Without being asked: when the icon beside the clock starts and, with systemd, after a login.
+    pub on_start: bool,
     pub allow_input: bool,
     pub clipboard: bool,
     pub files: bool,
@@ -179,6 +181,7 @@ impl Default for Share {
     fn default() -> Self {
         Self {
             enabled: false,
+            on_start: false,
             allow_input: false,
             clipboard: false,
             files: false,
@@ -196,6 +199,13 @@ impl Default for Share {
             zero_copy: false,
             timing_log: false,
         }
+    }
+}
+
+impl Share {
+    /// Whether sharing starts without being asked for.
+    pub fn starts(&self) -> bool {
+        self.enabled && self.on_start
     }
 }
 
@@ -443,7 +453,7 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
 /// Runs `$what` for every setting of `[share]`.
 macro_rules! settings {
     ($what:ident) => {
-        $what!(enabled allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy timing_log)
+        $what!(enabled on_start allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy timing_log)
     };
 }
 
@@ -612,6 +622,7 @@ pub fn template(url: &str, pin: Option<&str>) -> String {
 
 [share]
 enabled = false         # nothing is shared until this is true
+on_start = false        # share whenever Deskstream starts, and on Linux after every login
 allow_input = false     # let viewers use the mouse and keyboard
 clipboard = false       # copy text between this machine and viewers
 files = false           # send files to and get them from Downloads/Deskstream
@@ -800,11 +811,11 @@ mod tests {
 
         // Every setting can be written.
         let all = Share::default().changes(&Share {
-            enabled: true, allow_input: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
+            enabled: true, on_start: true, allow_input: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
             display: "1".into(), resolution: "720p".into(), fps: 30, max_mbps: 5, min_scale: 1.0, codecs: vec![Codec::H264],
             encoder: "vaapi".into(), gpu: "x".into(), zero_copy: true, timing_log: true,
         });
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 18);
         save_share(&path, &all).unwrap();
         assert_eq!(load(&path).unwrap().share.min_scale, 1.0);
 
