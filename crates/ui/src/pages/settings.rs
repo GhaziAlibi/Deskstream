@@ -1,22 +1,21 @@
 //! What viewers may do, and the picture they get. Everything is saved together, as sharing has to start
 //! again for it.
 
-use crate::{app::App, jobs::Job, theme::{self, colors, strong}};
+use crate::{app::App, jobs::Job, theme::{self, Row, colors}};
 use eframe::egui::{Align, ComboBox, DragValue, Label, Layout, RichText, Slider, Ui, vec2};
 use wire::packet::Codec;
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
-    theme::title(ui, "Settings");
     if !app.state.joined {
-        ui.label("Join a server first.");
-        return;
+        return super::join_first(app, ui);
     }
+    ui.add_space(4.0);
     let s = &mut app.edited;
-    theme::card(ui, |ui| {
+    theme::group(ui, |ui| {
         theme::switch(ui, &mut s.enabled, "Sharing is allowed", "Nothing is shared while this is off");
     });
-    ui.label(strong("People who open this computer can"));
-    theme::card(ui, |ui| {
+    theme::section(ui, "People who open this computer can");
+    theme::group(ui, |ui| {
         theme::switch(ui, &mut s.allow_input, "Use the mouse and keyboard", "Without this they only watch");
         theme::rule(ui);
         theme::switch(ui, &mut s.clipboard, "Copy and paste text", "Between this computer and theirs, both ways");
@@ -27,21 +26,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         theme::rule(ui);
         theme::switch(ui, &mut s.microphone, "Speak into a microphone here", "Programs on this computer hear them");
         if cfg!(windows) && s.microphone {
-            theme::field(ui, "Output of the virtual cable", &mut s.microphone_device, "CABLE Input", false);
+            theme::block(ui, |ui| theme::field(ui, "Output of the virtual cable", &mut s.microphone_device, "CABLE Input", false));
         }
     });
-    ui.label(strong("Picture"));
-    theme::card(ui, |ui| {
+    theme::section(ui, "Picture");
+    theme::group(ui, |ui| {
         let native = [("native", "As on the screen"), ("2160p", "2160p"), ("1440p", "1440p"), ("1080p", "1080p"), ("720p", "720p")];
-        theme::row(ui, "Largest resolution", "", |ui| choose(ui, "resolution", &mut s.resolution, &native));
+        Row::new("Largest resolution").show(ui, |ui| choose(ui, "resolution", &mut s.resolution, &native));
         theme::rule(ui);
-        theme::row(ui, "Frame rate", "Pictures per second", |ui| ui.add(DragValue::new(&mut s.fps).range(1..=480).suffix(" fps")));
+        Row::new("Frame rate").more("Pictures per second").show(ui, |ui| ui.add(DragValue::new(&mut s.fps).range(1..=480).suffix(" fps")));
         theme::rule(ui);
-        theme::row(ui, "Highest bitrate", "It goes lower by itself when the line is slow", |ui| {
+        Row::new("Highest bitrate").more("It goes lower by itself when the line is slow").show(ui, |ui| {
             ui.add(DragValue::new(&mut s.max_mbps).range(1..=1000).suffix(" Mbps"));
         });
         theme::rule(ui);
-        theme::row(ui, "Lowest resolution", "How far it may drop before the frame rate suffers", |ui| {
+        Row::new("Lowest resolution").more("How far it may drop before the frame rate suffers").show(ui, |ui| {
             let mut percent = (s.min_scale * 100.0).round();
             if ui.add(Slider::new(&mut percent, 10.0..=100.0).step_by(5.0).suffix(" %")).changed() {
                 s.min_scale = percent / 100.0;
@@ -49,14 +48,18 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         });
         theme::rule(ui);
         let displays = [("primary", "The main one"), ("0", "Display 1"), ("1", "Display 2"), ("2", "Display 3"), ("3", "Display 4")];
-        theme::row(ui, "Display to begin with", "Viewers can switch", |ui| choose(ui, "display", &mut s.display, &displays));
-        theme::rule(ui);
-        ui.label("Formats, the best one that everybody can play is used");
-        for (codec, name, more) in [
+        Row::new("Display to begin with").more("Viewers can switch").show(ui, |ui| choose(ui, "display", &mut s.display, &displays));
+    });
+    theme::section(ui, "Formats");
+    theme::group(ui, |ui| {
+        for (i, (codec, name, more)) in [
             (Codec::Av1, "AV1", "Best picture for the bitrate. Needs a graphics card that encodes it"),
             (Codec::Hevc, "HEVC", "Better than H.264"),
             (Codec::H264, "H.264", "Plays everywhere"),
-        ] {
+        ].into_iter().enumerate() {
+            if i > 0 {
+                theme::rule(ui);
+            }
             let mut on = s.codecs.contains(&codec);
             // One has to stay.
             let last = on && s.codecs.len() == 1;
@@ -67,20 +70,21 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
             });
         }
     });
-    ui.label(strong("When there is a delay"));
-    theme::card(ui, |ui| {
+    theme::small(ui, "The best one that everybody can play is used.");
+    theme::section(ui, "When there is a delay");
+    theme::group(ui, |ui| {
         theme::switch(ui, &mut s.timing_log, "Log how long each step takes", "Numbers only. To see it, watch for a minute and look under More");
     });
     if cfg!(target_os = "linux") {
-        ui.label(strong("Graphics card"));
-        theme::card(ui, |ui| {
+        theme::section(ui, "Graphics card");
+        theme::group(ui, |ui| {
             let encoders = [("auto", "Choose by itself"), ("nvenc", "NVENC"), ("vaapi", "VA-API"), ("vulkan", "Vulkan"), ("software", "Processor")];
-            theme::row(ui, "Encoder", "", |ui| choose(ui, "encoder", &mut s.encoder, &encoders));
+            Row::new("Encoder").show(ui, |ui| choose(ui, "encoder", &mut s.encoder, &encoders));
             theme::rule(ui);
             let found = cards();
             let mut cards = vec![("", "Choose by itself")];
             cards.extend(found.iter().map(|c| (c.as_str(), c.as_str())));
-            theme::row(ui, "Card", "For computers with more than one", |ui| choose(ui, "gpu", &mut s.gpu, &cards));
+            Row::new("Card").more("For computers with more than one").show(ui, |ui| choose(ui, "gpu", &mut s.gpu, &cards));
             theme::rule(ui);
             theme::switch(ui, &mut s.zero_copy, "Skip the copy through memory", "AMD and Intel only. Experimental");
         });
@@ -126,13 +130,13 @@ pub fn save(app: &mut App, ui: &mut Ui) {
         _ => ("Not saved yet.", "Save"),
     };
     let color = if shared && watching > 0 { colors(ui).bad } else { colors(ui).fg };
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-        ui.add_enabled_ui(app.busy.is_none(), |ui| {
-            if theme::primary(ui, button).clicked() {
-                app.job(Job::Save(app.changes()), "Saving");
-            }
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.add_enabled_ui(!app.doing(|j| matches!(j, Job::Save(_))), |ui| {
             if ui.button("Undo").clicked() {
                 app.edited = app.state.share.clone();
+            }
+            if theme::primary(ui, button).clicked() {
+                app.job(Job::Save(app.changes()), "Saving");
             }
         });
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(words).color(color)).wrap()));

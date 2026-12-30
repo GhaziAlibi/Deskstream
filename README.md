@@ -107,6 +107,8 @@ cargo build --release -p client -p viewer -p ui --features client/bundled-opus,u
 - **Settings**: everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
 - **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), make a [login](#login) for the server, and what sharing had to say and how long each step took when something is wrong.
 
+Ctrl+1 to Ctrl+5 open these pages, and Ctrl+W closes the window. Right-click a browser to copy its fingerprint.
+
 An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed; under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
 
 In a terminal, `deskstream status` says who is watching, and `deskstream set fps=60 clipboard=true` changes settings. For programs of your own, `--json` makes `deskstream` print a line of JSON for each thing, and `deskstream --json status --follow` prints one whenever something changes.

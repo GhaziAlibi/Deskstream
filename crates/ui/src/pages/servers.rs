@@ -1,68 +1,100 @@
 //! The servers this computer is on.
 
-use crate::{app::App, jobs::Job, theme::{self, colors, strong}};
+use crate::{app::{App, Dialog}, glyph::Glyph, jobs::Job, theme::{self, Row}};
 use client::status::Place;
-use eframe::egui::{ComboBox, RichText, Ui};
+use eframe::egui::{Align, Button, ComboBox, Context, Layout, Spinner, Ui, vec2};
+
+/// Beside the title.
+pub fn action(app: &mut App, ui: &mut Ui) {
+    if theme::primary(ui, "Join another").clicked() {
+        app.ask_in(Dialog::Join);
+    }
+}
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
-    theme::title(ui, "Servers");
+    if !app.state.joined {
+        return super::join_first(app, ui);
+    }
     let many = app.state.places.len() > 1;
     if many {
-        ui.label("This computer is online at all of them. While somebody watches through one, the others say it is busy.");
+        theme::small(ui, "This computer is online at all of them. While somebody watches through one, the others say it is busy.");
     }
+    ui.add_space(4.0);
     for p in app.state.places.clone() {
-        theme::card(ui, |ui| {
-            ui.label(strong(&p.page));
-            let name = p.name.as_ref().map(|n| format!("As {n}. ")).unwrap_or_default();
-            match &p.state {
-                _ if !app.state.shared => theme::small(ui, format!("{name}This screen is not shared.")),
-                Some(Ok(())) => theme::small(ui, format!("{name}Online.")),
-                Some(Err(e)) => ui.label(RichText::new(format!("{name}Not online: {e}")).color(colors(ui).bad)),
-                None => theme::small(ui, format!("{name}Connecting.")),
-            };
-            let idle = app.busy.is_none();
-            ui.add_enabled_ui(idle, |ui| {
-                let mut on = p.login_opens == Some(true);
-                if theme::switch(ui, &mut on, "Logging in there is enough", "Browsers that log in to its page need no pairing, if the server allows that").changed() {
-                    app.job(Job::LoginOpens(p.url.clone(), on), "Saving");
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Open its page").clicked() {
-                        app.job(Job::Open(p.url.clone()), "Opening");
-                    }
-                    let ask = if many || !app.state.shared { "Really leave it?" } else { "Stop sharing and leave?" };
-                    if theme::sure(ui, &p.url, "Leave", ask) {
-                        app.job(Job::Leave(p.url.clone()), "Leaving");
-                    }
-                });
-            });
-        });
+        let leaving = app.doing(|j| *j == Job::Leave(p.url.clone()));
+        ui.push_id(&p.url, |ui| ui.add_enabled_ui(!leaving, |ui| theme::group(ui, |ui| server(app, ui, &p, many))));
     }
     view(app, ui);
-    ui.add_space(8.0);
-    ui.label(strong(if app.state.joined { "Join another" } else { "Join a server" }));
-    super::sharing::join(app, ui);
+}
+
+fn server(app: &mut App, ui: &mut Ui, p: &Place, many: bool) {
+    let (how, bad) = super::sharing::how(p, app.state.shared);
+    let more = p.name.as_ref().map(|n| format!("As {n}. ")).unwrap_or_default() + &how;
+    Row::new(&p.page).more(&more).bad(bad).glyph(Glyph::Server).right(190.0).show(ui, |ui| {
+        if ui.button("Leave").clicked() {
+            let url = p.url.clone();
+            let stops = if !many && app.state.shared { " This screen is then no longer shared." } else { "" };
+            let text = format!("This computer can no longer be opened through {}.{stops} You can join it again later.", p.page);
+            app.sure("Leave this server?", text, "Leave the server", |app| app.job(Job::Leave(url), "Leaving"));
+        }
+        let idle = !app.doing(|j| matches!(j, Job::Open(_)));
+        if ui.add_enabled(idle, Button::new("Open its page")).clicked() {
+            app.job(Job::Open(p.url.clone()), "Opening");
+        }
+    });
+    theme::rule(ui);
+    // What was chosen, also before it is saved.
+    let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::LoginOpens(p.url.clone(), *on)));
+    let mut on = chosen.unwrap_or(p.login_opens == Some(true));
+    let r = theme::switch(ui, &mut on, "Logging in there is enough", "Browsers that log in to its page need no pairing, if the server allows that");
+    if r.changed() && chosen.is_none() {
+        app.job(Job::LoginOpens(p.url.clone(), on), "Saving");
+    }
 }
 
 /// Watches another machine from here.
 fn view(app: &mut App, ui: &mut Ui) {
-    if !app.state.joined || app.state.places.is_empty() {
+    if app.state.places.is_empty() {
         return;
     }
-    ui.add_space(8.0);
-    ui.label(strong("Open another computer"));
-    theme::card(ui, |ui| {
-        let r = theme::field(ui, "Its name", &mut app.typed.machine, "as on the page of the server", false);
-        ui.horizontal(|ui| {
+    theme::section(ui, "Open another computer");
+    theme::group(ui, |ui| theme::block(ui, |ui| {
+        let l = theme::small(ui, "Its name, as on the page of the server");
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
             let name = app.typed.machine.trim().to_string();
-            let ready = !name.is_empty() && app.busy.is_none();
-            if ui.add_enabled_ui(ready, |ui| ui.button("Open it").clicked()).inner || ready && theme::entered(ui, &r) {
+            let ready = !name.is_empty() && !app.doing(|j| matches!(j, Job::View(..)));
+            let open = ui.add_enabled_ui(ready, |ui| ui.button("Open it").clicked()).inner;
+            which(ui, "view", &app.state.places, &mut app.view_at, None);
+            let r = theme::input(ui, &mut app.typed.machine, "", false, ui.available_width()).labelled_by(l.id);
+            if open || ready && theme::entered(ui, &r) {
                 let at = app.view_at.clone().unwrap_or_else(|| app.state.places[0].url.clone());
                 app.job(Job::View(name, at), "Opening");
             }
-            which(ui, "view", &app.state.places, &mut app.view_at, None);
         });
+    }));
+}
+
+/// One more server.
+pub fn join(app: &mut App, ctx: &Context) {
+    let ((go, stop), left) = theme::dialog(ctx, "join", "Join another server", 420.0, |ui| {
+        let enter = super::sharing::form(app, ui);
+        app.trouble(ui);
+        let ready = super::sharing::can_join(app);
+        theme::buttons(ui, |ui| {
+            let stop = ui.button("Cancel").clicked();
+            let go = ui.add_enabled_ui(ready, |ui| theme::primary(ui, "Join").clicked()).inner || ready && enter;
+            if super::sharing::joining(app) {
+                ui.add(Spinner::new().size(15.0));
+            }
+            (go, stop)
+        })
     });
+    if go {
+        super::sharing::join(app);
+    }
+    if stop || left {
+        app.close();
+    }
 }
 
 /// Chooses one of several servers. `all`: what to call none of them in particular, where that is

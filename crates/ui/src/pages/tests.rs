@@ -110,10 +110,14 @@ fn browsers_are_paired_and_removed() {
     click(&mut w, "Browsers");
     assert!(w.query_by_label(&fp).is_some());
     click(&mut w, "Remove");
-    assert_eq!(t.all().len(), 1, "asked again first");
-    click(&mut w, "Really remove?");
+    assert_eq!(t.all().len(), 1, "asked first");
+    click(&mut w, "Cancel");
+    assert!(w.query_by_label("Remove this browser?").is_none() && t.all().len() == 1);
+    click(&mut w, "Remove");
+    let sure = w.get_all_by_role_and_label(What::Button, "Remove").last().unwrap();
+    sure.click();
     until(&mut w, "it is gone", |w| w.query_by_label(&fp).is_none());
-    assert!(t.all().is_empty());
+    assert!(t.all().is_empty() && w.query_by_label("No browser is paired yet").is_some());
 
     click(&mut w, "Pair a browser");
     until(&mut w, "a code", |w| w.query_by_label("Copy the link").is_some());
@@ -125,7 +129,11 @@ fn browsers_are_paired_and_removed() {
     let new = wire::e2e::fingerprint(&[8; 32]);
     until(&mut w, "it was used", |w| w.query_by_label(&format!("Paired with {new}.")).is_some());
     click(&mut w, "Done");
+    until(&mut w, "it is in the list", |w| w.query_by_label(&new).is_some());
 
+    // Until it is open, what is below it moves.
+    w.run_steps(20);
+    click(&mut w, "Set a PIN");
     for (label, text) in [("New PIN, at least 6 characters", "246810"), ("Again", "246810")] {
         let f = w.get_by_role_and_label(What::PasswordInput, label);
         f.focus();
@@ -135,7 +143,40 @@ fn browsers_are_paired_and_removed() {
     click(&mut w, "Set the PIN");
     until(&mut w, "a PIN", |w| w.state().as_ref().unwrap().state.pin);
     assert!(client::pin::matches(&client::pin::stored(&dir).unwrap(), "246810"));
-    until(&mut w, "the fields are empty", |w| w.state().as_ref().unwrap().typed.pin.is_empty());
+    until(&mut w, "the dialog is closed", |w| w.state().as_ref().unwrap().dialog.is_none());
+    assert!(w.state().as_ref().unwrap().typed.pin.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nothing_moves_while_a_browser_is_removed() {
+    let (dir, path) = configured();
+    let t = Trust::new(&dir);
+    (1..=3).for_each(|n| t.add(&[n; 32], Role::Owner).unwrap());
+    let fp = [1, 2, 3].map(|n| wire::e2e::fingerprint(&[n; 32]));
+    let mut w = window(&path);
+    click(&mut w, "Browsers");
+    let place = |w: &Window, label: &str| w.get_by_label(label).rect().left_top();
+    let title = |w: &Window| w.get_all_by_label("Browsers").last().unwrap().rect();
+    let (top, first, second, pin) = (title(&w), place(&w, &fp[0]), place(&w, &fp[1]), place(&w, "PIN"));
+    w.get_all_by_role_and_label(What::Button, "Remove").nth(1).unwrap().click();
+    w.run_steps(3);
+    assert!(w.query_by_label_contains(&format!("{} can no longer open", fp[1])).is_some());
+    w.get_all_by_role_and_label(What::Button, "Remove").last().unwrap().click();
+    w.step();
+    w.step();
+    // The command is slower than two pictures.
+    assert_eq!((place(&w, &fp[1]), place(&w, "PIN")), (second, pin));
+    let mut last = pin.y;
+    until(&mut w, "it is gone", |w| w.query_by_label(&fp[1]).is_none());
+    w.run_steps(20);
+    for _ in 0..3 {
+        let now = place(&w, "PIN").y;
+        assert!(now <= last, "it only ever moves up");
+        last = now;
+        w.step();
+    }
+    assert_eq!((title(&w), place(&w, &fp[0]), place(&w, &fp[2])), (top, first, second), "the next one takes its place");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -146,7 +187,7 @@ fn shows_who_is_watching() {
     let held = config::lock(&dir).unwrap();
     config::load(&path).unwrap().servers()[0].set_state(None);
     let mut w = window(&path);
-    assert!(w.query_by_label("Stop sharing").is_some() && w.query_by_label("Nobody.").is_some());
+    assert!(w.query_by_label("Stop sharing").is_some() && w.query_by_label("Nobody").is_some());
     watching::save(&dir, vec![Watcher { fingerprint: "1234-abcd".into(), guest: true, by_login: false, since: 1, page: "https://a.example".into() }]);
     until(&mut w, "somebody watches", |w| w.query_by_label("1234-abcd").is_some());
     go(&mut w, Page::Settings);
@@ -167,11 +208,13 @@ fn the_only_server_can_be_left() {
     click(&mut w, "Servers");
     click(&mut w, "Leave");
     assert!(path.exists(), "asked again first");
-    click(&mut w, "Really leave it?");
+    click(&mut w, "Leave the server");
     until(&mut w, "it is left", |w| !w.state().as_ref().unwrap().state.joined);
     w.run_steps(3);
     assert!(!path.exists() && w.state().as_ref().unwrap().notice.is_none());
     assert!(w.query_by_label("Join a server").is_some() && w.query_by_label("Leave").is_none());
+    click(&mut w, "Join a server");
+    assert!(w.query_by_label("Address of the server").is_some());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -181,13 +224,14 @@ fn logs_and_logins_are_shown() {
     std::fs::write(dir.join("timing.log"), "first\n".to_string() + &"x\n".repeat(400) + "last").unwrap();
     let mut w = window(&path);
     go(&mut w, Page::More);
-    click(&mut w, "Show how long each step took");
+    click(&mut w, "Show the times");
     until(&mut w, "the log", |w| w.state().as_ref().unwrap().log.is_some());
     w.run_steps(3);
     assert!(w.state().as_ref().unwrap().log.as_ref().unwrap().starts_with("first") && w.query_by_label_contains("The last 300 lines").is_some());
 
-    w.get_by_role_and_label(What::DisclosureTriangle, "Make a user and a password").click();
-    w.run_ok();
+    click(&mut w, "Close");
+    assert!(w.state().as_ref().unwrap().log.is_none());
+    click(&mut w, "Make a login");
     for (what, label, text) in [(What::TextInput, "User", "me"), (What::PasswordInput, "New password", "long enough"), (What::PasswordInput, "Password again", "long enough")] {
         let f = w.get_by_role_and_label(what, label);
         f.focus();

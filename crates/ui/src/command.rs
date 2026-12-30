@@ -29,7 +29,6 @@ pub struct Running {
 
 #[derive(Debug, PartialEq)]
 pub enum Question {
-    #[cfg_attr(windows, expect(dead_code, reason = "the service asks in a terminal"))]
     Pin,
     Code,
 }

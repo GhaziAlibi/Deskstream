@@ -6,8 +6,10 @@
 mod app;
 mod autostart;
 mod command;
+mod glyph;
 mod icon;
 mod jobs;
+mod list;
 mod pages;
 mod theme;
 mod tray;
@@ -82,8 +84,8 @@ fn window(path: PathBuf, notice: Option<String>) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Deskstream")
             .with_app_id("deskstream")
-            .with_inner_size([820.0, 620.0])
-            .with_min_inner_size([620.0, 460.0])
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([700.0, 480.0])
             .with_icon(egui::IconData { rgba: icon::draw(64, icon::Look::On), width: 64, height: 64 }),
         ..Default::default()
     };
