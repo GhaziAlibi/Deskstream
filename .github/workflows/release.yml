@@ -50,7 +50,7 @@ jobs:
             container: ubuntu:24.04
             install: |
               apt-get update
-              apt-get install -y curl ca-certificates git build-essential cmake pkg-config libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libopus-dev libdrm-dev libva-dev libegl-dev libgles-dev
+              apt-get install -y curl ca-certificates git zstd build-essential cmake pkg-config libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libopus-dev libdrm-dev libva-dev libegl-dev libgles-dev
               # For SDL, which this Ubuntu does not have.
               apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libpulse-dev libasound2-dev
               curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -63,6 +63,14 @@ jobs:
         run: ${{ matrix.install }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: What the libraries depend on
+        id: libraries
+        run: echo "key=$(.github/libraries.sh key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: ${{ matrix.name }}-${{ steps.libraries.outputs.key }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: ${{ matrix.name }}-${{ steps.libraries.outputs.key }}-
       - run: cargo test --release --locked ${{ matrix.features }}
       - run: cargo build --release --locked -p client -p viewer -p ui ${{ matrix.features }}
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
@@ -76,6 +84,8 @@ jobs:
           mkdir -p "out/$NAME"
           cp target/release/deskstream target/release/deskstream-view target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
           tar -czf "out/$NAME.tar.gz" -C out "$NAME"
+      - name: Keep only the libraries for the next time
+        run: .github/libraries.sh only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.name }}
@@ -95,6 +105,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake zip nsis gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
+      - name: What the libraries depend on
+        id: libraries
+        run: echo "key=$(.github/libraries.sh key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: windows-${{ steps.libraries.outputs.key }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: windows-${{ steps.libraries.outputs.key }}-
       - run: cargo build --release --locked -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
       - name: Pack
@@ -103,6 +121,8 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/deskstream{,-view,-ui}.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
           (cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64)
           makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+      - name: Keep only the libraries for the next time
+        run: .github/libraries.sh only --target x86_64-pc-windows-gnu
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
@@ -189,13 +209,22 @@ jobs:
           echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: What the libraries depend on
+        id: libraries
+        run: echo "key=$(.github/libraries.sh key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/builder/libraries
+          key: aur-${{ steps.libraries.outputs.key }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: aur-${{ steps.libraries.outputs.key }}-
       - name: Build and start both
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cp -r deploy/aur /home/builder/aur
-          chown -R builder: /home/builder/aur
-          runuser -u builder -- env HOME=/home/builder /home/builder/aur/prepare.sh "$VERSION" /home/builder/out
+          mkdir -p /home/builder/source /home/builder/libraries
+          cp -r .github deploy /home/builder/source/
+          chown -R builder: /home/builder/source /home/builder/libraries
+          runuser -u builder -- env HOME=/home/builder LIBRARIES=/home/builder/libraries /home/builder/source/deploy/aur/prepare.sh "$VERSION" /home/builder/out
           cp -r /home/builder/out out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
