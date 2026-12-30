@@ -1,4 +1,4 @@
-use crate::{allow::Allowed, config::Config, login::Login, store::Store};
+use crate::{allow::{Allowed, List}, config::Config, login::Login, store::Store};
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::{
@@ -218,6 +218,15 @@ pub async fn webtransport(relay: Arc<Relay>, incoming: quinn::Incoming, guard: G
     res
 }
 
+/// A task that ends with what it belongs to.
+struct Stops(tokio::task::JoinHandle<()>);
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn refuse(text: impl Into<String>) -> AuthResult {
     AuthResult { error: Some(text.into()), ..Default::default() }
 }
@@ -261,6 +270,31 @@ where
         p.w.shutdown().await?;
         return Ok(());
     }
+
+    // Whoever is on one of the lists gets an answer. Which one it is matters from here on.
+    let list = if browser { List::Watch } else { List::Stream };
+    let ip = guard.1;
+    let _barrier = match relay.allowed.clone().filter(|_| p.door == Door::Quic) {
+        Some(a) if !a.has(list, ip) => {
+            let what = if browser { "watch" } else { "stream" };
+            let url = relay.cfg.public_url.as_deref().unwrap_or("the page");
+            let r = AuthResult { elsewhere: true, ..refuse(format!("The address {ip} may not {what} over a direct connection. Allow it on {url}")) };
+            frame::write_json(&mut p.w, &r).await?;
+            p.w.shutdown().await?;
+            return Ok(());
+        }
+        // Taken off the list later, it has to go. Everything else ends by itself then.
+        Some(a) => {
+            let link = p.link.clone();
+            Some(Stops(tokio::spawn(async move {
+                while a.has(list, ip) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                link.close(3, "this address is not allowed any more");
+            })))
+        }
+        None => None,
+    };
 
     let logged_in = relay.login.as_ref().is_none_or(|l| a.login.as_deref().is_some_and(|t| l.accepts(t)));
     // Never without a login, see `config::load`.

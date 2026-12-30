@@ -1,7 +1,7 @@
 //! The viewer page, and WebSocket for networks that block UDP.
 
 use crate::{
-    allow::Change,
+    allow::{Change, List},
     config::Net,
     login::{self, Outcome},
     relay::{self, Door, Guard, Link, MAX_PENDING, MAX_PROXY, Peer, Relay},
@@ -189,8 +189,10 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let Some(allowed) = allowed {
             let ip = from();
-            let yours = (!allowed.has(ip)).then(|| Net::of(ip).to_string());
-            let body = serde_json::json!({ "ips": allowed.list(), "yours": yours }).to_string();
+            let show = |l| serde_json::json!({ "ips": allowed.list(l), "yours": (!allowed.has(l, ip)).then(|| Net::of(ip).to_string()) });
+            // Without direct video, no browser connects there.
+            let watch = relay.cfg.direct_video.map(|_| show(List::Watch));
+            let body = serde_json::json!({ "stream": show(List::Stream), "watch": watch }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let (Some(at), "/worker.js", true) = (relay.cfg.direct_video, path, relay.login.as_ref().is_some_and(|l| l.ticket(header("cookie")).is_some())) {
             let (_, ty, body) = FILES.iter().find(|f| f.0 == path).unwrap();

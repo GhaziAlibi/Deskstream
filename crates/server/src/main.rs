@@ -124,10 +124,10 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
         None => eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
     }
     if let Some(a) = &relay.allowed {
-        let list = a.list();
-        eprintln!("computers can connect directly from {}", if list.is_empty() { "nowhere, until an address is allowed on the page".into() } else { list.join(", ") });
+        let from = |l| Some(a.list(l).join(", ")).filter(|l| !l.is_empty()).unwrap_or("nowhere, until an address is allowed on the page".into());
+        eprintln!("computers can connect directly from {}", from(allow::List::Stream));
         if let Some(at) = relay.cfg.direct_video {
-            eprintln!("so can browsers that have logged in, at {at}, for the picture");
+            eprintln!("browsers that have logged in can watch directly, at {at}, from {}", from(allow::List::Watch));
         }
     }
     if let Some(l) = &relay.cfg.login {

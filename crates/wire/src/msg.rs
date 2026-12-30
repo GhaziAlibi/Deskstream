@@ -57,6 +57,9 @@ pub struct AuthResult {
     /// those who log in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub login: bool,
+    /// Refused only because this address may not do that past the proxy. It may through the proxy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 #[derive(Serialize, Deserialize)]

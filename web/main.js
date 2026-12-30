@@ -162,51 +162,58 @@ async function showHome() {
   $('logout').hidden = !base.ticket;
   recording.list();
   $('allowed').hidden = !base.allowed || !base.ticket;
-  $('direct').hidden = !base.direct;
   $('direct-on').checked = direct.on;
   if (!$('allowed').hidden) listAllowed();
   show('home');
   if (all.length || base.loginOpens) send('list', base);
 }
 
-/** The addresses from which computers may connect directly to a server that is behind a proxy. */
+/** The addresses that may connect directly to a server that is behind a proxy: to stream, and to watch. */
 async function listAllowed() {
-  const r = await fetch('allowed', { cache: 'no-store' }).catch(() => null);
-  if (!r?.ok) { $('allowed-error').textContent = 'The list could not be loaded. Reload the page.'; return; }
-  const { ips, yours } = await r.json();
-  $('allowed-list').replaceChildren(...ips.map((ip) => {
-    const li = document.createElement('li'), remove = document.createElement('button');
-    remove.className = 'act danger';
-    remove.title = 'Remove';
-    const calm = () => { delete remove.dataset.sure; remove.replaceChildren(icon('bin')); remove.setAttribute('aria-label', `Remove ${ip}`); };
-    calm();
-    remove.onblur = calm;
-    remove.onclick = () => {
-      if (remove.dataset.sure) return changeAllowed({ remove: ip });
-      remove.dataset.sure = 1; remove.textContent = 'Remove?'; remove.setAttribute('aria-label', `Really remove ${ip}?`);
-    };
-    li.append(el('span', '', ip), remove);
-    return li;
-  }));
-  $('allowed-mine').hidden = !yours;
+  const r = await fetch('allowed', { cache: 'no-store' }).catch(() => null), all = r?.ok ? await r.json() : null;
+  let sixth = false;
+  for (const box of document.querySelectorAll('.allow')) {
+    const list = box.dataset.list, mine = box.querySelector('.mine');
+    if (!all) { box.querySelector('.error').textContent = 'The list could not be loaded. Reload the page.'; continue; }
+    box.hidden = !all[list];
+    if (box.hidden) continue;
+    const { ips, yours } = all[list];
+    box.querySelector('ul').replaceChildren(...ips.map((ip) => allowedRow(ip, () => changeAllowed(box, { remove: ip }))));
+    mine.hidden = !yours;
+    mine.textContent = `Allow this network, ${yours}`;
+    mine.onclick = () => changeAllowed(box, { add: yours });
+    sixth ||= !!yours?.includes(':');
+  }
   // The direct address answers only over the one or the other.
-  $('allowed-other').hidden = !(yours?.includes(':') && base.direct && !base.direct.origin.includes('['));
-  $('allowed-mine').textContent = `Allow this network, ${yours}`;
-  $('allowed-mine').onclick = () => changeAllowed({ add: yours });
+  $('allowed-other').hidden = !(sixth && base.direct && !base.direct.origin.includes('['));
 }
-async function changeAllowed(d) {
-  const r = await post('allowed', d).catch(() => null);
-  $('allowed-error').textContent = r?.ok ? '' : r?.status === 422 ? await r.text() : 'The server did not accept this. Reload the page and try again.';
-  $('allowed-ip').setAttribute('aria-invalid', !r?.ok);
+function allowedRow(ip, gone) {
+  const li = document.createElement('li'), remove = document.createElement('button');
+  remove.className = 'act danger';
+  remove.title = 'Remove';
+  const calm = () => { delete remove.dataset.sure; remove.replaceChildren(icon('bin')); remove.setAttribute('aria-label', `Remove ${ip}`); };
+  calm();
+  remove.onblur = calm;
+  remove.onclick = () => {
+    if (remove.dataset.sure) return gone();
+    remove.dataset.sure = 1; remove.textContent = 'Remove?'; remove.setAttribute('aria-label', `Really remove ${ip}?`);
+  };
+  li.append(el('span', '', ip), remove);
+  return li;
+}
+async function changeAllowed(box, d) {
+  const r = await post('allowed', { list: box.dataset.list, ...d }).catch(() => null);
+  box.querySelector('.error').textContent = r?.ok ? '' : r?.status === 422 ? await r.text() : 'The server did not accept this. Reload the page and try again.';
+  box.querySelector('input.field').setAttribute('aria-invalid', !r?.ok);
   if (r?.ok) await listAllowed();
   return r?.ok;
 }
 $('direct-on').onchange = () => { direct.on = $('direct-on').checked; };
-$('allowed-form').onsubmit = async (e) => {
+for (const box of document.querySelectorAll('.allow')) box.querySelector('form').onsubmit = async (e) => {
   e.preventDefault();
-  const ip = $('allowed-ip').value.trim();
-  if (ip && await changeAllowed({ add: ip })) $('allowed-ip').value = '';
-  $('allowed-ip').focus();
+  const field = box.querySelector('input.field'), ip = field.value.trim();
+  if (ip && await changeAllowed(box, { add: ip })) field.value = '';
+  field.focus();
 };
 
 function machineRow(m) {

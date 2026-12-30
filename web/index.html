@@ -78,17 +78,19 @@
   #pair { display: grid; gap: .6rem; margin-top: .9rem; }
   #pair button { margin-top: 0; }
   #pair .error { color: var(--bad); }
-  #allowed-form { display: grid; gap: .6rem; margin-top: .9rem; }
-  #allowed-form button { margin-top: 0; }
+  .allow { margin-top: 1.25rem; }
+  .allow h3 { font-size: .9375rem; font-weight: 600; margin: 0; }
+  .allow form { display: grid; gap: .6rem; margin-top: .9rem; }
+  .allow form button { margin-top: 0; }
   #allowed .error { color: var(--bad); }
   #direct { display: flex; align-items: start; gap: .6rem; margin-top: .9rem; color: var(--dim); cursor: pointer; }
   #direct input { flex: none; width: 1.1rem; height: 1.1rem; margin: .15rem 0 0; accent-color: var(--accent); }
   #direct strong { display: block; color: var(--fg); font-weight: 600; }
   #allowed-other { margin-top: .9rem; }
-  #allowed-list { margin-top: .6rem; }
-  #allowed-list:empty { display: none; }
-  #allowed-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  #allowed-list .act { flex: none; margin: 0; }
+  .allow ul { margin-top: .6rem; }
+  .allow ul:empty { display: none; }
+  .allow li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .allow li .act { flex: none; margin: 0; }
   #code { font: 1.25rem ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
   #test-result { display: grid; gap: .5rem; margin-top: .9rem; font-variant-numeric: tabular-nums; }
   #test-result:empty { display: none; }
@@ -261,16 +263,31 @@
     </section>
     <section id="allowed" aria-labelledby="allowed-title" hidden>
       <h2 id="allowed-title">Allowed IPs</h2>
-      <p>Computers at these addresses can connect straight to the server, which is faster. All others get no answer there.</p>
-      <label id="direct" hidden><input id="direct-on" type="checkbox"><span><strong>Direct video</strong> The picture skips the proxy too when you watch from one of them.</span></label>
-      <ul id="allowed-list"></ul>
-      <form id="allowed-form">
-        <input id="allowed-ip" class="field" aria-label="IP address to allow" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allowed-error">
-        <p id="allowed-error" class="error" role="alert"></p>
-        <button>Allow</button>
-      </form>
+      <p>These can connect straight to the server, which is faster. All others get no answer there.</p>
+      <div class="allow" data-list="stream">
+        <h3 id="allow-stream-title">Who streams</h3>
+        <p>Computers that share their screen.</p>
+        <ul aria-labelledby="allow-stream-title"></ul>
+        <form>
+          <input class="field" aria-label="IP address: who streams" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allow-stream-error">
+          <p id="allow-stream-error" class="error" role="alert"></p>
+          <button>Allow</button>
+        </form>
+        <button class="mine" hidden></button>
+      </div>
+      <div class="allow" data-list="watch">
+        <h3 id="allow-watch-title">Who watches and controls</h3>
+        <p>Browsers that have logged in.</p>
+        <label id="direct"><input id="direct-on" type="checkbox"><span><strong>Direct video</strong> Off: this browser watches through the proxy.</span></label>
+        <ul aria-labelledby="allow-watch-title"></ul>
+        <form>
+          <input class="field" aria-label="IP address: who watches and controls" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="203.0.113.7" maxlength="64" aria-describedby="allow-watch-error">
+          <p id="allow-watch-error" class="error" role="alert"></p>
+          <button>Allow</button>
+        </form>
+        <button class="mine" hidden></button>
+      </div>
       <p id="allowed-other" hidden>Direct connections need the IPv4 address of this network. This page was opened over IPv6, so type the IPv4 address in.</p>
-      <button id="allowed-mine" hidden></button>
     </section>
     <section aria-labelledby="fp-title">
       <h2 id="fp-title">This browser’s fingerprint</h2>

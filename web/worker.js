@@ -157,6 +157,12 @@ async function connect(m, role, extra = {}) {
   const sig = await sign(m.identity, 'ds/relay/v1', concat(text(`${domain}\0${role}\0`), unb64(nonce)));
   await net.io.writeJson({ role, key: b64(await publicKey(m.identity)), sig: b64(sig), login: m.ticket, ...extra });
   const r = await net.io.readJson();
+  // On the list of those who stream, but not of those who watch.
+  if (!r.ok && net.direct && r.elsewhere) {
+    net.close();
+    deaf = performance.now() + 60000;
+    return connect({ ...m, direct: null }, role, extra);
+  }
   if (!r.ok) { net.close(); throw Object.assign(new Error(r.error ?? 'The relay refused.'), { login: r.login }); }
   return [net, r];
 }
@@ -297,7 +303,7 @@ class Viewer {
         post(m.t, m);
         if (m.t === 'info' && this.m.direct && !this.net.direct && !told) {
           told = true;
-          post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network, or turn direct video off.' });
+          post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network to watch, or turn direct video off.' });
         }
       }
     }
