@@ -978,7 +978,7 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
     let mut later = None;
     let mut at = None;
     #[cfg(windows)]
-    let mut front = (Instant::now(), false);
+    let (mut front, mut used) = ((Instant::now(), false), false);
     loop {
         let next = match later.take() {
             Some(x) => Some(x),
@@ -999,6 +999,12 @@ async fn input_task(sh: Arc<Shared>, mut inj: Option<media::Injector>, mut rx: m
             }
             inj.select(shown);
             at = Some(shown);
+        }
+        // Not for those who only watch, as some games look at what is plugged in.
+        #[cfg(windows)]
+        if let Some(inj) = &mut inj {
+            used = (used || matches!(next, Some((_, ev)) if ev != Input::ReleaseAll)) && !sh.viewers.lock().unwrap().is_empty();
+            inj.attend(used);
         }
         let Some((id, mut ev)) = next else { continue };
         let began = Instant::now();

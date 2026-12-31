@@ -1,6 +1,7 @@
-//! Desktop Duplication for the picture, WASAPI loopback for sound, SendInput for control.
+//! Desktop Duplication for the picture, WASAPI loopback for sound, SendInput for control, and devices of
+//! our own where they may be used.
 
-use crate::{Display, EncoderConfig, Options, mic::Player, test_pattern::Pattern, windows_mf::Encoder};
+use crate::{Display, EncoderConfig, Options, mic::Player, test_pattern::Pattern, windows_hid::Hands, windows_mf::Encoder};
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     sync::{
@@ -191,7 +192,7 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
     let names = screens.iter().map(|s| Ok(unsafe { s.1.GetDesc()? }.DeviceName)).collect::<Result<Vec<_>>>()?;
     let displays = rects.iter().map(|r| Display { width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }).collect();
     let pipe = Pipe::of_output(screens, displays, n)?;
-    Ok((pipe, opt.input.then_some(Injector { names, rects, at: n, looked: Instant::now() })))
+    Ok((pipe, opt.input.then_some(Injector { names, rects, at: n, looked: Instant::now(), hands: opt.devices.then(Hands::new) })))
 }
 
 /// Windows has no system button that ends a capture.
@@ -492,6 +493,8 @@ pub struct Injector {
     at: usize,
     /// When the place of the display was last asked for.
     looked: Instant,
+    /// Goes before SendInput, which many games do not hear.
+    hands: Option<Hands>,
 }
 
 /// Where a display is now, among all of them.
@@ -555,15 +558,28 @@ impl Injector {
         INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
     }
 
-    /// Windows wants positions as a fraction of all displays together.
-    fn move_to(&mut self, x: u16, y: u16) -> INPUT {
+    /// To be called again and again, with whether anybody watches.
+    pub fn attend(&mut self, someone: bool) {
+        if let Some(h) = &mut self.hands {
+            h.attend(someone);
+        }
+    }
+
+    /// The point on the display, and the display.
+    fn point(&mut self, x: u16, y: u16) -> (f64, f64, RECT) {
         if self.looked.elapsed() > Duration::from_millis(200) {
             self.look();
         }
-        let m = |i| unsafe { GetSystemMetrics(i) } as f64;
-        let r = &self.rects[self.at];
+        let r = self.rects[self.at];
         let px = r.left as f64 + x as f64 / 65535.0 * (r.right - r.left - 1) as f64;
         let py = r.top as f64 + y as f64 / 65535.0 * (r.bottom - r.top - 1) as f64;
+        (px, py, r)
+    }
+
+    /// Windows wants positions as a fraction of all displays together.
+    fn move_to(&mut self, x: u16, y: u16) -> INPUT {
+        let m = |i| unsafe { GetSystemMetrics(i) } as f64;
+        let (px, py, _) = self.point(x, y);
         let f = |p: f64, from: f64, size: f64| (((p - from + 0.5) / size) * 65536.0) as i32;
         self.mouse(
             f(px, m(SM_XVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN)),
@@ -573,7 +589,42 @@ impl Injector {
         )
     }
 
+    /// Moves with the device. Windows ties its positions to the main display, which is the one at 0, 0.
+    fn device_to(&mut self, x: u16, y: u16) -> bool {
+        if !self.hands.as_ref().is_some_and(Hands::ready) {
+            return false;
+        }
+        let (px, py, r) = self.point(x, y);
+        let f = |p: f64, size: i32| ((p + 0.5) / size as f64 * 32768.0) as u16;
+        (r.left, r.top) == (0, 0) && self.hands.as_mut().is_some_and(|h| h.place(f(px, r.right), f(py, r.bottom)))
+    }
+
+    /// Gives it to the devices, and returns what is left for SendInput.
+    fn by_device(&mut self, ev: Input) -> Option<Input> {
+        let done = match ev {
+            Input::Move { x, y } => self.device_to(x, y),
+            Input::Button { button: button @ 0..=4, down, pos } if self.hands.is_some() => {
+                if let Some((x, y)) = pos
+                    && !self.device_to(x, y)
+                {
+                    let to = self.move_to(x, y);
+                    send(&[to]);
+                }
+                let done = self.hands.as_mut()?.button(button, down);
+                return (!done).then_some(Input::Button { button, down, pos: None });
+            }
+            _ => match (&mut self.hands, ev) {
+                (Some(h), Input::Relative { dx, dy }) => h.relative(dx, dy),
+                (Some(h), Input::Wheel { dx, dy }) => h.wheel(dy.saturating_neg(), dx),
+                (Some(h), Input::Key { code, down, repeat }) => h.key(code, down, repeat),
+                _ => false,
+            },
+        };
+        (!done).then_some(ev)
+    }
+
     pub async fn apply(&mut self, ev: Input) -> Result<()> {
+        let Some(ev) = self.by_device(ev) else { return Ok(()) };
         let mut out = vec![];
         match ev {
             Input::Move { x, y } => out.push(self.move_to(x, y)),
@@ -615,13 +666,17 @@ impl Injector {
             }
             Input::ReleaseAll => {}
         }
-        // Windows refuses input from another desktop than the one shown, such as that of the lock screen.
-        // This thread can have been on any, as nothing ties this to one thread.
-        let sent = unsafe { SendInput(&out, size_of::<INPUT>() as i32) } as usize;
-        if sent < out.len() && follow_desktop() {
-            unsafe { SendInput(&out[sent..], size_of::<INPUT>() as i32) };
-        }
+        send(&out);
         Ok(())
+    }
+}
+
+fn send(out: &[INPUT]) {
+    // Windows refuses input from another desktop than the one shown, such as that of the lock screen.
+    // This thread can have been on any, as nothing ties this to one thread.
+    let sent = unsafe { SendInput(out, size_of::<INPUT>() as i32) } as usize;
+    if sent < out.len() && follow_desktop() {
+        unsafe { SendInput(&out[sent..], size_of::<INPUT>() as i32) };
     }
 }
 
@@ -813,6 +868,8 @@ fn speak(name: &str, active: &AtomicBool, stop: &AtomicBool, player: &Mutex<Play
 mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};
+    use windows::Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, UI::Input::*};
+    use windows::core::w;
     use windows::Win32::Graphics::Gdi::{CDS_TYPE, ChangeDisplaySettingsW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH};
 
     /// cargo test -p media -- --ignored positions
@@ -822,7 +879,7 @@ mod tests {
         let mut name = [0; 32];
         name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()).for_each(|(to, c)| *to = c);
         let before = place(&name).expect("a display");
-        let mut inj = Injector { names: vec![name], rects: vec![before], at: 0, looked: Instant::now() };
+        let mut inj = Injector { names: vec![name], rects: vec![before], at: 0, looked: Instant::now(), hands: None };
         let mode = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
             dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
@@ -841,5 +898,292 @@ mod tests {
         assert!(matches!(moved, Poll::Ready(Ok(()))));
         read.unwrap();
         assert!((p.x - 400).abs() < 3 && (p.y - 300).abs() < 3, "{p:?}, and before {before:?}");
+    }
+
+    /// A window that hears devices as games do, and what a hook sees of the same input.
+    struct Game {
+        window: HWND,
+    }
+
+    #[derive(Debug, PartialEq, Clone)]
+    enum Heard {
+        /// Name of the device, scan code, E0, E1, let go.
+        Key(String, u16, bool, bool, bool),
+        /// Name of the device, position, whether it is absolute, buttons and wheels, and their data.
+        Mouse(String, i32, i32, bool, u16, i16),
+        /// Whether the hook was told that a program made it.
+        Hook(bool),
+    }
+
+    static HOOKED: Mutex<Vec<Heard>> = Mutex::new(vec![]);
+
+    unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+            HOOKED.lock().unwrap().push(Heard::Hook(k.flags.contains(LLKHF_INJECTED)));
+            CallNextHookEx(None, code, w, l)
+        }
+    }
+
+    unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            let m = &*(l.0 as *const MSLLHOOKSTRUCT);
+            HOOKED.lock().unwrap().push(Heard::Hook(m.flags & LLMHF_INJECTED != 0));
+            CallNextHookEx(None, code, w, l)
+        }
+    }
+
+    impl Game {
+        fn new() -> Self {
+            unsafe {
+                let window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, w!("STATIC"), w!("game"), WS_POPUP, 0, 0, 5000, 5000, None, None, None, None).unwrap();
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                let device = |usage| RAWINPUTDEVICE { usUsagePage: 1, usUsage: usage, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+                RegisterRawInputDevices(&[device(2), device(6)], size_of::<RAWINPUTDEVICE>() as u32).unwrap();
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), None, 0).unwrap();
+                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).unwrap();
+                Self { window }
+            }
+        }
+
+        /// Where games are. Windows does not call the hooks of a program there that hears devices, and
+        /// makes one that is not there wait for the mouse.
+        fn to_front(&self) {
+            let began = Instant::now();
+            while unsafe { GetForegroundWindow() } != self.window {
+                assert!(began.elapsed() < Duration::from_secs(5), "another window is in front");
+                // While Alt is held, Windows lets any program do this.
+                let mut inj = injector(None);
+                apply(&mut inj, Input::Key { code: 56, down: true, repeat: false });
+                let _ = unsafe { SetForegroundWindow(self.window) };
+                apply(&mut inj, Input::Key { code: 56, down: false, repeat: false });
+                self.hear(100);
+            }
+        }
+
+        /// What comes in, until nothing did for this time.
+        fn hear(&self, ms: u64) -> Vec<Heard> {
+            let (mut last, mut all) = (Instant::now(), vec![]);
+            while last.elapsed() < Duration::from_millis(ms) {
+                let mut m = MSG::default();
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    last = Instant::now();
+                    if m.message == WM_INPUT {
+                        all.push(raw(m.lParam));
+                    }
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            all.append(&mut HOOKED.lock().unwrap());
+            all
+        }
+    }
+
+    impl Drop for Game {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.window) }.unwrap();
+        }
+    }
+
+    fn raw(l: LPARAM) -> Heard {
+        let mut r = RAWINPUT::default();
+        let mut n = size_of::<RAWINPUT>() as u32;
+        unsafe {
+            GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some((&raw mut r).cast()), &mut n, size_of::<RAWINPUTHEADER>() as u32);
+            let name = if r.header.hDevice.is_invalid() { String::new() } else { crate::windows_hid::device_name(r.header.hDevice) };
+            if r.header.dwType == RIM_TYPEKEYBOARD.0 {
+                let k = r.data.keyboard;
+                Heard::Key(name, k.MakeCode, k.Flags & 2 != 0, k.Flags & 4 != 0, k.Flags & 1 != 0)
+            } else {
+                let m = r.data.mouse;
+                let b = m.Anonymous.Anonymous;
+                Heard::Mouse(name, m.lLastX, m.lLastY, m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0, b.usButtonFlags, b.usButtonData as i16)
+            }
+        }
+    }
+
+    fn injector(hands: Option<Hands>) -> Injector {
+        let mut name = [0; 32];
+        name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()).for_each(|(to, c)| *to = c);
+        Injector { names: vec![name], rects: vec![place(&name).expect("a display")], at: 0, looked: Instant::now(), hands }
+    }
+
+    fn apply(inj: &mut Injector, ev: Input) {
+        let done = std::pin::pin!(inj.apply(ev)).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(done, Poll::Ready(Ok(()))));
+    }
+
+    fn with_devices() -> Injector {
+        let mut inj = injector(Some(Hands::new()));
+        let began = Instant::now();
+        while !inj.hands.as_ref().unwrap().ready() {
+            assert!(began.elapsed() < Duration::from_secs(60), "no devices");
+            inj.attend(true);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("ready after {:?}", began.elapsed());
+        inj
+    }
+
+    /// As administrator, with the driver installed: cargo test -p media -- --ignored --test-threads 1 devices
+    #[test]
+    #[ignore = "needs the driver, and takes over mouse and keyboard for a moment"]
+    fn devices_are_heard_by_games() {
+        let game = Game::new();
+        game.hear(300);
+
+        // What it is all about: a game sees no device behind what programs send.
+        let mut inj = injector(None);
+        apply(&mut inj, Input::Key { code: 30, down: true, repeat: false });
+        apply(&mut inj, Input::Key { code: 30, down: false, repeat: false });
+        let h = game.hear(200);
+        assert!(h.contains(&Heard::Key(String::new(), 0x1E, false, false, false)) && h.contains(&Heard::Hook(true)), "{h:?}");
+
+        let mut inj = with_devices();
+        game.hear(300);
+        apply(&mut inj, Input::Key { code: 30, down: true, repeat: false });
+        apply(&mut inj, Input::Key { code: 30, down: false, repeat: false });
+        apply(&mut inj, Input::Relative { dx: 1, dy: 1 });
+        let h = game.hear(200);
+        assert!(h.iter().filter(|h| **h == Heard::Hook(false)).count() == 3 && !h.contains(&Heard::Hook(true)), "{h:?}");
+
+        game.to_front();
+        let mut wrong = vec![];
+        let ours = |n: &str, product: &str| n.to_uppercase().contains(&format!("VID_4453&PID_{product}"));
+        let mut go = |what: &str, evs: &[Input], want: &mut dyn FnMut(&[Heard]) -> bool| {
+            for ev in evs {
+                apply(&mut inj, *ev);
+            }
+            let h = game.hear(60);
+            let ours = h.iter().all(|h| match h {
+                Heard::Key(n, ..) => ours(n, "0001"),
+                Heard::Mouse(n, ..) => ours(n, "0002"),
+                Heard::Hook(_) => true,
+            });
+            if h.is_empty() || !ours || !want(&h) {
+                wrong.push(format!("{what}: {h:?}"));
+            }
+        };
+
+        // Every key gives the same scan code as with SendInput.
+        for code in (1..=127).filter(|c| scancode(*c).is_some_and(|_| !(113..=115).contains(c))) {
+            let (sc, ext) = scancode(code).unwrap();
+            let evs = [Input::Key { code, down: true, repeat: false }, Input::Key { code, down: true, repeat: true }, Input::Key { code, down: false, repeat: false }];
+            go(&format!("key {code}"), &evs, &mut |h| {
+                let mut keys: Vec<_> = h.iter().filter_map(|h| if let Heard::Key(_, sc, e0, e1, up) = h { Some((*sc, *e0, *e1, *up)) } else { None }).collect();
+                // Real keyboards put a shift around some keys that is none, and so does Windows for this one.
+                keys.retain(|k| (k.0, k.1) != (0x2A, true));
+                // Windows keeps Print Screen going down to itself.
+                keys.ends_with(&[(sc, ext, false, true)]) && (code == 99 || keys == [(sc, ext, false, false), (sc, ext, false, true)])
+            });
+        }
+        go("pause", &[Input::Key { code: 119, down: true, repeat: false }, Input::Key { code: 119, down: false, repeat: false }], &mut |h| {
+            matches!(h[0], Heard::Key(_, 0x1D, false, true, false))
+        });
+
+        // Some keys open the Start menu and such.
+        game.to_front();
+        let mouse = |h: &[Heard]| h.iter().filter_map(|h| if let Heard::Mouse(_, x, y, abs, b, d) = h { Some((*x, *y, *abs, *b, *d)) } else { None }).collect::<Vec<_>>();
+        go("relative", &[Input::Relative { dx: 10, dy: -5 }, Input::Relative { dx: -300, dy: 1 }], &mut |h| {
+            mouse(h) == [(10, -5, false, 0, 0), (-300, 1, false, 0, 0)]
+        });
+        go("wheel", &[Input::Wheel { dx: 0, dy: -120 }, Input::Wheel { dx: 0, dy: 7 }], &mut |h| {
+            mouse(h) == [(0, 0, false, RI_MOUSE_WHEEL as u16, 120), (0, 0, false, RI_MOUSE_WHEEL as u16, -7)]
+        });
+        go("wheel sideways", &[Input::Wheel { dx: 120, dy: 0 }], &mut |h| mouse(h) == [(0, 0, false, RI_MOUSE_HWHEEL as u16, 120)]);
+        for (button, flag) in [(0, 0x1), (1, 0x10), (2, 0x4), (3, 0x40), (4, 0x100)] {
+            let evs = [true, false].map(|down| Input::Button { button, down, pos: None });
+            go(&format!("button {button}"), &evs, &mut |h| mouse(h).iter().map(|m| m.3).collect::<Vec<_>>() == [flag, flag << 1]);
+        }
+        let r = place(&name_of_first()).unwrap();
+        for (x, y) in [(0, 0), (65535, 65535), (32768, 32768), (0, 65535), (12345, 54321)] {
+            let mut p = POINT::default();
+            let want = [(x, r.right), (y, r.bottom)].map(|(v, size)| (v as f64 / 65535.0 * (size - 1) as f64).round() as i32);
+            go(&format!("position {x} {y} wants {want:?}"), &[Input::Move { x, y }], &mut |h| {
+                unsafe { GetCursorPos(&mut p) }.unwrap();
+                eprintln!("{want:?} {p:?}");
+                mouse(h).iter().all(|m| m.2) && (p.x - want[0]).abs() <= 1 && (p.y - want[1]).abs() <= 1
+            });
+        }
+        // With the position of a click, both go through the device.
+        go("click at", &[Input::Button { button: 0, down: true, pos: Some((20000, 20000)) }, Input::Button { button: 0, down: false, pos: None }], &mut |h| {
+            mouse(h).iter().map(|m| (m.2, m.3)).collect::<Vec<_>>() == [(true, 0), (false, 1), (false, 2)]
+        });
+        // On another display, the position comes from SendInput and the click still from the device.
+        inj.names[0] = [0; 32];
+        inj.rects[0] = RECT { left: 10, top: 10, right: 500, bottom: 500 };
+        apply(&mut inj, Input::Button { button: 0, down: true, pos: Some((0, 0)) });
+        apply(&mut inj, Input::Button { button: 0, down: false, pos: None });
+        let mut h = game.hear(60);
+        h.retain(|h| matches!(h, Heard::Mouse(..)));
+        if !matches!(&h[..], [Heard::Mouse(a, .., true, 0, _), Heard::Mouse(b, .., 1, _), Heard::Mouse(c, .., 2, _)] if a.is_empty() && ours(b, "0002") && ours(c, "0002")) {
+            wrong.push(format!("other display: {h:?}"));
+        }
+
+        // The way through the driver costs next to nothing.
+        let mut took: Vec<_> = (0..200)
+            .map(|i| {
+                let began = Instant::now();
+                apply(&mut inj, Input::Relative { dx: if i % 2 == 0 { 5 } else { -5 }, dy: 0 });
+                let mut m = MSG::default();
+                while m.message != WM_INPUT && began.elapsed() < Duration::from_millis(500) {
+                    let _ = unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) };
+                }
+                began.elapsed()
+            })
+            .collect();
+        took.sort();
+        eprintln!("median {:?}, 99% {:?}, longest {:?}", took[100], took[198], took[199]);
+        if took[100] > Duration::from_millis(5) {
+            wrong.push(format!("slow: {:?}", took[100]));
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    fn name_of_first() -> [u16; 32] {
+        injector(None).names[0]
+    }
+
+    fn held(key: VIRTUAL_KEY) -> bool {
+        unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+    }
+
+    /// Whoever holds a key when this program ends, however it does, does not hold it for ever, and the
+    /// pointer stays where it is.
+    #[test]
+    #[ignore = "needs the driver, and takes over mouse and keyboard for a moment"]
+    fn devices_let_go() {
+        if std::env::var_os("HOLD").is_some() {
+            let mut inj = with_devices();
+            apply(&mut inj, Input::Move { x: 32768, y: 32768 });
+            apply(&mut inj, Input::Key { code: 30, down: true, repeat: false });
+            apply(&mut inj, Input::Button { button: 2, down: true, pos: None });
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        for round in 0..5 {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "windows::tests::devices_let_go", "--nocapture"])
+                .env("HOLD", "1")
+                .spawn()
+                .unwrap();
+            let began = Instant::now();
+            while !(held(VK_A) && held(VK_RBUTTON)) {
+                assert!(began.elapsed() < Duration::from_secs(60), "never held");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at = || {
+                let mut p = POINT::default();
+                unsafe { GetCursorPos(&mut p) }.unwrap();
+                (p.x, p.y)
+            };
+            let before = at();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!held(VK_A) && !held(VK_RBUTTON), "still held in round {round}");
+            assert_eq!(at(), before, "the pointer moved in round {round}");
+        }
     }
 }

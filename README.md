@@ -238,6 +238,7 @@ server = "https://203.0.113.5:8443"
 enabled = true
 on_start = false        # share whenever Deskstream starts, and on Linux after every login
 allow_input = true      # mouse and keyboard
+input_devices = false   # Windows service: as a real keyboard and mouse, see below
 clipboard = false       # text, both ways
 files = false           # send files to and get them from Downloads/Deskstream
 microphone = false      # let a viewer speak into a microphone on this machine
@@ -284,6 +285,17 @@ deskstream service on             # `pair` for one more browser, `off` to remove
 ```
 
 The viewer then has a button for Ctrl+Alt+Del. This machine can do anything on the computer, so choose the PIN well. Files cannot be sent to it.
+
+### Games on Windows
+
+Many games ignore mouse and keyboard input that a program makes, and so does what they bring against cheating. For those, the service above can install a small driver. What viewers do then comes from a keyboard and a mouse that Windows treats like any other. They are plugged in when somebody first uses them, and removed a minute after the last viewer has left.
+
+**It is off, as an online game may refuse it or even ban you.** Read the rules of yours first. To turn it on, set `input_devices = true` in `C:\Program Files\Deskstream\service\client.toml` and run `deskstream service on` again. With `false`, the same removes it.
+
+- The driver runs outside the kernel and works with Secure Boot and Memory Integrity on. As it is not signed by Microsoft, the service makes a certificate on your computer, signs this driver with it, deletes the key, and lets Windows trust the certificate. `deskstream service off` removes all of it.
+- The devices call themselves "Deskstream keyboard" and "Deskstream mouse" and hide from nothing, so a game can see them. Some games also forbid playing from afar.
+- In games that turn the view with the mouse, use **Capture mouse** in the viewer.
+- On a display that is not the main one, only the position of the mouse still comes from a program.
 
 ### Several servers
 
@@ -404,6 +416,7 @@ After a release, the two AUR packages in `deploy/aur` are built from it and upda
 ```
 crates/wire      packets, error correction, encryption, messages
 crates/media     capture, encoding, sound, input; linux.c is the PipeWire and FFmpeg part, kms.c the login screen
+crates/input-driver  the driver for Windows behind the mouse and keyboard that games hear
 crates/net       connections to the relay, for the two below
 crates/client    deskstream, as a library for the window too
 crates/ui        deskstream-ui: the window and the icon beside the clock

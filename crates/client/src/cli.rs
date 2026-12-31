@@ -212,6 +212,9 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
         ["service", "pair"] => service::pair(),
         #[cfg(windows)]
         ["service", "off"] => service::off(),
+        // For tests: the driver alone, without a server.
+        #[cfg(windows)]
+        ["service", "driver", on @ ("on" | "off")] => service::driver(on == "on"),
         #[cfg(windows)]
         ["service", "main"] => service::main(),
         #[cfg(windows)]

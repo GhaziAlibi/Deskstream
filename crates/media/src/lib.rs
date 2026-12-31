@@ -17,9 +17,11 @@ pub use linux::{AudioCapture, Injector, Pipe, open, stopped_by_user};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_hid;
+#[cfg(windows)]
 mod windows_mf;
 #[cfg(windows)]
-pub use windows::{AudioCapture, Injector, Pipe, open, stopped_by_user};
+pub use {windows::{AudioCapture, Injector, Pipe, open, stopped_by_user}, windows_hid::try_devices};
 
 use std::path::PathBuf;
 pub use wire::packet::Codec;
@@ -32,6 +34,9 @@ pub struct Options {
     pub display: String,
     pub fps: u32,
     pub input: bool,
+    /// Use a keyboard and a mouse of our own, for games that do not hear programs. Only on Windows,
+    /// for administrators, with the driver installed.
+    pub devices: bool,
     /// "auto", "nvenc", "vaapi", "vulkan", "software" on Linux. Windows always uses Media Foundation.
     pub encoder: String,
     /// Render node, for machines with more than one GPU.

@@ -6,7 +6,7 @@
 //! The service itself runs apart from every screen. It starts a worker, with its own rights, in the
 //! session that the display shows, and a new one when another user's session is shown.
 
-use crate::{config, join, pair, pin, share};
+use crate::{config, driver, join, pair, pin, share};
 use anyhow::{Context, Result, bail};
 use std::{
     ffi::c_void,
@@ -23,10 +23,10 @@ use windows::{
             *,
         },
         System::{
-            Com::CoTaskMemFree, JobObjects::*, LibraryLoader::*, Registry::*, RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*,
+            JobObjects::*, LibraryLoader::*, Registry::*, RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*,
         },
         UI::{
-            Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+            Shell::FOLDERID_ProgramFiles,
             WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
         },
     },
@@ -35,15 +35,9 @@ use windows::{
 
 const NAME: PCWSTR = w!("Deskstream");
 
-/// Program Files\Deskstream. Asked from Windows, as anything a user sets could point elsewhere.
+/// Program Files\Deskstream.
 fn folder() -> Result<PathBuf> {
-    // SAFETY: the text is copied before it is freed.
-    unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
-        let s = p.to_string();
-        CoTaskMemFree(Some(p.as_ptr().cast()));
-        Ok(PathBuf::from(s?).join("Deskstream"))
-    }
+    Ok(driver::known(&FOLDERID_ProgramFiles)?.join("Deskstream"))
 }
 
 /// Key, PIN and browsers.
@@ -200,6 +194,21 @@ fn install(m: &Sc, exe: &Path) -> Result<()> {
     }
 }
 
+/// Installs the driver if the config wants it, and otherwise removes it.
+fn devices(cfg: &config::Config, me: &Path, exe: &Path) -> Result<()> {
+    if !cfg.share.input_devices {
+        return driver::remove();
+    }
+    let (from, to) = (me.with_file_name(driver::DLL), exe.with_file_name(driver::DLL));
+    if from != to {
+        std::fs::copy(&from, &to).with_context(|| format!("cannot copy {}", from.display()))?;
+    }
+    if driver::install(&to)? {
+        println!("Installed a driver, so that games hear the mouse and keyboard of viewers. To do without it, set input_devices = false in {} and run this again.\n", state()?.join("client.toml").display());
+    }
+    Ok(())
+}
+
 pub async fn on(address: Option<&str>) -> Result<()> {
     need_admin()?;
     let dir = state()?;
@@ -233,6 +242,11 @@ pub async fn on(address: Option<&str>) -> Result<()> {
         }
     }
     let cfg = config::load(&path)?;
+    // The service works without it, so this stops nothing.
+    if let Err(e) = devices(&cfg, &me, &exe) {
+        let what = if cfg.share.input_devices { "Some games will not hear the mouse and keyboard of viewers, as the driver for that cannot be installed" } else { "The driver for games is still there, as it cannot be removed" };
+        println!("{what}: {e:#}\n");
+    }
     cfg.servers().iter().for_each(config::Server::forget_state);
     install(&m, &exe)?;
     if !join::came_online(&cfg).await {
@@ -242,6 +256,13 @@ pub async fn on(address: Option<&str>) -> Result<()> {
     join::tell(&cfg, joined, "service")?;
     println!("After an update of deskstream, run this again: deskstream service on");
     Ok(())
+}
+
+/// The driver without the service.
+pub fn driver(on: bool) -> Result<()> {
+    need_admin()?;
+    private(&state()?)?;
+    if on { driver::install(&std::env::current_exe()?.with_file_name(driver::DLL)).map(drop) } else { driver::remove() }
 }
 
 pub fn pair() -> Result<()> {
@@ -264,6 +285,7 @@ pub fn off() -> Result<()> {
     stop(&s)?;
     // SAFETY: `s` is open.
     unsafe { DeleteService(s.0)? };
+    driver::remove().context("the service is gone, but not its driver")?;
     println!("Stopped. Its key, PIN and browsers stay in {}.", state()?.display());
     Ok(())
 }

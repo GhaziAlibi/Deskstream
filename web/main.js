@@ -1309,7 +1309,7 @@ function bind(c) {
     view.held[down ? 'add' : 'delete'](`b${e.button}`);
     emit(b);
   };
-  c.addEventListener('pointerdown', (e) => { document.activeElement?.blur(); c.setPointerCapture(e.pointerId); button(e, 1); });
+  c.addEventListener('pointerdown', (e) => { document.activeElement?.blur(); if (!locked()) c.setPointerCapture(e.pointerId); button(e, 1); });
   c.addEventListener('pointerup', (e) => button(e, 0));
   c.addEventListener('pointercancel', releaseAll);
   c.addEventListener('contextmenu', (e) => e.preventDefault());

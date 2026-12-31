@@ -157,6 +157,9 @@ pub struct Share {
     /// Without being asked: when the icon beside the clock starts and, with systemd, after a login.
     pub on_start: bool,
     pub allow_input: bool,
+    /// Windows, with the service: give it through devices of our own, which games hear. Off, as an online
+    /// game may ban for it.
+    pub input_devices: bool,
     pub clipboard: bool,
     pub files: bool,
     pub microphone: bool,
@@ -183,6 +186,7 @@ impl Default for Share {
             enabled: false,
             on_start: false,
             allow_input: false,
+            input_devices: false,
             clipboard: false,
             files: false,
             microphone: false,
@@ -453,7 +457,7 @@ pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
 /// Runs `$what` for every setting of `[share]`.
 macro_rules! settings {
     ($what:ident) => {
-        $what!(enabled on_start allow_input clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy timing_log)
+        $what!(enabled on_start allow_input input_devices clipboard files microphone microphone_device audio display resolution fps max_mbps min_scale codecs encoder gpu zero_copy timing_log)
     };
 }
 
@@ -577,6 +581,10 @@ impl Config {
             display: s.display.clone(),
             fps: s.fps,
             input: s.allow_input,
+            #[cfg(windows)]
+            devices: s.input_devices && crate::driver::ready(),
+            #[cfg(not(windows))]
+            devices: false,
             encoder: s.encoder.clone(),
             gpu: s.gpu.clone(),
             zero_copy: s.zero_copy,
@@ -624,6 +632,7 @@ pub fn template(url: &str, pin: Option<&str>) -> String {
 enabled = false         # nothing is shared until this is true
 on_start = false        # share whenever Deskstream starts, and on Linux after every login
 allow_input = false     # let viewers use the mouse and keyboard
+input_devices = false   # Windows service: as a real keyboard and mouse, for games. Online ones may ban you for it
 clipboard = false       # copy text between this machine and viewers
 files = false           # send files to and get them from Downloads/Deskstream
 microphone = false      # let a viewer speak into a microphone on this machine
@@ -811,11 +820,11 @@ mod tests {
 
         // Every setting can be written.
         let all = Share::default().changes(&Share {
-            enabled: true, on_start: true, allow_input: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
+            enabled: true, on_start: true, allow_input: true, input_devices: true, clipboard: true, files: true, microphone: true, microphone_device: "x".into(), audio: false,
             display: "1".into(), resolution: "720p".into(), fps: 30, max_mbps: 5, min_scale: 1.0, codecs: vec![Codec::H264],
             encoder: "vaapi".into(), gpu: "x".into(), zero_copy: true, timing_log: true,
         });
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 19);
         save_share(&path, &all).unwrap();
         assert_eq!(load(&path).unwrap().share.min_scale, 1.0);
 

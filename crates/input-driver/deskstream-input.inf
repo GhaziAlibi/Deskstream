@@ -1,0 +1,71 @@
+; Puts deskstream-input.dll below mshidumdf.sys, which belongs to Windows, for the keyboard and mouse
+; that Deskstream creates. The services are written out, as Windows 10 has no mshidumdf.inf to include.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = HIDClass
+ClassGuid = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider = %Deskstream%
+CatalogFile = deskstream-input.cat
+DriverVer = 01/01/2027,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Deskstream%
+
+[SourceDisksFiles]
+deskstream-input.dll = 1
+
+[Manufacturer]
+%Deskstream% = Models,NTamd64
+
+[Models.NTamd64]
+%Input% = Input,DeskstreamInput
+
+[Input.NT]
+CopyFiles = Files
+
+[Files]
+deskstream-input.dll
+
+[Input.NT.HW]
+AddReg = Input.Registry
+
+[Input.Registry]
+HKR,,"LowerFilters",0x00010008,"WUDFRd"
+
+[Input.NT.Services]
+AddService = mshidumdf,0x000001fa,Hid
+AddService = WUDFRd,0x000001f8,Reflector
+
+[Hid]
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %10%\System32\Drivers\mshidumdf.sys
+
+[Reflector]
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %10%\System32\Drivers\WUDFRd.sys
+
+[Input.NT.Wdf]
+UmdfService = DeskstreamInput,Driver
+UmdfServiceOrder = DeskstreamInput
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction = Copy
+UmdfFsContextUsePolicy = CanUseFsContext2
+UmdfHostProcessSharing = ProcessSharingDisabled
+UmdfHostPriority = PriorityHigh
+
+[Driver]
+UmdfLibraryVersion = 2.15.0
+ServiceBinary = %13%\deskstream-input.dll
+
+[Strings]
+Deskstream = "Deskstream"
+Input = "Deskstream keyboard or mouse"

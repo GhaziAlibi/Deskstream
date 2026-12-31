@@ -1,5 +1,5 @@
 ; Installs `deskstream` for the current user, without administrator rights. From the top folder:
-;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DVIEW=/full/path/deskstream-view.exe -DUI=/full/path/deskstream-ui.exe -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
+;   makensis -DVERSION=0.1.0 -DEXE=/full/path/deskstream.exe -DVIEW=/full/path/deskstream-view.exe -DUI=/full/path/deskstream-ui.exe -DINPUT=/full/path/deskstream-input.dll -DOUT=/full/path/deskstream-setup.exe deploy/windows/installer.nsi
 ; Silent: setup.exe /S, and with another folder: /D=C:\folder
 Unicode true
 !include MUI2.nsh
@@ -90,6 +90,8 @@ Section "Deskstream" main
   File "/oname=deskstream.exe" "${EXE}"
   File "/oname=deskstream-view.exe" "${VIEW}"
   File "/oname=deskstream-ui.exe" "${UI}"
+  ; For the service, which installs it.
+  File "/oname=deskstream-input.dll" "${INPUT}"
   File "path.ps1"
   File "/oname=LICENSE.txt" "../../LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -127,6 +129,7 @@ Section "Uninstall"
   Delete "$INSTDIR\deskstream.exe"
   Delete "$INSTDIR\deskstream-view.exe"
   Delete "$INSTDIR\deskstream-ui.exe"
+  Delete "$INSTDIR\deskstream-input.dll"
   Delete "$INSTDIR\path.ps1"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"

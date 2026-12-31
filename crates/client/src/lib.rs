@@ -6,6 +6,8 @@ pub mod bench;
 pub mod cli;
 mod clipboard;
 pub mod config;
+#[cfg(windows)]
+mod driver;
 mod files;
 pub mod join;
 #[cfg(target_os = "linux")]

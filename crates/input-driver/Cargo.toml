@@ -1,0 +1,12 @@
+[package]
+name = "input-driver"
+version.workspace = true
+edition.workspace = true
+description = "Windows driver for the keyboard and mouse that guests use. Empty on other systems."
+
+# Loaded by Windows into a process of its own. No dependencies, as whatever it holds runs as a driver.
+[lib]
+name = "deskstream_input"
+crate-type = ["cdylib"]
+test = false
+doctest = false

@@ -168,6 +168,19 @@ try {
       assert.equal(calls().slice(from).match(/^button .*$/gm)?.join(', '),
         'button 0x111 1, button 0x110 1, button 0x110 0, button 0x112 1, button 0x111 0, button 0x112 0');
     });
+    await check('a captured mouse moves and clicks, as games use it', async () => {
+      await p.mouse.move(640, 5);
+      await p.click('#lock');
+      await until('capture', () => p.evaluate(() => document.pointerLockElement?.id === 'screen'), 3000);
+      const from = calls().length;
+      await p.mouse.move(700, 300); await p.mouse.move(710, 295);
+      await p.mouse.down(); await p.mouse.up();
+      await p.evaluate(() => document.exitPointerLock());
+      await sleep(500);
+      const c = calls().slice(from);
+      assert(/^rel 10 -5\b/m.test(c) && !/^abs/m.test(c), c);
+      assert.equal(c.match(/^button .*$/gm)?.join(', '), 'button 0x110 1, button 0x110 0');
+    });
     await check('keyboard, and keys let go when the viewer leaves', async () => {
       await p.keyboard.press('Shift+KeyA');
       await p.keyboard.down('ControlLeft');

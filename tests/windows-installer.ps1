@@ -22,6 +22,7 @@ Check 'installs without questions' ((Install) -eq 0)
 Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join SERVER')
 Check 'the viewer runs' ((& "$dir\deskstream-view.exe" --help | Out-String) -match 'pairing link')
 Check 'the window is there and starts' ((Start-Process "$dir\deskstream-ui.exe" 'version' -Wait -PassThru).ExitCode -eq 0)
+Check 'the driver for the service is there' (Test-Path "$dir\deskstream-input.dll")
 Check 'PATH has the folder at the end, and the rest unchanged' ((UserPath) -ceq "$before;$dir")
 Check 'PATH still expands variables' ($environment.GetValueKind('Path') -eq 'ExpandString')
 $mine = $env:PATH
@@ -47,7 +48,7 @@ Start-Process "$dir\uninstall.exe" '/S' -Wait
 # The uninstaller goes on from a copy of itself.
 for ($i = 0; $i -lt 60 -and (Test-Path $uninstall); $i++) { Start-Sleep -Milliseconds 500 }
 Start-Sleep 1
-Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
+Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\deskstream-input.dll") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
 Check 'nothing starts at login any more' (-not (Get-ItemProperty $run -ErrorAction Ignore).DeskstreamTray)
 Check 'PATH is as before' ((UserPath) -ceq $before)
 Check 'leaves files of others alone' (Test-Path "$dir\mine.txt")

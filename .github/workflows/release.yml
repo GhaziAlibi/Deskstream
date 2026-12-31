@@ -106,7 +106,7 @@ jobs:
       - name: Install what the build needs
         run: |
           apt-get update
-          apt-get install -y cmake nsis zip zstd gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          apt-get install -y cmake jq nsis zip zstd gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
       - name: What the libraries depend on
         id: libraries
@@ -116,16 +116,28 @@ jobs:
           path: target
           key: windows-${{ steps.libraries.outputs.key }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
           restore-keys: windows-${{ steps.libraries.outputs.key }}-
-      - run: cargo build --release --locked -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
+      - run: cargo build --release --locked -p client -p viewer -p ui -p input-driver --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
       - name: Pack
         run: |
           mkdir -p out/deskstream-windows-x86_64
           cp target/x86_64-pc-windows-gnu/release/deskstream{,-view,-ui}.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
+          cp target/x86_64-pc-windows-gnu/release/deskstream_input.dll out/deskstream-windows-x86_64/deskstream-input.dll
           (cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64)
-          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DINPUT=$PWD/out/deskstream-windows-x86_64/deskstream-input.dll" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+      # Run on a real Windows below.
+      - name: Tests of the driver
+        run: |
+          mkdir tests-windows
+          exe=$(cargo test --release --locked -p media --features bundled-opus --no-run --target x86_64-pc-windows-gnu --message-format json | jq -r 'select(.executable != null and .profile.test) | .executable')
+          cp "$exe" tests-windows/media-tests.exe
       - name: Keep only the libraries for the next time
         run: .github/libraries.sh only --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: tests-windows
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
@@ -147,6 +159,24 @@ jobs:
       - name: Install, update and remove it
         shell: powershell
         run: ./tests/windows-installer.ps1 "$PWD\files\deskstream-windows-x86_64-setup.exe"
+
+  # On its own, so that it stops no release.
+  driver:
+    needs: windows
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          pattern: windows*
+          merge-multiple: true
+      - name: Do games hear the mouse and keyboard?
+        shell: powershell
+        run: |
+          Expand-Archive files\deskstream-windows-x86_64.zip .
+          ./tests/windows-driver.ps1 "$PWD\deskstream-windows-x86_64\deskstream.exe" "$PWD\files\media-tests.exe"
 
   image:
     needs: [version, linux, installer]
@@ -187,6 +217,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
+          pattern: '{linux-*,windows}' # not what only tests need
           merge-multiple: true
       - name: Publish
         env:
