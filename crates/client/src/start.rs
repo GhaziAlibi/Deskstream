@@ -9,6 +9,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The service of Windows shares this computer too, as a machine of its own. Whoever starts or stops
+/// sharing means all of it.
+#[cfg(windows)]
+use crate::service as whole;
+#[cfg(not(windows))]
+mod whole {
+    use anyhow::Result;
+
+    pub fn runs() -> Option<bool> {
+        None
+    }
+    pub fn resume() -> Result<()> {
+        Ok(())
+    }
+    pub fn pause() -> Result<bool> {
+        Ok(false)
+    }
+}
+
 /// Plain `deskstream`: how things are, and the few commands there are.
 pub fn overview(path: &Path, usage: &str) -> Result<()> {
     if path.exists() {
@@ -18,6 +37,9 @@ pub fn overview(path: &Path, usage: &str) -> Result<()> {
         } else {
             println!("This screen is not being shared.\n");
         }
+    }
+    if whole::runs() == Some(true) {
+        println!("The service shares this computer, with its login and lock screens.\n");
     }
     println!("{usage}");
     Ok(())
@@ -79,6 +101,17 @@ pub async fn begin(path: &Path) -> Result<Config> {
         }
     }
     Ok(cfg)
+}
+
+/// Shares all of this computer: this screen, and through the service where there is one.
+pub async fn everything(path: &Path) -> Result<Option<Config>> {
+    if !path.exists() && whole::runs().is_some() {
+        whole::resume().context("the service does not start")?;
+        return Ok(None);
+    }
+    let cfg = begin(path).await?;
+    whole::resume().context("this screen is shared, but the service does not start")?;
+    Ok(Some(cfg))
 }
 
 /// `deskstream share start`. `said` is shown in place of the usual words.
@@ -229,8 +262,16 @@ pub async fn asked_to_stop(_dir: &Path) {
     std::future::pending::<()>().await
 }
 
-/// Ends sharing. It starts again by itself only where `on_start` says so. `false`: there was none.
+/// Ends sharing, also through the service. `false`: there was none.
 pub async fn halt(path: &Path) -> Result<bool> {
+    let own = if !path.exists() && whole::runs().is_some() { Ok(false) } else { halt_own(path).await };
+    // Whatever came of that.
+    let service = whole::pause().context("the service still shares this computer");
+    Ok(own? | service?)
+}
+
+/// The same without the service. It starts again by itself only where `on_start` says so.
+async fn halt_own(path: &Path) -> Result<bool> {
     if !path.exists() {
         bail!("this computer is on no server yet. Run: deskstream join SERVER");
     }
@@ -252,7 +293,7 @@ pub async fn end(path: &Path) -> Result<()> {
 pub async fn leave(path: &Path, url: &str) -> Result<Server> {
     let cfg = config::load(path)?;
     if cfg.servers().len() == 1 && cfg.find(url).is_some() {
-        halt(path).await?;
+        halt_own(path).await?;
         service::at_login(path, false)?;
     }
     config::remove_server(path, url)

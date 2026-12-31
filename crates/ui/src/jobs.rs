@@ -39,7 +39,7 @@ impl Job {
     pub fn seen(&self, s: &State) -> bool {
         match self {
             Job::Start => s.shared,
-            Job::Stop => !s.shared,
+            Job::Stop => !s.open(),
             Job::Leave(url) => !s.places.iter().any(|p| p.url == *url),
             Job::LoginOpens(url, yes) => s.places.iter().all(|p| p.url != *url || (p.login_opens == Some(true)) == *yes),
             Job::AtLogin(yes) => s.at_login.is_none_or(|on| on == *yes),

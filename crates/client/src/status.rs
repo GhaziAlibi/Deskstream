@@ -41,8 +41,9 @@ pub struct State {
     /// Whether an owner shares with guests now.
     pub guests: bool,
     pub login_screen: bool,
-    /// Windows: whether there is a service, and whether games hear those who open it.
+    /// Windows: whether there is a service, whether it runs, and whether games hear those who open it.
     pub service: bool,
+    pub service_runs: bool,
     pub games: bool,
     /// Windows: whether sharing starts when somebody logs in. Elsewhere `on_start` says that.
     pub at_login: Option<bool>,
@@ -75,6 +76,9 @@ pub fn follow(path: &Path) -> Result<()> {
 /// The same in words.
 pub fn print(s: &State) {
     println!("{}", s.words());
+    if s.service {
+        println!("Service: {}", if s.service_runs { "shares this computer too, as a machine of its own" } else { "stopped" });
+    }
     if let Some(p) = &s.problem {
         println!("Problem: {p}");
     }
@@ -111,7 +115,8 @@ pub fn look(path: &Path) -> State {
     #[cfg(windows)]
     {
         s.at_login = Some(crate::at_login::get(""));
-        s.service = crate::service::is_on();
+        let runs = crate::service::runs();
+        (s.service, s.service_runs) = (runs.is_some(), runs == Some(true));
         s.games = crate::driver::is_on();
     }
     if !s.joined {
@@ -155,9 +160,15 @@ impl State {
         self.places.iter().any(|p| p.state == Some(Ok(())))
     }
 
+    /// Whether this computer can be opened: its screen, or all of it through the service.
+    pub fn open(&self) -> bool {
+        self.shared || self.service_runs
+    }
+
     /// In a few words, for the window and the icon.
     pub fn words(&self) -> String {
         match self.watching.len() {
+            _ if self.service_runs && !self.shared => "Shared by the service".into(),
             _ if !self.joined => "Not on a server yet".into(),
             _ if !self.shared => "Not shared".into(),
             0 if self.online() => "Shared, nobody is watching".into(),
@@ -211,6 +222,11 @@ mod tests {
         Trust::new(&dir).add(&[1; 32], Role::Guest).unwrap();
         let s = look(&path);
         assert!(s.pin && !s.locked_out && s.paired.len() == 1 && s.paired[0].guest);
+
+        let s = State { service: true, service_runs: true, ..s };
+        assert_eq!((s.shared, s.open(), s.words().as_str()), (false, true, "Shared by the service"));
+        let s = State { service_runs: false, ..s };
+        assert_eq!((s.open(), s.words().as_str()), (false, "Not shared"));
 
         // Nothing is lost on the way to the window.
         for s in [s, State { problem: Some("x".into()), ..State::default() }] {

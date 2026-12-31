@@ -110,7 +110,7 @@ The driver for [games](#games-on-windows), `deskstream_input.dll`, belongs besid
 
 Ctrl+1 to Ctrl+4 open these pages, and Ctrl+W closes the window. Right-click a browser to copy its fingerprint.
 
-An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed. **Quit** in its menu ends everything: it closes the window and stops sharing, like `share stop`. Under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
+An icon beside the clock tells whether the screen is shared, with a red dot while somebody watches. It comes with the window and stays when that is closed. **Quit** in its menu ends everything: it closes the window and stops sharing, like `share stop`, on Windows also through the [service](#login-screens-and-administrator-prompts-on-windows). Under **More**, let it start when you log in. GNOME shows such icons only with an extension such as AppIndicator.
 
 In a terminal, `deskstream status` says who is watching, and `deskstream set fps=60 clipboard=true` changes settings. For programs of your own, `--json` makes `deskstream` print a line of JSON for each thing, and `deskstream --json status --follow` prints one whenever something changes.
 
@@ -287,6 +287,8 @@ deskstream service on             # `pair` for one more browser, `off` to remove
 ```
 
 The viewer then has a button for Ctrl+Alt+Del. This machine can do anything on the computer, so choose the PIN well. Files cannot be sent to it.
+
+**Stop sharing** and `deskstream share stop` stop the service too. It then stays off, also after a restart, until somebody at the computer shares it again. If you stop it from afar, you cannot get back in. After an update of Deskstream, run `deskstream service on` again; a service from before this was possible can only be stopped after that.
 
 ### Games on Windows
 

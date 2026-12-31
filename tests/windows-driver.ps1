@@ -48,10 +48,23 @@ Check 'nothing is installed where viewers only watch' ($LASTEXITCODE -ne 0 -and 
 (Get-Content "$state\client.toml") -replace 'allow_input = false', 'allow_input = true' | Set-Content "$state\client.toml"
 & $Exe service games on
 Check 'the switch turns it on' ($LASTEXITCODE -eq 0 -and (Package) -and (Status).games -and (Setting) -cmatch '^input_devices = true +# mine$')
-Check 'the service runs again' ((Get-Service Deskstream).Status -eq 'Running')
+Check 'the service stays stopped' ((Get-Service Deskstream).Status -eq 'Stopped' -and -not (Status).service_runs)
 # The window has no administrator rights.
 Check 'everyone can see both' ([bool]((Get-Acl "$folder\driver.txt").Access | Where-Object { $_.IdentityReference -eq 'BUILTIN\Users' -and $_.FileSystemRights -match 'Read' }) -and (sc.exe sdshow Deskstream | Out-String) -match '\(A;;\w*LC\w*;;;IU\)')
+# Stop and start in the window, without a config of this user.
+function Service { $s = Get-Service Deskstream; "$($s.Status) $($s.StartType)" }
+Check 'everyone can start and stop it, and no more' ((sc.exe sdshow Deskstream | Out-String) -match '\(A;;CCLCSWRPWPLOCRRC;;;IU\)')
+& $Exe share start
+Start-Sleep 2
+Check 'sharing starts the service, also with the computer' ($LASTEXITCODE -eq 0 -and (Status).service_runs -and (Service) -eq 'Running Automatic')
+& $Exe share stop
+Check 'stopping stops the service for good' ($LASTEXITCODE -eq 0 -and -not (Status).service_runs -and (Service) -eq 'Stopped Manual')
+& $Exe share stop
+Check 'stopping it again is fine' ($LASTEXITCODE -eq 0)
+& $Exe share start
+Start-Sleep 2
 & $Exe service games off
+Check 'the service runs again' ((Service) -eq 'Running Automatic')
 Check 'the switch turns it off' ($LASTEXITCODE -eq 0 -and -not (Package) -and (Certificates).Count -eq 0 -and -not (Status).games -and (Setting) -cmatch '^input_devices = false +# mine$')
 & $Exe service off
 Check 'the service is gone' ($LASTEXITCODE -eq 0 -and -not (Status).service)

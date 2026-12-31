@@ -105,7 +105,7 @@ fn screen(app: &mut App, ui: &mut Ui) {
         ui.scope_builder(UiBuilder::new().max_rect(rect.with_min_x(rect.left() + if drawn { 126.0 } else { 4.0 })).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.add_enabled_ui(!going && app.state.problem.is_none(), |ui| {
                 ui.spacing_mut().button_padding = vec2(16.0, 8.0);
-                if on && ui.button("Stop sharing").clicked() {
+                if app.state.open() && ui.button("Stop sharing").clicked() {
                     app.job(Job::Stop, "Stopping");
                 }
                 if !on && theme::primary(ui, "Share this screen").clicked() {
@@ -121,7 +121,7 @@ fn screen(app: &mut App, ui: &mut Ui) {
                     let (dot, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
                     if watched {
                         ui.painter().circle_filled(dot.center(), 4.5, theme::LIVE);
-                    } else if on && app.state.online() {
+                    } else if app.state.service_runs || on && app.state.online() {
                         ui.painter().circle_filled(dot.center(), 4.5, c.accent);
                     } else {
                         ui.painter().circle_stroke(dot.center(), 3.8, Stroke::new(1.5, c.dim));

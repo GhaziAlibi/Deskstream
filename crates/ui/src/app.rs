@@ -453,7 +453,7 @@ impl App {
 
     /// How far the screen is lit, as that takes a moment.
     pub fn lit(&self, ui: &Ui) -> f32 {
-        ui.ctx().animate_bool_with_time_and_easing(egui::Id::unique("lit"), self.state.shared, 0.3, egui::emath::easing::cubic_out)
+        ui.ctx().animate_bool_with_time_and_easing(egui::Id::unique("lit"), self.state.open(), 0.3, egui::emath::easing::cubic_out)
     }
 
     /// What does not scroll: where one is, what goes on, and what can be done there.

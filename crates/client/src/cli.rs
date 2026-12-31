@@ -45,7 +45,8 @@ More commands, all with [--config FILE]:
   service on [SERVER]
                       share this Windows computer from a service, with its login and lock screens and
                       questions about administrator rights. Asks for a PIN; needs an administrator
-  service pair        let one more browser open it; `service off` stops it
+  service pair        let one more browser open it; `service off` removes it. `share stop` also stops
+                      it, until `share start`
   service games on    let games that ignore viewers hear those of the service, through a driver; `off`
                       removes it. Online games may ban you for it
   open [SERVER]       open the server's page in the browser
@@ -138,7 +139,15 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
         [] => start::overview(&path, USAGE),
         ["share", "start"] => rt()?.block_on(async {
             start::allow(&path).await?;
-            if json { start::begin(&path).await.map(drop) } else { start::start(&path, None).await }
+            let shared = start::everything(&path).await?;
+            match shared {
+                _ if json => Ok(()),
+                Some(_) => start::start(&path, None).await,
+                None => {
+                    println!("The service shares this computer.\n\nTo stop: deskstream share stop");
+                    Ok(())
+                }
+            }
         }),
         ["share", "stop"] | ["stop"] if json => rt()?.block_on(start::halt(&path)).map(drop),
         ["share", "stop"] | ["stop"] => rt()?.block_on(start::end(&path)),

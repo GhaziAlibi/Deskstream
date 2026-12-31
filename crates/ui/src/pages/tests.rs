@@ -293,6 +293,29 @@ fn nothing_is_paired_where_logging_in_is_enough() {
 }
 
 #[test]
+fn the_service_can_be_stopped() {
+    let (dir, path) = configured();
+    // Without what looks at this computer all the time, as there is no service here.
+    let mut w: Window = Harness::builder().with_size(Vec2::new(820.0, 900.0)).build_ui_state(move |ui, app: &mut Option<App>| {
+        let app = app.get_or_insert_with(|| {
+            theme::set(ui.ctx(), false);
+            App::new(path.clone(), None, ui.ctx())
+        });
+        app.state.joined = true;
+        super::sharing::draw(app, ui);
+    }, None);
+    let mut set = |on| {
+        let s = &mut w.state_mut().as_mut().unwrap().state;
+        (s.service, s.service_runs) = (true, on);
+        w.run_steps(3);
+        (w.query_by_label("Share this screen").is_some(), w.query_by_label("Stop sharing").is_some(), w.query_all_by_label("Shared by the service").count() > 0)
+    };
+    assert_eq!(set(true), (true, true, true));
+    assert_eq!(set(false), (true, false, false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn games_hear_viewers_only_after_a_warning() {
     static RUN: Mutex<Vec<String>> = Mutex::new(vec![]);
     let dir = folder();

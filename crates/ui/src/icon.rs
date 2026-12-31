@@ -51,7 +51,7 @@ pub fn draw(size: u32, look: Look) -> Vec<u8> {
 
 impl Look {
     pub fn of(s: &client::status::State) -> Self {
-        match s.shared {
+        match s.open() {
             false => Look::Off,
             true if s.watching.is_empty() => Look::On,
             true => Look::Watched,

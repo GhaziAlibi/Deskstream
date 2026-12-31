@@ -19,10 +19,14 @@ enum Act {
 /// What the menu offers. The first line only says how things are.
 fn menu(s: &State) -> Vec<(String, Option<Act>)> {
     let mut m = vec![(s.words(), None), ("Open Deskstream".to_string(), Some(Act::Open))];
-    if s.joined && s.problem.is_none() {
-        m.push(if s.shared { ("Stop sharing".into(), Some(Act::Stop)) } else { ("Share this screen".into(), Some(Act::Start)) });
+    let own = s.joined && s.problem.is_none();
+    if own && !s.shared || !s.joined && s.service && !s.service_runs {
+        m.push(("Share this screen".into(), Some(Act::Start)));
     }
-    m.push((if s.shared { "Quit, and stop sharing" } else { "Quit" }.into(), Some(Act::Quit)));
+    if own && s.shared || s.service_runs {
+        m.push(("Stop sharing".into(), Some(Act::Stop)));
+    }
+    m.push((if s.open() { "Quit, and stop sharing" } else { "Quit" }.into(), Some(Act::Quit)));
     m
 }
 
@@ -46,7 +50,7 @@ fn open(path: &Path, notice: Option<&str>, token: Option<String>) -> Result<()> 
 fn quit(path: &Path) -> Result<()> {
     let closed = close_window(path);
     // Whatever came of that, the screen must not stay shared.
-    if path.exists() {
+    if path.exists() || client::status::look(path).service_runs {
         jobs::simply(path, &["share", "stop"])?;
     }
     closed
@@ -204,5 +208,14 @@ mod tests {
         assert!(menu(&s)[0].1.is_none() && menu(&s)[3].0.contains("stop sharing"));
         s.problem = Some("x".into());
         assert_eq!(acts(&s), [Act::Open, Act::Quit]);
+
+        // The service shares without this screen, and also where this user has joined nothing.
+        let mut s = State { joined: true, service: true, service_runs: true, ..State::default() };
+        assert_eq!(acts(&s), [Act::Open, Act::Start, Act::Stop, Act::Quit]);
+        assert!(menu(&s)[4].0.contains("stop sharing"));
+        s.joined = false;
+        assert_eq!(acts(&s), [Act::Open, Act::Stop, Act::Quit]);
+        s.service_runs = false;
+        assert_eq!(acts(&s), [Act::Open, Act::Start, Act::Quit]);
     }
 }

@@ -12,7 +12,7 @@ use std::{
     ffi::c_void,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::{AtomicIsize, Ordering::Relaxed}},
+    sync::{Mutex, atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed}},
     time::{Duration, Instant},
 };
 use windows::{
@@ -141,12 +141,78 @@ fn find(m: &Sc) -> Result<Option<Sc>> {
     }
 }
 
-/// Whether it is installed. Anyone may ask this.
-pub fn is_on() -> bool {
+/// Opens it for what needs no administrator, if it is installed.
+fn reach(rights: u32) -> windows::core::Result<Option<Sc>> {
     // SAFETY: plain calls. Both are closed once.
     unsafe {
-        let Ok(m) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map(Sc) else { return false };
-        OpenServiceW(m.0, NAME, SERVICE_QUERY_STATUS).map(Sc).is_ok()
+        let m = Sc(OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?);
+        match OpenServiceW(m.0, NAME, SERVICE_QUERY_STATUS | rights) {
+            Ok(s) => Ok(Some(Sc(s))),
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Whether it runs, if it is installed. Anyone may ask this.
+pub fn runs() -> Option<bool> {
+    let s = reach(0).ok()??;
+    let mut st = SERVICE_STATUS::default();
+    // SAFETY: `s` is open.
+    let r = unsafe { QueryServiceStatus(s.0, &mut st) };
+    Some(r.is_ok() && st.dwCurrentState != SERVICE_STOPPED)
+}
+
+/// Why `permit` has not let us in.
+fn denied(e: windows::core::Error) -> anyhow::Error {
+    if e.code() != ERROR_ACCESS_DENIED.to_hresult() {
+        return e.into();
+    }
+    anyhow::anyhow!("an older version set it up, so only an administrator can start and stop it. Run this once in a terminal opened with \"Run as administrator\": deskstream service on")
+}
+
+/// Lets it share again after `pause`. Leaves alone one that an administrator has turned off.
+pub fn resume() -> Result<()> {
+    if runs() != Some(false) {
+        return Ok(());
+    }
+    let Some(s) = reach(SERVICE_START).map_err(denied)? else { return Ok(()) };
+    // SAFETY: `s` is open.
+    match unsafe { StartServiceW(s.0, None) } {
+        Err(e) if [ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED].iter().any(|k| e.code() == k.to_hresult()) => Ok(()),
+        r => Ok(r?),
+    }
+}
+
+/// Ends it until `resume`, also after a restart of the computer. `false`: it did not run.
+pub fn pause() -> Result<bool> {
+    if runs() != Some(true) {
+        return Ok(false);
+    }
+    let Some(s) = reach(SERVICE_STOP).map_err(denied)? else { return Ok(false) };
+    stop(&s).map(|()| true)
+}
+
+/// Whether it starts with the computer.
+fn at_boot(s: &Sc, on: bool) -> Result<()> {
+    let start = if on { SERVICE_AUTO_START } else { SERVICE_DEMAND_START };
+    let same = SERVICE_NO_CHANGE;
+    // SAFETY: `s` is open, and everything else stays as it is.
+    unsafe { ChangeServiceConfigW(s.0, ENUM_SERVICE_TYPE(same), start, SERVICE_ERROR(same), None, None, None, None, None, None, None) }
+        .context("cannot change whether the service starts with the computer")
+}
+
+/// Lets whoever uses this computer start and stop the service, as they can with a copy of their own. No
+/// more than that: who may change a service can have it run anything, with the rights of the system.
+fn permit(s: &Sc) -> Result<()> {
+    let list = w!("D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)");
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `s` is open, and the descriptor is freed after its last use.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(list, SDDL_REVISION_1, &mut sd, None)?;
+        let r = SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd);
+        LocalFree(Some(HLOCAL(sd.0)));
+        r.context("cannot decide who may start and stop the service")
     }
 }
 
@@ -170,7 +236,8 @@ fn stop(s: &Sc) -> Result<()> {
     }
 }
 
-fn install(m: &Sc, exe: &Path) -> Result<()> {
+/// `run`: also starts it.
+fn install(m: &Sc, exe: &Path, run: bool) -> Result<()> {
     let command = HSTRING::from(format!("\"{}\" service main", exe.display()));
     // SAFETY: every text and structure outlives its call.
     unsafe {
@@ -199,7 +266,11 @@ fn install(m: &Sc, exe: &Path) -> Result<()> {
         text.push(0);
         let d = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(text.as_mut_ptr()) };
         ChangeServiceConfig2W(s.0, SERVICE_CONFIG_DESCRIPTION, Some((&raw const d).cast()))?;
-        StartServiceW(s.0, None).context("the service does not start")
+        permit(&s)?;
+        if run {
+            StartServiceW(s.0, None).context("the service does not start")?;
+        }
+        Ok(())
     }
 }
 
@@ -215,11 +286,15 @@ fn devices(cfg: &config::Config, me: &Path, exe: &Path) -> Result<bool> {
     driver::install(&to)
 }
 
-/// Has the service run this program, with this config. The inner result is that of the driver, without
-/// which the service works.
-fn renew(m: &Sc, cfg: &config::Config) -> Result<Result<bool>> {
+/// Has the service run this program, with this config, now if `run`. The inner result is that of the
+/// driver, without which the service works.
+fn renew(m: &Sc, cfg: &config::Config, run: bool) -> Result<Result<bool>> {
     if let Some(s) = find(m)? {
         stop(&s)?;
+        if run {
+            // Stopping it has changed that, and what follows may fail.
+            at_boot(&s, true)?;
+        }
     }
     let (me, exe) = (std::env::current_exe()?, folder()?.join("deskstream.exe"));
     if me != exe {
@@ -234,7 +309,7 @@ fn renew(m: &Sc, cfg: &config::Config) -> Result<Result<bool>> {
     }
     let driver = devices(cfg, &me, &exe);
     cfg.servers().iter().for_each(config::Server::forget_state);
-    install(m, &exe)?;
+    install(m, &exe, run)?;
     Ok(driver)
 }
 
@@ -256,7 +331,7 @@ pub async fn on(address: Option<&str>) -> Result<()> {
     };
 
     let cfg = config::load(&path)?;
-    match renew(&manager()?, &cfg)? {
+    match renew(&manager()?, &cfg, true)? {
         Ok(true) => println!("Installed a driver, so that games hear the mouse and keyboard of viewers. To do without it: deskstream service games off\n"),
         Ok(false) => {}
         Err(e) if cfg.share.input_devices => println!("Some games will not hear the mouse and keyboard of viewers, as the driver for that cannot be installed: {e:#}\n"),
@@ -283,10 +358,12 @@ pub fn games(on: bool) -> Result<()> {
         bail!("whoever opens the service may only watch; to change that, write allow_input = true under [share] in {}", path.display());
     }
     let save = |on: bool| config::save_share(&path, &[("input_devices", on.to_string())]);
+    // One that somebody has stopped must not share again because of this.
+    let ran = runs() == Some(true);
     save(on)?;
     println!("One moment. Whoever is watching through the service is cut off until this is done.\n");
     let what = if on { "the driver cannot be installed" } else { "the driver cannot be removed" };
-    let r = config::load(&path).and_then(|cfg| renew(&m, &cfg)).and_then(|driver| driver.context(what));
+    let r = config::load(&path).and_then(|cfg| renew(&m, &cfg, ran)).and_then(|driver| driver.context(what));
     if on && r.is_err() {
         // Or it would be tried again with every update.
         save(false)?;
@@ -336,6 +413,8 @@ pub fn off() -> Result<()> {
 
 /// Set when Windows wants the service to end.
 static STOP: AtomicIsize = AtomicIsize::new(0);
+/// Whether somebody stopped it, and not Windows, which is shutting down.
+static BY_HAND: AtomicBool = AtomicBool::new(false);
 static FAILED: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
 /// Run by Windows.
@@ -350,6 +429,7 @@ pub fn main() -> Result<()> {
 
 extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     if matches!(code, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
+        BY_HAND.fetch_or(code == SERVICE_CONTROL_STOP, Relaxed);
         // SAFETY: the event stays open as long as the service runs.
         let _ = unsafe { SetEvent(HANDLE(STOP.load(Relaxed) as *mut c_void)) };
     }
@@ -372,7 +452,18 @@ extern "system" fn begin(_: u32, _: *mut PWSTR) {
             });
         };
         tell(SERVICE_RUNNING, 0);
+        // Whoever starts and stops it may not change this themselves, see `permit`.
+        let boot = |on| {
+            let r = manager().and_then(|m| find(&m)).and_then(|s| s.map_or(Ok(()), |s| at_boot(&s, on)));
+            if let Err(e) = r {
+                note(&format!("{e:#}"));
+            }
+        };
+        boot(true);
         let r = serve(stop);
+        if r.is_ok() && BY_HAND.load(Relaxed) {
+            boot(false);
+        }
         let code = if r.is_ok() { 0 } else { ERROR_SERVICE_SPECIFIC_ERROR.0 };
         *FAILED.lock().unwrap() = r.err();
         tell(SERVICE_STOPPED, code);
