@@ -1,4 +1,4 @@
-# The relay behind Cloudflare, or another HTTP proxy. See "Behind Cloudflare" in the README.
+# The relay behind Cloudflare, or another HTTP proxy. See "Behind Cloudflare" in docs/hosting.md.
 public_url = "https://stream.example.com"   # what people open; leads to the proxy
 self_signed = true                          # between the proxy and the relay; browsers never see it
 listen = "[::]:8443"
