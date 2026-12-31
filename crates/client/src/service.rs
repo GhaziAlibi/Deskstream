@@ -36,7 +36,7 @@ use windows::{
 const NAME: PCWSTR = w!("Deskstream");
 
 /// Program Files\Deskstream.
-fn folder() -> Result<PathBuf> {
+pub fn folder() -> Result<PathBuf> {
     Ok(driver::known(&FOLDERID_ProgramFiles)?.join("Deskstream"))
 }
 
@@ -141,6 +141,15 @@ fn find(m: &Sc) -> Result<Option<Sc>> {
     }
 }
 
+/// Whether it is installed. Anyone may ask this.
+pub fn is_on() -> bool {
+    // SAFETY: plain calls. Both are closed once.
+    unsafe {
+        let Ok(m) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map(Sc) else { return false };
+        OpenServiceW(m.0, NAME, SERVICE_QUERY_STATUS).map(Sc).is_ok()
+    }
+}
+
 fn stop(s: &Sc) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(15);
     let mut st = SERVICE_STATUS::default();
@@ -194,19 +203,39 @@ fn install(m: &Sc, exe: &Path) -> Result<()> {
     }
 }
 
-/// Installs the driver if the config wants it, and otherwise removes it.
-fn devices(cfg: &config::Config, me: &Path, exe: &Path) -> Result<()> {
+/// Installs the driver if the config wants it, and otherwise removes it. Returns whether it is new.
+fn devices(cfg: &config::Config, me: &Path, exe: &Path) -> Result<bool> {
     if !cfg.share.input_devices {
-        return driver::remove();
+        return driver::remove().map(|()| false);
     }
     let (from, to) = (me.with_file_name(driver::DLL), exe.with_file_name(driver::DLL));
     if from != to {
         std::fs::copy(&from, &to).with_context(|| format!("cannot copy {}", from.display()))?;
     }
-    if driver::install(&to)? {
-        println!("Installed a driver, so that games hear the mouse and keyboard of viewers. To do without it, set input_devices = false in {} and run this again.\n", state()?.join("client.toml").display());
+    driver::install(&to)
+}
+
+/// Has the service run this program, with this config. The inner result is that of the driver, without
+/// which the service works.
+fn renew(m: &Sc, cfg: &config::Config) -> Result<Result<bool>> {
+    if let Some(s) = find(m)? {
+        stop(&s)?;
     }
-    Ok(())
+    let (me, exe) = (std::env::current_exe()?, folder()?.join("deskstream.exe"));
+    if me != exe {
+        // Its worker can take a moment to let go of the file.
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = std::fs::copy(&me, &exe) {
+            if Instant::now() > until {
+                return Err(e).with_context(|| format!("cannot write {}", exe.display()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let driver = devices(cfg, &me, &exe);
+    cfg.servers().iter().for_each(config::Server::forget_state);
+    install(m, &exe)?;
+    Ok(driver)
 }
 
 pub async fn on(address: Option<&str>) -> Result<()> {
@@ -226,35 +255,48 @@ pub async fn on(address: Option<&str>) -> Result<()> {
         None => None,
     };
 
-    let m = manager()?;
-    if let Some(s) = find(&m)? {
-        stop(&s)?;
-    }
-    let (me, exe) = (std::env::current_exe()?, folder()?.join("deskstream.exe"));
-    if me != exe {
-        // Its worker can take a moment to let go of the file.
-        let until = Instant::now() + Duration::from_secs(5);
-        while let Err(e) = std::fs::copy(&me, &exe) {
-            if Instant::now() > until {
-                return Err(e).with_context(|| format!("cannot write {}", exe.display()));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
     let cfg = config::load(&path)?;
-    // The service works without it, so this stops nothing.
-    if let Err(e) = devices(&cfg, &me, &exe) {
-        let what = if cfg.share.input_devices { "Some games will not hear the mouse and keyboard of viewers, as the driver for that cannot be installed" } else { "The driver for games is still there, as it cannot be removed" };
-        println!("{what}: {e:#}\n");
+    match renew(&manager()?, &cfg)? {
+        Ok(true) => println!("Installed a driver, so that games hear the mouse and keyboard of viewers. To do without it: deskstream service games off\n"),
+        Ok(false) => {}
+        Err(e) if cfg.share.input_devices => println!("Some games will not hear the mouse and keyboard of viewers, as the driver for that cannot be installed: {e:#}\n"),
+        Err(e) => println!("The driver for games is still there, as it cannot be removed: {e:#}\n"),
     }
-    cfg.servers().iter().for_each(config::Server::forget_state);
-    install(&m, &exe)?;
     if !join::came_online(&cfg).await {
         bail!("the service did not come online. To see why, open {}", dir.join("log.txt").display());
     }
     println!("This computer is shared by a service, with its login and lock screens and questions about administrator rights.\n");
     join::tell(&cfg, joined, "service")?;
     println!("After an update of deskstream, run this again: deskstream service on");
+    Ok(())
+}
+
+/// Whether games hear the mouse and keyboard of those who open the service.
+pub fn games(on: bool) -> Result<()> {
+    need_admin()?;
+    let path = state()?.join("client.toml");
+    let m = manager()?;
+    if find(&m)?.is_none() {
+        bail!("there is no service yet; to change that: deskstream service on SERVER");
+    }
+    if on && !config::load(&path)?.share.allow_input {
+        bail!("whoever opens the service may only watch; to change that, write allow_input = true under [share] in {}", path.display());
+    }
+    let save = |on: bool| config::save_share(&path, &[("input_devices", on.to_string())]);
+    save(on)?;
+    println!("One moment. Whoever is watching through the service is cut off until this is done.\n");
+    let what = if on { "the driver cannot be installed" } else { "the driver cannot be removed" };
+    let r = config::load(&path).and_then(|cfg| renew(&m, &cfg)).and_then(|driver| driver.context(what));
+    if on && r.is_err() {
+        // Or it would be tried again with every update.
+        save(false)?;
+    }
+    r?;
+    if on {
+        println!("Games now hear the mouse and keyboard of those who open the service. Online games may refuse that, or ban you for it.\n\nTo turn it off: deskstream service games off");
+    } else {
+        println!("The driver is gone. Games that ignore viewers do so again.");
+    }
     Ok(())
 }
 

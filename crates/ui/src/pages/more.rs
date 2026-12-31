@@ -132,7 +132,29 @@ fn special(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+        theme::rule(ui);
+        games(app, ui, as_admin);
     });
+}
+
+/// `admin` runs a command as administrator. The switch moves when that has done something.
+#[cfg(any(windows, test))]
+pub fn games(app: &mut App, ui: &mut Ui, admin: fn(&str) -> anyhow::Result<()>) {
+    let (there, mut on) = (app.state.service, app.state.games);
+    let more = if there { "For games that ignore viewers of the service. Online games may ban you for it" } else { "Needs the service above. Online games may ban you for it" };
+    if !ui.add_enabled_ui(there, |ui| theme::switch(ui, &mut on, "Mouse and keyboard in games", more).changed()).inner {
+        return;
+    }
+    let go = move |app: &mut App| {
+        if let Err(e) = admin(if on { "service games on" } else { "service games off" }) {
+            app.fail(format!("{e:#}"));
+        }
+    };
+    if !on {
+        return go(app);
+    }
+    let text = "Online games may refuse it, or ban your account for it. Read the rules of yours first.\n\nThis installs a small driver, in a terminal as administrator. Whoever is watching through the service is cut off until that is done.";
+    app.sure("Let games hear viewers?", text, "Turn it on", go);
 }
 
 #[cfg(windows)]

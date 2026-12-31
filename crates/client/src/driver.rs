@@ -49,14 +49,35 @@ struct Installed {
     made_of: String,
 }
 
+/// Everyone can read it, so that the window knows, and only administrators can write there.
 fn note() -> Result<PathBuf> {
-    Ok(service::state()?.join("driver.txt"))
+    Ok(service::folder()?.join("driver.txt"))
+}
+
+/// Up to v0.1.26 only administrators could read it. A copy, as a moved file keeps its permissions.
+fn move_note() -> Result<()> {
+    let old = service::state()?.join("driver.txt");
+    if old.exists() {
+        std::fs::copy(&old, note()?)?;
+        std::fs::remove_file(old)?;
+    }
+    Ok(())
 }
 
 fn installed() -> Option<Installed> {
     let t = std::fs::read_to_string(note().ok()?).ok()?;
     let mut l = t.lines().map(String::from);
     Some(Installed { inf: l.next()?, certificate: l.next()?, made_of: l.next()? })
+}
+
+/// Whether Windows still has it.
+fn there(i: &Installed) -> bool {
+    known(&FOLDERID_Windows).is_ok_and(|d| d.join("INF").join(&i.inf).exists())
+}
+
+/// Anyone may ask this.
+pub fn is_on() -> bool {
+    installed().is_some_and(|i| there(&i))
 }
 
 /// Whether this process may have the devices.
@@ -71,10 +92,8 @@ pub fn install(dll: &Path) -> Result<bool> {
     let mut all = ring::digest::Context::new(&ring::digest::SHA256);
     [&code, INF.as_bytes(), SCRIPT.as_bytes()].into_iter().for_each(|b| all.update(b));
     let made_of = wire::b64(all.finish().as_ref());
-    if let Some(i) = installed()
-        && i.made_of == made_of
-        && known(&FOLDERID_Windows)?.join("INF").join(&i.inf).exists()
-    {
+    move_note()?;
+    if installed().is_some_and(|i| i.made_of == made_of && there(&i)) {
         return Ok(false);
     }
     remove()?;
@@ -101,6 +120,7 @@ pub fn install(dll: &Path) -> Result<bool> {
 
 /// Takes back all that `install` did.
 pub fn remove() -> Result<()> {
+    move_note()?;
     if let Some(i) = installed() {
         run(&[("DO", "remove"), ("INF", &i.inf), ("CERTIFICATE", &i.certificate)])?;
         std::fs::remove_file(note()?)?;

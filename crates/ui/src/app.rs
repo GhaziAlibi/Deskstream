@@ -512,7 +512,7 @@ impl App {
         }
     }
 
-    fn dialogs(&mut self) {
+    pub fn dialogs(&mut self) {
         let ctx = self.ctx.clone();
         if self.ask.is_some() {
             return self.code(&ctx);

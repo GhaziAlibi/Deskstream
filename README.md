@@ -92,8 +92,10 @@ Windows, compiled on Linux with MinGW-w64, binutils 2.44 or newer, and CMake. De
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
-cargo build --release -p client -p viewer -p ui --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
+cargo build --release -p client -p viewer -p ui -p input-driver --features client/bundled-opus,ui/bundled-opus,viewer/bundled-opus,viewer/bundled-sdl --target x86_64-pc-windows-gnu
 ```
+
+The driver for [games](#games-on-windows), `deskstream_input.dll`, belongs beside `deskstream.exe` as `deskstream-input.dll`.
 
 **Start sharing by itself:** off, until you turn on **Share when Deskstream starts** under **Settings**, or run `deskstream set on_start=true`. This computer is then shared whenever the icon beside the clock starts and, on Linux with systemd, after every login, also after `share stop`. To share at login on Windows, choose it in the installer or in the window under **More**, or use `deploy/windows-autostart.ps1` with the `.zip`.
 
@@ -104,7 +106,7 @@ cargo build --release -p client -p viewer -p ui --features client/bundled-opus,u
 - **Sharing**: start and stop, see who is watching, and links for guests.
 - **Servers**: join, also with a code from `deskstream-server enroll`, leave, and whether [logging in is enough](#login-instead-of-pairing). Where it is not, pair browsers with a code or a link, and remove them.
 - **Settings**: the [PIN](#pin), and everything under `[share]` in the [config](#config). Only the lines you change are written, and your comments stay. Sharing starts again to use them.
-- **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), make a [login](#login) for the server, and what sharing had to say and how long each step took when something is wrong.
+- **More**: [find the best settings](#finding-the-best-settings), share the [login screen](#login-screens-and-administrator-prompts-on-windows), let [games on Windows](#games-on-windows) hear viewers, make a [login](#login) for the server, and what sharing had to say and how long each step took when something is wrong.
 
 Ctrl+1 to Ctrl+4 open these pages, and Ctrl+W closes the window. Right-click a browser to copy its fingerprint.
 
@@ -290,7 +292,13 @@ The viewer then has a button for Ctrl+Alt+Del. This machine can do anything on t
 
 Many games ignore mouse and keyboard input that a program makes, and so does what they bring against cheating. For those, the service above can install a small driver. What viewers do then comes from a keyboard and a mouse that Windows treats like any other. They are plugged in when somebody first uses them, and removed a minute after the last viewer has left.
 
-**It is off, as an online game may refuse it or even ban you.** Read the rules of yours first. To turn it on, set `input_devices = true` in `C:\Program Files\Deskstream\service\client.toml` and run `deskstream service on` again. With `false`, the same removes it.
+**It is off, as an online game may refuse it or even ban you.** Read the rules of yours first. To turn it on, use **Mouse and keyboard in games** in the window under **More**, or a terminal opened with "Run as administrator":
+
+```sh
+deskstream service games on       # `off` removes the driver
+```
+
+Only viewers who open the service's machine get it. Its name ends in `-service`.
 
 - The driver runs outside the kernel and works with Secure Boot and Memory Integrity on. As it is not signed by Microsoft, the service makes a certificate on your computer, signs this driver with it, deletes the key, and lets Windows trust the certificate. `deskstream service off` removes all of it.
 - The devices call themselves "Deskstream keyboard" and "Deskstream mouse" and hide from nothing, so a game can see them. Some games also forbid playing from afar.

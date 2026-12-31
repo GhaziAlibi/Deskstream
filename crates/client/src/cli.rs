@@ -46,6 +46,8 @@ More commands, all with [--config FILE]:
                       share this Windows computer from a service, with its login and lock screens and
                       questions about administrator rights. Asks for a PIN; needs an administrator
   service pair        let one more browser open it; `service off` stops it
+  service games on    let games that ignore viewers hear those of the service, through a driver; `off`
+                      removes it. Online games may ban you for it
   open [SERVER]       open the server's page in the browser
   view NAME [SERVER]  open another machine in the browser
   tune [--apply]      test the network and this machine, and suggest the best settings
@@ -212,6 +214,8 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
         ["service", "pair"] => service::pair(),
         #[cfg(windows)]
         ["service", "off"] => service::off(),
+        #[cfg(windows)]
+        ["service", "games", on @ ("on" | "off")] => service::games(on == "on"),
         // For tests: the driver alone, without a server.
         #[cfg(windows)]
         ["service", "driver", on @ ("on" | "off")] => service::driver(on == "on"),

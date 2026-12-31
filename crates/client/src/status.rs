@@ -41,6 +41,9 @@ pub struct State {
     /// Whether an owner shares with guests now.
     pub guests: bool,
     pub login_screen: bool,
+    /// Windows: whether there is a service, and whether games hear those who open it.
+    pub service: bool,
+    pub games: bool,
     /// Windows: whether sharing starts when somebody logs in. Elsewhere `on_start` says that.
     pub at_login: Option<bool>,
 }
@@ -108,6 +111,8 @@ pub fn look(path: &Path) -> State {
     #[cfg(windows)]
     {
         s.at_login = Some(crate::at_login::get(""));
+        s.service = crate::service::is_on();
+        s.games = crate::driver::is_on();
     }
     if !s.joined {
         return s;

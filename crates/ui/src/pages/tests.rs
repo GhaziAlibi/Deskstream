@@ -4,7 +4,7 @@ use crate::{app::{App, Page}, command::tests::folder, theme};
 use client::{config, trust::{Role, Trust}, watching::{self, Watcher}};
 use eframe::egui::{Role as What, Vec2};
 use egui_kittest::{Harness, kittest::Queryable};
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 
 type Window = Harness<'static, Option<App>>;
 
@@ -289,5 +289,53 @@ fn nothing_is_paired_where_logging_in_is_enough() {
         w.run_steps(3);
         assert_eq!((w.query_by_label("Pair a browser").is_none(), w.query_by_label("Paired browsers").is_none()), (on, on));
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn games_hear_viewers_only_after_a_warning() {
+    static RUN: Mutex<Vec<String>> = Mutex::new(vec![]);
+    let dir = folder();
+    let path = dir.join("client.toml");
+    let mut w: Window = Harness::builder().with_size(Vec2::new(820.0, 600.0)).build_ui_state(move |ui, app: &mut Option<App>| {
+        let app = app.get_or_insert_with(|| {
+            theme::set(ui.ctx(), false);
+            App::new(path.clone(), None, ui.ctx())
+        });
+        super::more::games(app, ui, |what| {
+            RUN.lock().unwrap().push(what.into());
+            anyhow::ensure!(!what.ends_with("off"), "the terminal did not open");
+            Ok(())
+        });
+        app.dialogs();
+    }, None);
+    let set = |w: &mut Window, service, games| {
+        let s = &mut w.state_mut().as_mut().unwrap().state;
+        (s.service, s.games) = (service, games);
+        w.run_steps(3);
+    };
+    let flip = |w: &mut Window| {
+        w.get_by_role_and_label(What::CheckBox, "Mouse and keyboard in games").click();
+        w.run_steps(3);
+    };
+    let ran = || std::mem::take(&mut *RUN.lock().unwrap());
+
+    set(&mut w, false, false);
+    flip(&mut w);
+    assert!(w.query_by_label("Turn it on").is_none() && w.query_by_label_contains("Needs the service").is_some());
+
+    set(&mut w, true, false);
+    flip(&mut w);
+    assert!(w.query_by_label_contains("ban your account").is_some() && ran().is_empty());
+    click(&mut w, "Cancel");
+    assert!(w.query_by_label("Turn it on").is_none() && ran().is_empty());
+    flip(&mut w);
+    click(&mut w, "Turn it on");
+    assert_eq!(ran(), ["service games on"]);
+
+    set(&mut w, true, true);
+    flip(&mut w);
+    assert_eq!(ran(), ["service games off"]);
+    assert!(w.state().as_ref().unwrap().notice.as_ref().is_some_and(|n| n.bad));
     std::fs::remove_dir_all(dir).unwrap();
 }
