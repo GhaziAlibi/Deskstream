@@ -88,7 +88,7 @@ sudo install -Dm644 deploy/deskstream.svg -t /usr/local/share/icons/hicolor/scal
 
 Where SDL 3.4 is missing, as on Ubuntu 24.04, add `--features viewer/bundled-sdl`, or leave out `-p viewer`.
 
-Windows, compiled on Linux with MinGW-w64 and CMake:
+Windows, compiled on Linux with MinGW-w64, binutils 2.44 or newer, and CMake. Debian 13 has them. With the older binutils of Ubuntu 24.04, programs from Rust 1.101 or newer crash at start.
 
 ```sh
 rustup target add x86_64-pc-windows-gnu

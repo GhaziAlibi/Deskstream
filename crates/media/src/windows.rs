@@ -1051,6 +1051,37 @@ mod tests {
         game.to_front();
         let mut wrong = vec![];
         let ours = |n: &str, product: &str| n.to_uppercase().contains(&format!("VID_4453&PID_{product}"));
+        // On another display, the position comes from SendInput and the click still from the device.
+        let main = (inj.names[0], inj.rects[0]);
+        inj.names[0] = [0; 32];
+        inj.rects[0] = RECT { left: 10, top: 10, right: 500, bottom: 500 };
+        apply(&mut inj, Input::Button { button: 0, down: true, pos: Some((0, 0)) });
+        apply(&mut inj, Input::Button { button: 0, down: false, pos: None });
+        let mut h = game.hear(60);
+        (inj.names[0], inj.rects[0]) = main;
+        h.retain(|h| matches!(h, Heard::Mouse(..)));
+        if !matches!(&h[..], [Heard::Mouse(a, .., true, 0, _), Heard::Mouse(b, .., 1, _), Heard::Mouse(c, .., 2, _)] if a.is_empty() && ours(b, "0002") && ours(c, "0002")) {
+            wrong.push(format!("other display: {h:?}"));
+        }
+
+        // The way through the driver costs next to nothing.
+        let mut took: Vec<_> = (0..200)
+            .map(|i| {
+                let began = Instant::now();
+                apply(&mut inj, Input::Relative { dx: if i % 2 == 0 { 5 } else { -5 }, dy: 0 });
+                let mut m = MSG::default();
+                while m.message != WM_INPUT && began.elapsed() < Duration::from_millis(500) {
+                    let _ = unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) };
+                }
+                began.elapsed()
+            })
+            .collect();
+        took.sort();
+        eprintln!("median {:?}, 99% {:?}, longest {:?}", took[100], took[198], took[199]);
+        if took[100] > Duration::from_millis(5) {
+            wrong.push(format!("slow: {:?}", took[100]));
+        }
+
         let mut go = |what: &str, evs: &[Input], want: &mut dyn FnMut(&[Heard]) -> bool| {
             for ev in evs {
                 apply(&mut inj, *ev);
@@ -1066,24 +1097,6 @@ mod tests {
             }
         };
 
-        // Every key gives the same scan code as with SendInput.
-        for code in (1..=127).filter(|c| scancode(*c).is_some_and(|_| !(113..=115).contains(c))) {
-            let (sc, ext) = scancode(code).unwrap();
-            let evs = [Input::Key { code, down: true, repeat: false }, Input::Key { code, down: true, repeat: true }, Input::Key { code, down: false, repeat: false }];
-            go(&format!("key {code}"), &evs, &mut |h| {
-                let mut keys: Vec<_> = h.iter().filter_map(|h| if let Heard::Key(_, sc, e0, e1, up) = h { Some((*sc, *e0, *e1, *up)) } else { None }).collect();
-                // Real keyboards put a shift around some keys that is none, and so does Windows for this one.
-                keys.retain(|k| (k.0, k.1) != (0x2A, true));
-                // Windows keeps Print Screen going down to itself.
-                keys.ends_with(&[(sc, ext, false, true)]) && (code == 99 || keys == [(sc, ext, false, false), (sc, ext, false, true)])
-            });
-        }
-        go("pause", &[Input::Key { code: 119, down: true, repeat: false }, Input::Key { code: 119, down: false, repeat: false }], &mut |h| {
-            matches!(h[0], Heard::Key(_, 0x1D, false, true, false))
-        });
-
-        // Some keys open the Start menu and such.
-        game.to_front();
         let mouse = |h: &[Heard]| h.iter().filter_map(|h| if let Heard::Mouse(_, x, y, abs, b, d) = h { Some((*x, *y, *abs, *b, *d)) } else { None }).collect::<Vec<_>>();
         go("relative", &[Input::Relative { dx: 10, dy: -5 }, Input::Relative { dx: -300, dy: 1 }], &mut |h| {
             mouse(h) == [(10, -5, false, 0, 0), (-300, 1, false, 0, 0)]
@@ -1110,34 +1123,23 @@ mod tests {
         go("click at", &[Input::Button { button: 0, down: true, pos: Some((20000, 20000)) }, Input::Button { button: 0, down: false, pos: None }], &mut |h| {
             mouse(h).iter().map(|m| (m.2, m.3)).collect::<Vec<_>>() == [(true, 0), (false, 1), (false, 2)]
         });
-        // On another display, the position comes from SendInput and the click still from the device.
-        inj.names[0] = [0; 32];
-        inj.rects[0] = RECT { left: 10, top: 10, right: 500, bottom: 500 };
-        apply(&mut inj, Input::Button { button: 0, down: true, pos: Some((0, 0)) });
-        apply(&mut inj, Input::Button { button: 0, down: false, pos: None });
-        let mut h = game.hear(60);
-        h.retain(|h| matches!(h, Heard::Mouse(..)));
-        if !matches!(&h[..], [Heard::Mouse(a, .., true, 0, _), Heard::Mouse(b, .., 1, _), Heard::Mouse(c, .., 2, _)] if a.is_empty() && ours(b, "0002") && ours(c, "0002")) {
-            wrong.push(format!("other display: {h:?}"));
-        }
 
-        // The way through the driver costs next to nothing.
-        let mut took: Vec<_> = (0..200)
-            .map(|i| {
-                let began = Instant::now();
-                apply(&mut inj, Input::Relative { dx: if i % 2 == 0 { 5 } else { -5 }, dy: 0 });
-                let mut m = MSG::default();
-                while m.message != WM_INPUT && began.elapsed() < Duration::from_millis(500) {
-                    let _ = unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) };
-                }
-                began.elapsed()
-            })
-            .collect();
-        took.sort();
-        eprintln!("median {:?}, 99% {:?}, longest {:?}", took[100], took[198], took[199]);
-        if took[100] > Duration::from_millis(5) {
-            wrong.push(format!("slow: {:?}", took[100]));
+        // Every key gives the same scan code as with SendInput. These come last, as some open the Start menu
+        // and such, which stay in front.
+        for code in (1..=127).filter(|c| scancode(*c).is_some_and(|_| !(113..=115).contains(c))) {
+            let (sc, ext) = scancode(code).unwrap();
+            let evs = [Input::Key { code, down: true, repeat: false }, Input::Key { code, down: true, repeat: true }, Input::Key { code, down: false, repeat: false }];
+            go(&format!("key {code}"), &evs, &mut |h| {
+                let mut keys: Vec<_> = h.iter().filter_map(|h| if let Heard::Key(_, sc, e0, e1, up) = h { Some((*sc, *e0, *e1, *up)) } else { None }).collect();
+                // Real keyboards put a shift around some keys that is none, and so does Windows for this one.
+                keys.retain(|k| (k.0, k.1) != (0x2A, true));
+                // Windows keeps Print Screen going down to itself.
+                keys.ends_with(&[(sc, ext, false, true)]) && (code == 99 || keys == [(sc, ext, false, false), (sc, ext, false, true)])
+            });
         }
+        go("pause", &[Input::Key { code: 119, down: true, repeat: false }, Input::Key { code: 119, down: false, repeat: false }], &mut |h| {
+            matches!(h[0], Heard::Key(_, 0x1D, false, true, false))
+        });
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
