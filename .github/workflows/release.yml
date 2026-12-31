@@ -97,13 +97,16 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-24.04
+    # For binutils 2.44, the oldest that Rust supports: with Ubuntu's 2.41, programs crash at start since Rust 1.101.
+    container: rust:trixie
+    defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: Install what the build needs
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake zip nsis gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          apt-get update
+          apt-get install -y cmake nsis zip zstd gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
       - name: What the libraries depend on
         id: libraries
