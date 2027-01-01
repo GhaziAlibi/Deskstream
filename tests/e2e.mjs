@@ -1173,6 +1173,21 @@ try {
     assert(await p.isVisible('#home') && !await p.isVisible('#viewer'));
     await p.close();
   });
+  await check('no encoder is opened once everyone has left', async () => {
+    const p = await fresh('#view=desk');
+    const from = share.log.length, left = () => share.log.slice(from).split(' left').length - 1;
+    for (let i = 1; i <= 8; i++) {
+      await until('the picture', () => p.evaluate(() => !document.getElementById('status').offsetParent));
+      await sleep(200);
+      await p.evaluate(() => { location.hash = ''; });
+      await until('the end', () => left() >= i);
+      await p.evaluate(() => { location.hash = '#view=desk'; });
+    }
+    await watch(p, 1);
+    await p.close();
+    // The browser here takes H.264 only, so nobody asked for this.
+    assert(!/Hevc/.test(share.log.slice(from)), share.log.slice(from));
+  });
   await check('no picture is sent to a tab that is hidden', async () => {
     const p = await fresh('#view=desk'), other = await fresh('#view=desk');
     const hide = (on) => p.evaluate((on) => { Object.defineProperty(document, 'hidden', { value: on, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, on);
