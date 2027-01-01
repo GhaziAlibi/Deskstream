@@ -1,7 +1,7 @@
 //! Hardware video encoding through Media Foundation, which every GPU vendor's driver plugs into.
 #![allow(non_upper_case_globals)] // constant names come from the Windows SDK
 
-use crate::{EncoderConfig, av1};
+use crate::{EncoderConfig, av1, patience::Silence};
 use anyhow::{Context, Result, bail};
 use std::{
     mem::ManuallyDrop,
@@ -27,7 +27,7 @@ pub(crate) struct Encoder {
     events: IMFMediaEventGenerator,
     api: ICodecAPI,
     _manager: IMFDXGIDeviceManager,
-    codec: Codec,
+    pub codec: Codec,
     fps: u32,
     frames: i64,
     /// Those that came out again.
@@ -39,6 +39,7 @@ pub(crate) struct Encoder {
     headers: Vec<u8>,
     /// A keyframe was requested and goes with the next input.
     key_due: bool,
+    silence: Silence,
 }
 
 fn pair(hi: u32, lo: u32) -> u64 {
@@ -157,6 +158,7 @@ impl Encoder {
                 waiting: 0,
                 headers: vec![],
                 key_due: false,
+                silence: Silence::default(),
             })
         }
     }
@@ -188,10 +190,18 @@ impl Encoder {
         }
     }
 
-    pub fn encode(&mut self, tex: &ID3D11Texture2D, key: bool, out: &mut Vec<u8>) -> Result<Option<bool>> {
-        if !self.pump(Duration::from_millis(100), |e| e.wanted > 0 || e.waiting > 0)? {
+    /// Waits a moment until it wants a picture or has a frame. False when it does not yet, as the
+    /// graphics card is busy. An error when that lasts.
+    pub fn listen(&mut self) -> Result<bool> {
+        let heard = self.pump(Duration::from_millis(100), |e| e.wanted > 0 || e.waiting > 0)?;
+        if self.silence.hangs(heard, Instant::now()) {
             bail!("the encoder stopped responding");
         }
+        Ok(heard)
+    }
+
+    /// Call it once `listen` has returned true.
+    pub fn encode(&mut self, tex: &ID3D11Texture2D, key: bool, out: &mut Vec<u8>) -> Result<Option<bool>> {
         self.key_due |= key;
         if self.wanted > 0 {
             unsafe {

@@ -3,6 +3,8 @@
 pub mod audio;
 mod av1;
 pub mod mic;
+#[cfg(any(windows, test))]
+mod patience;
 pub mod test_pattern;
 
 #[cfg(target_os = "linux")]

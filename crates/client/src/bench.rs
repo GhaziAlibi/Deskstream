@@ -44,6 +44,10 @@ pub async fn run(cfg: Config, secs: u64) -> Result<()> {
                 bytes += buf.len();
                 fresh += new as u32;
             }
+            if gaps.len() < 2 {
+                println!("  hardly any frame came out\n");
+                continue;
+            }
             gaps.remove(0);
             for v in [&mut gaps, &mut enc] {
                 v.sort_by(f64::total_cmp);
