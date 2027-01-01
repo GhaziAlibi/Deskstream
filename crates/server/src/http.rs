@@ -8,7 +8,7 @@ use crate::{
     tls::Tls,
 };
 use anyhow::{Result, bail};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{io::Write as _, net::IpAddr, sync::{Arc, LazyLock}, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -33,6 +33,14 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/probe.js", "text/javascript", include_str!("../../../web/probe.js")),
     ("/keys.js", "text/javascript", include_str!("../../../web/keys.js")),
 ];
+/// What goes out instead of each of the files: compressed, and a name for this version of it.
+static READY: LazyLock<Vec<(Vec<u8>, String)>> = LazyLock::new(|| {
+    FILES.iter().map(|(_, _, body)| {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let z = z.write_all(body.as_bytes()).and_then(|()| z.finish()).expect("memory takes everything");
+        (z, format!("\"{}\"", &wire::b64(&crate::tls::sha256(body.as_bytes()))[..16]))
+    }).collect()
+});
 /// `@` is where else the page may connect to.
 const HEADERS: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
 Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; \
@@ -49,7 +57,7 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, tls: Tls) -> Result
         let (tcp, addr) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("accept: {e}");
+                wire::log!("accept: {e}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -58,7 +66,7 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, tls: Tls) -> Result
         if proxied && !relay.cfg.trusts(ip) {
             // Once, as anybody can cause it.
             if !std::mem::replace(&mut warned, true) {
-                eprintln!("refused a connection from {ip}, which is not in trusted_proxies");
+                wire::log!("refused a connection from {ip}, which is not in trusted_proxies");
             }
             continue;
         }
@@ -66,6 +74,10 @@ pub async fn serve(relay: Arc<Relay>, listener: TcpListener, tls: Tls) -> Result
         let (relay, tls) = (relay.clone(), tls.clone());
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
+            // The system would queue megabytes for a viewer on a slow line, and show them seconds late.
+            // What does not fit is dropped before it is sent instead, see `ws::Out::datagram`.
+            #[cfg(target_os = "linux")]
+            let _ = socket2::SockRef::from(&tcp).set_tcp_notsent_lowat(128 << 10);
             let _ = connection(relay, tls, tcp, ip, guard).await;
         });
     }
@@ -197,10 +209,9 @@ async fn connection(relay: Arc<Relay>, tls: Arc<Tls>, tcp: tokio::net::TcpStream
             let body = serde_json::json!({ "you": Net::of(ip).to_string(), "stream": show(List::Stream), "watch": watch }).to_string();
             reply(&mut s, "200 OK", "application/json", PRIVATE, body.as_bytes()).await?;
         } else if let (Some(at), "/worker.js", true) = (relay.cfg.direct_video, path, relay.login.as_ref().is_some_and(|l| l.ticket(header("cookie")).is_some()) || expected()) {
-            let (_, ty, body) = FILES.iter().find(|f| f.0 == path).unwrap();
-            answer(&mut s, "200 OK", ty, PRIVATE, &format!(" https://{at}"), body.as_bytes()).await?;
-        } else if let Some((_, ty, body)) = FILES.iter().find(|f| f.0 == path) {
-            respond(&mut s, "200 OK", ty, body.as_bytes()).await?;
+            file(&mut s, path, &head, Some(format!(" https://{at}"))).await?;
+        } else if FILES.iter().any(|f| f.0 == path) {
+            file(&mut s, path, &head, None).await?;
         } else {
             respond(&mut s, "404 Not Found", "text/plain", b"not found").await?;
         }
@@ -252,6 +263,25 @@ async fn read_body(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, length: 
     Ok(buf.drain(..length).collect())
 }
 
+/// One of `FILES`. With `connect`, it is only for who asked.
+async fn file(s: &mut (impl AsyncWrite + Unpin), path: &str, head: &str, connect: Option<String>) -> Result<()> {
+    let i = FILES.iter().position(|f| f.0 == path).unwrap();
+    let ((_, ty, body), (small, tag)) = (FILES[i], &READY[i]);
+    let (mut body, mut more) = (body.as_bytes(), "Vary: Accept-Encoding\r\n".to_string());
+    if header(head, "accept-encoding").is_some_and(|e| e.split(',').any(|e| e.trim().eq_ignore_ascii_case("gzip"))) {
+        body = small;
+        more += "Content-Encoding: gzip\r\n";
+    }
+    if let Some(at) = connect {
+        return answer(s, "200 OK", ty, &(more + PRIVATE), &at, body).await;
+    }
+    more += &format!("Cache-Control: no-cache\r\nETag: {tag}\r\n");
+    // Proxies mark tags of what they compress again as weak.
+    let has = header(head, "if-none-match").is_some_and(|t| t.split(',').any(|t| t.trim().trim_start_matches("W/") == tag));
+    let (status, body) = if has { ("304 Not Modified", &[][..]) } else { ("200 OK", body) };
+    answer(s, status, ty, &more, "", body).await
+}
+
 async fn respond(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, body: &[u8]) -> Result<()> {
     reply(s, status, ty, "Cache-Control: no-cache\r\n", body).await
 }
@@ -262,7 +292,7 @@ async fn reply(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: 
 
 async fn answer(s: &mut (impl AsyncWrite + Unpin), status: &str, ty: &str, more: &str, connect: &str, body: &[u8]) -> Result<()> {
     // An answer without content must not give a length.
-    let kind = if status.starts_with("204") { String::new() } else { format!("Content-Type: {ty}\r\nContent-Length: {}\r\n", body.len()) };
+    let kind = if status.starts_with("204") || status.starts_with("304") { String::new() } else { format!("Content-Type: {ty}\r\nContent-Length: {}\r\n", body.len()) };
     let head = format!("HTTP/1.1 {status}\r\n{kind}{more}{}\r\n", HEADERS.replace('@', connect));
     s.write_all(&[head.as_bytes(), body].concat()).await?;
     s.flush().await?;

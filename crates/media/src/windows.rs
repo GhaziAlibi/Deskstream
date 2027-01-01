@@ -196,6 +196,20 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
 }
 
 /// Windows has no system button that ends a capture.
+/// Nobody is asked there.
+pub fn asks() -> bool {
+    false
+}
+
+#[derive(Debug)]
+pub struct Declined;
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("declined")
+    }
+}
+
 pub fn stopped_by_user() -> bool {
     false
 }
@@ -368,7 +382,7 @@ impl Pipe {
         }
     }
 
-    pub fn open_encoder(&mut self, cfg: EncoderConfig) -> Result<String> {
+    pub fn open_encoder(&mut self, cfg: EncoderConfig) -> Result<Option<String>> {
         self.close_encoder();
         self.conv = Some(self.converter(cfg.width, cfg.height, cfg.fps)?);
         let e = Encoder::open(&self.gpu.device, cfg)?;
@@ -376,7 +390,7 @@ impl Pipe {
         self.enc = Some(e);
         self.enc_size = self.size;
         self.dirty = true;
-        Ok(name)
+        Ok(Some(name))
     }
 
     pub fn close_encoder(&mut self) {
@@ -398,6 +412,21 @@ impl Pipe {
 
     pub fn set_bitrate(&mut self, bps: u32) -> bool {
         self.enc.as_mut().is_some_and(|e| e.set_bitrate(bps))
+    }
+
+    /// The displays are followed while it runs.
+    pub fn outdated(&self, _idle: bool) -> bool {
+        false
+    }
+
+    /// No encoder rests there.
+    pub fn no_rest(&mut self) -> bool {
+        false
+    }
+
+    /// Only Linux has encoders that need this.
+    pub fn restart(&mut self, _bps: u32) -> bool {
+        false
     }
 
     fn converter(&self, w: u32, h: u32, fps: u32) -> Result<Converter> {

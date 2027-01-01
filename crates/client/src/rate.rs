@@ -16,12 +16,25 @@ pub struct Rate {
     last_cut: Instant,
     /// Until the first sign of congestion, climb quickly.
     probing: bool,
-    /// What got through at the last cut. Nearly up to there, climb quickly too.
+    /// What the connection carried in the last queue. Nearly up to there, climb quickly too.
     known: f64,
+    /// The rate that went through before that queue.
+    before: f64,
+    /// Since when more than `known` goes through without a queue.
+    past: Option<Instant>,
+    /// The queue that the last cut answered, until it is gone.
+    queue: Option<Queue>,
     /// The last reports about frames that arrived, oldest first.
     recent: VecDeque<Report>,
     /// Since when frames have been very late, without a break.
     late: Option<Instant>,
+}
+
+struct Queue {
+    /// Its length in milliseconds at the last cut.
+    delay: f64,
+    /// What arrives while it drains, which is all that the connection carries.
+    carried: f64,
 }
 
 struct Report {
@@ -35,7 +48,14 @@ const REPORTS: usize = 3;
 
 impl Rate {
     pub fn new(max_bps: f64, now: Instant) -> Self {
-        Self { max: max_bps, target: max_bps.min(12.0e6), parity: 20.0, loss: 0.0, last: now, last_cut: now, probing: true, known: 0.0, recent: VecDeque::new(), late: None }
+        Self { max: max_bps, target: max_bps.min(12.0e6), parity: 20.0, loss: 0.0, last: now, last_cut: now, probing: true, known: 0.0, before: 0.0, past: None, queue: None, recent: VecDeque::new(), late: None }
+    }
+
+    /// Nothing arrives for a while, or begins to again. What was measured before says nothing then.
+    pub fn pause(&mut self) {
+        self.recent.clear();
+        self.late = None;
+        self.queue = None;
     }
 
     /// `delay_ms` is how long frames queue on the way, above the best time seen recently.
@@ -54,29 +74,50 @@ impl Rate {
         if self.recent.len() == REPORTS {
             self.recent.pop_front();
         }
-        self.recent.push_back(Report { delay: f.delay_ms as f64, loss, received: f.kbps as f64 * 1000.0 });
+        let (delay, arrived) = (f.delay_ms as f64, f.kbps as f64 * 1000.0);
+        self.recent.push_back(Report { delay, loss, received: arrived });
         self.late = if f.delay_ms > 60 { self.late.or(Some(now)) } else { None };
 
         // One report may cover the gap before a burst, so none counts alone.
         let two = || self.recent.iter().rev().take(2);
         let received = two().map(|r| r.received).fold(0.0, f64::max);
-        let stuck = self.late.is_some_and(|t| now - t > Duration::from_millis(500));
+        if let Some(q) = &mut self.queue {
+            q.carried += (arrived - q.carried) * 0.25;
+        }
+        // One that drains well needs no further cut, however long it still is.
+        let drains = self.queue.as_ref().is_some_and(|q| delay < q.delay * 0.7);
+        let stuck = !drains && self.late.is_some_and(|t| now - t > Duration::from_millis(500));
         if self.congested(received) || stuck {
             // One cut per interval, so its effect is seen before the next.
             if now - self.last_cut > Duration::from_millis(300) {
+                if self.queue.is_none() {
+                    self.before = self.target;
+                }
                 self.known = self.target.min(received.max(MIN));
+                self.queue = Some(Queue { delay, carried: self.known });
                 self.target = (self.known * if stuck { 0.6 } else { 0.85 }).max(MIN);
                 self.last_cut = now;
+                self.past = None;
                 self.probing = false;
             }
+        } else if let Some(q) = self.queue.take_if(|_| delay < 15.0) {
+            // It was sent less than the connection carries only to drain the queue.
+            self.known = q.carried.clamp(self.known, self.before);
+            self.target = self.target.max(self.known * 0.85);
         } else if f.delay_ms < 15 && now - self.last_cut > Duration::from_millis(700) {
             // A still screen sends little, which says nothing about how much would fit.
             if received > self.target * 0.4 {
-                // Back to nearly what got through before, then carefully past it.
-                let per_sec = match self.target / self.known {
+                // Back to nearly what got through in the queue, then carefully past it, unless far more
+                // went through before. Once that has gone well for a while, climb quickly again.
+                let over = self.target / self.known;
+                if over < 1.05 {
+                    self.past = None;
+                }
+                let per_sec = match over {
                     _ if self.probing => 0.6,
                     x if x < 0.9 => 0.6,
-                    x if x < 1.05 => 0.02,
+                    x if x < 1.05 && self.before < self.known * 1.5 => 0.02,
+                    _ if now - *self.past.get_or_insert(now) > Duration::from_secs(2) => 0.3,
                     _ => 0.08,
                 };
                 self.target = (self.target * (1.0 + per_sec * dt)).min(self.max);
@@ -120,6 +161,11 @@ mod tests {
 
     /// A link with a fixed capacity and a queue, fed at the controller's target.
     fn simulate(capacity: impl Fn(f64) -> f64, loss: f64, secs: f64) -> (Rate, f64) {
+        watch(capacity, loss, secs, |_, _, _| {})
+    }
+
+    /// The same, and tells `see` the time, the target and the delay after every report.
+    fn watch(capacity: impl Fn(f64) -> f64, loss: f64, secs: f64, mut see: impl FnMut(f64, f64, f64)) -> (Rate, f64) {
         let start = Instant::now();
         let mut r = Rate::new(60e6, start);
         let (mut queue, mut worst_late) = (0.0f64, 0.0f64);
@@ -136,8 +182,28 @@ mod tests {
             }
             let f = Feedback { frame: 0, expected: 1000, received: (1000.0 * (1.0 - loss)) as u16, delay_ms: delay as u16, kbps: (out / 0.05 / 1000.0) as u32 };
             r.feedback(f, start + Duration::from_secs_f64(t));
+            see(t, r.target, delay);
         }
         (r, worst_late)
+    }
+
+    /// A connection that is slow for a while, and then as it was.
+    #[test]
+    fn comes_back_soon_after_a_slow_spell() {
+        for (slow, secs, lowest, soon) in [(4e6, 0.6, 2e6, 10.0), (8e6, 10.0, 3e6, 18.0), (3e6, 10.0, 1e6, 18.0)] {
+            let (mut low, mut back) = (f64::MAX, None);
+            watch(|t| if (20.0..20.0 + secs).contains(&t) { slow } else { 45e6 }, 0.0, 60.0, |t, target, _| {
+                if t > 20.0 {
+                    low = low.min(target);
+                }
+                if t > 20.0 + secs && back.is_none() && target > 35e6 {
+                    back = Some(t - 20.0 - secs);
+                }
+            });
+            // One queue costs the rate once, not again and again while it drains.
+            assert!(low >= lowest, "down to {low} at {slow}");
+            assert!(back.is_some_and(|s| s < soon), "back after {back:?} s from {slow}");
+        }
     }
 
     #[test]

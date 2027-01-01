@@ -66,6 +66,15 @@ pub fn random<const N: usize>() -> [u8; N] {
     out
 }
 
+/// Writes a line to the log. Unlike `eprintln!`, it goes on when nobody reads the log any more.
+#[macro_export]
+macro_rules! log {
+    ($($part:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($part)*);
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

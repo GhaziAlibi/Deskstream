@@ -1,12 +1,12 @@
 # Watching in a browser
 
-Open the server's page and choose the computer under **Your machines**. The controls show when you move the pointer to the top of the picture. **Sidebar** opens more.
+Open the server's page and choose the computer under **Your computers**. The controls show when you move the pointer to the top of the picture. In full screen, point at the small handle there, or click it. **Sidebar** opens more.
 
 What you can do there is decided on the computer you share. Mouse and keyboard are on for a new computer. Text, files and the microphone are off until you turn them on in its [settings](settings.md).
 
 ## Picture
 
-The two menus in the controls limit the resolution and the bitrate, for a slow connection. The page has the same under **This browser**, for every machine you open.
+The two menus in the controls limit the resolution and the bitrate, for a slow connection. The page has the same under **This browser**, for every computer you open.
 
 There, **Test this connection** measures the download, what the browser says it can decode, and how fast the screen refreshes. **Use these settings** saves the result for that browser.
 
@@ -16,21 +16,35 @@ A browser can only lower what the computer's settings allow. With several paired
 
 **Statistics** shows the frame rate, the delay, and whether the connection uses QUIC or TCP.
 
+While the page is in a hidden tab or window, the picture stops, to save data and work on both sides. Sound goes on, and so does the picture while you record.
+
 ## Mouse and keyboard
 
-**Capture mouse** is for games: it sends movement instead of a position, so that you can turn without end. Escape releases it. Without it, a game that turns the view with the mouse can spin wildly. Some games on Windows still ignore it, see [Games on Windows](windows-games.md).
+**Capture mouse** is for games: it sends movement instead of a position, so that you can turn without end. Escape or Ctrl+Alt+G gives the mouse back. In full screen, hold Escape, as a short press goes to the computer. Without it, a game that turns the view with the mouse can spin wildly. Some games on Windows still ignore it, see [Games on Windows](windows-games.md).
 
 **Ctrl+Alt+Del** is there only for the [Windows service](windows-service.md).
 
+The browser keeps some keys for itself, such as Ctrl+W, which closes the tab. It asks first. In full screen, browsers based on Chromium pass these on too.
+
+These belong to the page. Hold Ctrl+Alt and press:
+
+| Key | What it does |
+|---|---|
+| **F** | Full screen |
+| **G** | Capture the mouse, or give it back |
+| **D** | Next display |
+| **S** | Statistics |
+| **Q** | Disconnect |
+
 ## Text
 
-With `clipboard = true`, text that you copy on one side can be pasted on the other, both ways.
+With `clipboard = true`, text that you copy on one side can be pasted on the other, both ways. At most 200,000 characters at a time.
 
 ## Several displays
 
 With more than one, a menu switches between them. This changes the picture for everyone watching.
 
-On Wayland, select every display you want to use if the permission dialog asks. After connecting another display, run `deskstream share stop` and then `deskstream share start`.
+On Wayland, select every display you want to use if the permission dialog asks. If one of them goes away, sharing starts again by itself. On KDE, a display that you connect later is added once nobody is watching. On other desktops, run `deskstream share stop` and then `deskstream share start` for that. Your desktop may ask for permission again.
 
 ## Files
 

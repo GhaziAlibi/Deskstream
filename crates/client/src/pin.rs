@@ -1,7 +1,7 @@
 //! A PIN that owners enter in the browser on every visit, so that a paired browser alone does not
 //! open this machine. This machine checks it, inside the encrypted connection.
 
-use crate::config::write_private;
+use crate::config::keep_private;
 use anyhow::{Context, Result, bail};
 use ring::pbkdf2;
 use std::{
@@ -45,7 +45,7 @@ pub fn set(dir: &Path, pin: &str) -> Result<()> {
     let salt = wire::random::<16>();
     let mut hash = [0; 32];
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, pin.as_bytes(), &mut hash);
-    write_private(&file(dir), format!("{} {}", wire::b64(&salt), wire::b64(&hash)).as_bytes())?;
+    keep_private(&file(dir), format!("{} {}", wire::b64(&salt), wire::b64(&hash)).as_bytes())?;
     crate::trust::Trust::new(dir).reset_login_tries()
 }
 

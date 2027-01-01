@@ -19,7 +19,7 @@ pub async fn run(cfg: Config, secs: u64) -> Result<()> {
             let (width, height) = media::scaled(pipe.size(), 1.0);
             let e = media::EncoderConfig { codec, width, height, fps: s.fps, bitrate: s.max_mbps * 800_000 };
             let name = match pipe.open_encoder(e) {
-                Ok(n) => n,
+                Ok(n) => n.unwrap_or_default(),
                 Err(err) => {
                     println!("{codec:?}: {err:#}\n");
                     continue;

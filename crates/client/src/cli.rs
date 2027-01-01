@@ -26,8 +26,7 @@ More commands, all with [--config FILE]:
   set KEY=VALUE...    change some, such as fps=60 clipboard=true
   share               share in this window, until Ctrl+C
   share log           print what sharing had to say, when something is wrong
-  set on_start=true   share whenever Deskstream starts, and on Linux after every login
-  share at-login on   Windows: share after every login; `off` stops that
+  set on_start=true   share after every login, and whenever Deskstream starts
   login-opens on [SERVER]
                       let browsers that log in to the server's page open this machine without pairing;
                       `off` stops that
@@ -75,7 +74,7 @@ pub fn main(mut args: Vec<String>) -> ExitCode {
         Err(e) => {
             if !json {
                 eprintln!("Error: {e:?}");
-            } else if let Err(e) = say(&Said::Error(format!("{e:#}"))) {
+            } else if let Err(e) = say(&Said::Error(net::plain(&e))) {
                 eprintln!("{e:#}");
             }
             ExitCode::FAILURE
@@ -111,6 +110,25 @@ async fn apply(path: &std::path::Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn rt() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+}
+
+fn set(path: &std::path::Path, pairs: &[&str], json: bool) -> Result<()> {
+    let cfg = config::load(path)?;
+    let new = pairs.iter().map(|p| cfg.share.typed(p)).collect::<Result<Vec<_>>>()?;
+    // Whoever is watching is not cut off for what only matters at the next start.
+    let later = new.iter().all(|(k, _)| *k == "on_start") && !start::out_of_date(path, &cfg);
+    config::save_share(path, &new)?;
+    if later && config::shared(&cfg.dir)? {
+        start::still_current(&cfg.dir)?;
+    }
+    if !json {
+        println!("Saved.");
+    }
+    rt()?.block_on(apply(path, json)).context("the settings are saved, but")
+}
+
 /// The server that is meant when none is named.
 fn only(cfg: &config::Config) -> Result<config::Server> {
     let mut all = cfg.servers();
@@ -134,7 +152,17 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
     let pin = take("--server-key")?;
     let pause = args.iter().position(|a| a == "--pause").map(|i| args.remove(i)).is_some();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let rt = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+    if let [what, .., "--help" | "-h"] | [what, "help"] | ["help" | "--help" | "-h", what, ..] = args[..]
+        && let Some(about) = about(what)
+    {
+        println!("{about}");
+        return Ok(());
+    }
+    // Commands also work without it.
+    #[cfg(windows)]
+    if let Err(e) = crate::at_login::adopt(&path) {
+        eprintln!("cannot note in the config that sharing starts at login: {e:#}");
+    }
     match args[..] {
         [] => start::overview(&path, USAGE),
         ["share", "start"] => rt()?.block_on(async {
@@ -152,9 +180,8 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
         ["share", "stop"] | ["stop"] if json => rt()?.block_on(start::halt(&path)).map(drop),
         ["share", "stop"] | ["stop"] => rt()?.block_on(start::end(&path)),
         ["share", "log"] => text(json, start::log(&path)?),
-        #[cfg(windows)]
-        ["share", "at-login", on @ ("on" | "off")] => crate::at_login::set_sharing(on == "on"),
-        ["share", "at-login", ..] => bail!("on this system, use: deskstream set on_start=true"),
+        // Its name before `on_start` did the same on every system.
+        ["share", "at-login", on @ ("on" | "off")] => set(&path, &[if on == "on" { "on_start=true" } else { "on_start=false" }], json),
         ["status", "--follow"] => status::follow(&path),
         ["status"] if json => say(&Said::Status(Box::new(status::look(&path)))),
         ["status"] => {
@@ -165,14 +192,7 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
             let all: Vec<_> = config::load(&path)?.share.all().iter().map(|(k, v)| format!("{k} = {v}")).collect();
             text(json, all.join("\n"))
         }
-        ["set", ref pairs @ ..] => {
-            let share = config::load(&path)?.share;
-            config::save_share(&path, &pairs.iter().map(|p| share.typed(p)).collect::<Result<Vec<_>>>()?)?;
-            if !json {
-                println!("Saved.");
-            }
-            rt()?.block_on(apply(&path, json)).context("the settings are saved, but")
-        }
+        ["set", ref pairs @ ..] => set(&path, pairs, json),
         ["login-opens", on @ ("on" | "off"), ref server @ ..] if server.len() < 2 => {
             let cfg = config::load(&path)?;
             let at = server.first().map_or_else(|| only(&cfg), |s| known(&cfg, s))?;
@@ -326,6 +346,9 @@ fn run(mut args: Vec<String>, json: bool) -> Result<()> {
             let at = known(&config::load(&path)?, address)?;
             open_browser(&format!("{}/#view={name}", at.page()))
         }
+        // Some drivers end the whole program when the graphics card fails. Sharing has to go on then too.
+        #[cfg(unix)]
+        ["tune" | "bench", ..] if pause => rt()?.block_on(start::paused(&path, &args)),
         ["tune"] => measure(&path, pause, tune::run(config::load(&path)?, &path, false)),
         ["tune", "--apply"] => measure(&path, pause, tune::run(config::load(&path)?, &path, true)),
         ["bench"] => measure(&path, pause, bench::run(config::load(&path)?, 10)),
@@ -347,8 +370,33 @@ fn known(cfg: &config::Config, server: &str) -> Result<config::Server> {
     found.with_context(|| format!("{server} is not in `deskstream list`"))
 }
 
+/// What the help says about one command.
+fn about(what: &str) -> Option<String> {
+    let mut out: Vec<&str> = vec![];
+    let mut inside = false;
+    for l in USAGE.lines().chain(MORE.lines()) {
+        // Its first line begins with it, and what belongs to that stands further right.
+        let bare = l.strip_prefix("deskstream ").or_else(|| l.strip_prefix("  ").filter(|l| !l.starts_with(' ')));
+        if let Some(b) = bare {
+            inside = b.split(' ').next() == Some(what);
+        } else if !l.starts_with(' ') {
+            inside = false;
+        }
+        if inside {
+            out.push(l.strip_prefix("deskstream ").unwrap_or(l).trim_start_matches("  "));
+        }
+    }
+    (!out.is_empty()).then(|| out.iter().map(|l| if l.starts_with(what) { format!("deskstream {l}") } else { format!("           {}", l.trim_start()) }).collect::<Vec<_>>().join("\n"))
+}
+
 fn measure(path: &std::path::Path, pause: bool, work: impl Future<Output = Result<()>>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    #[cfg(unix)]
+    let r = {
+        let _ = (path, pause);
+        rt.block_on(work)
+    };
+    #[cfg(not(unix))]
     let r = rt.block_on(async { if pause { start::paused(path, work).await } else { work.await } });
     // After Ctrl+C, a measurement may still go on.
     rt.shutdown_background();
@@ -372,8 +420,7 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
         if old.find(url).is_some() && !place.is(url) {
             config::readdress(path, &place, url, pin.as_deref())?;
         } else if old.find(url).is_none() {
-            std::fs::write(path, config::add_server(&std::fs::read_to_string(path)?, url, pin.as_deref()))?;
-            config::load(path)?;
+            config::write(path, &config::add_server(&std::fs::read_to_string(path)?, url, pin.as_deref()))?;
         }
     } else {
         (place, _) = config::create(path, &place, url, pin.as_deref())?;
@@ -391,4 +438,20 @@ async fn enroll(path: &std::path::Path, url: &str, code: &str, pin: Option<Strin
         println!("Enrolled as {name}. Review {} and then run: deskstream share start", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_for_one_command() {
+        let join = about("join").unwrap();
+        assert!(join.starts_with("deskstream join SERVER") && join.lines().count() == 1, "{join}");
+        let tune = about("tune").unwrap();
+        assert!(tune.starts_with("deskstream tune [--apply]") && !tune.contains("bench"), "{tune}");
+        let service = about("service").unwrap();
+        assert!(service.contains("deskstream service games on") && service.contains("administrator") && !service.contains("open [SERVER]"), "{service}");
+        assert!(about("share").unwrap().contains("share log") && about("nothing").is_none());
+    }
 }

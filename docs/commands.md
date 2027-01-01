@@ -15,7 +15,6 @@ Plain `deskstream` says how things are. `deskstream help` lists everything.
 | `deskstream share stop` | Stops that. Windows: also stops the service, until `share start` |
 | `deskstream share` | Shares in this terminal, until Ctrl+C |
 | `deskstream share log` | Prints what sharing had to say, when something is wrong |
-| `deskstream share at-login on` | Windows: [shares after every login](install.md#share-without-being-asked). `off` stops that |
 | `deskstream status` | Whether this screen is shared, and who is watching. Windows: also whether the service runs |
 | `deskstream list` | Lists your servers |
 | `deskstream leave SERVER` | Leaves one |
@@ -42,6 +41,7 @@ An address is an IP address, a name, or a full `https://...`. An IP address, a n
 |---|---|
 | `deskstream set` | Lists the [settings](settings.md) |
 | `deskstream set KEY=VALUE...` | Changes some, such as `fps=60 clipboard=true` |
+| `deskstream set on_start=true` | [Shares after every login](install.md#share-without-being-asked), and whenever Deskstream starts |
 | `deskstream tune [--apply]` | Suggests [the best settings](settings.md#find-the-best-settings), or saves them |
 | `deskstream bench [SECONDS]` | Measures capture and encoding of the real screen, for 10 seconds unless you say otherwise |
 | `deskstream log` | Prints [how long each step took](troubleshooting.md#a-delay) |

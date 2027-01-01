@@ -10,6 +10,8 @@ deskstream-view 'https://203.0.113.5:8443/#pair=...'    # open a pairing link
 
 It asks for the login, the code and the PIN in the terminal. It remembers the server and the machines, so later `deskstream-view` alone is enough.
 
+If the connection is lost, it connects again by itself. When that needs the PIN again, the window says so, and the question is in the terminal.
+
 The first time, it shows the key of a server that made its own certificate, and asks whether to trust it.
 
 ## What works

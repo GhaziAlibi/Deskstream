@@ -379,6 +379,8 @@ impl Window {
                 // The machine lets go of everything when a viewer is gone.
                 self.hands.release();
             }
+            // Until it was right, as nothing else happens before.
+            ToWindow::Pin => self.away = Some("Type the PIN in the terminal where you started this program.".into()),
             ToWindow::Stats(s) => {
                 self.stats = s;
                 let t = self.shown.1.elapsed().as_secs_f64();

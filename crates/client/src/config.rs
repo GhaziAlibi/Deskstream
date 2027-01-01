@@ -139,7 +139,7 @@ impl Server {
         for (from, to) in [(self.key_file.clone(), to.key_file.clone()), (self.dir.join("name"), to.dir.join("name")), (self.dir.join("page"), to.dir.join("page"))] {
             match std::fs::read(&from) {
                 Ok(data) => {
-                    write_private(&to, &data)?;
+                    keep_private(&to, &data)?;
                     std::fs::remove_file(&from)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -230,11 +230,35 @@ pub fn default_path() -> PathBuf {
 
 pub fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read {}; run `deskstream join SERVER` first", path.display()))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("this computer is on no server yet. Run: deskstream join SERVER"),
+            _ => anyhow::Error::from(e).context(format!("cannot read {}", path.display())),
+        })?;
     let mut c: Config = toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
     c.dir = std::path::absolute(path)?.parent().context("bad config path")?.into();
     check(&c, path)?;
     Ok(c)
+}
+
+/// Replaces the config in one step, so that nobody finds half of it. A link to it stays one.
+pub fn write(path: &Path, text: &str) -> Result<()> {
+    let path = &path.canonicalize().unwrap_or_else(|_| path.into());
+    check(&toml::from_str(text).with_context(|| format!("cannot edit {}", path.display()))?, path)?;
+    let tmp = beside(path);
+    let put = || {
+        std::fs::write(&tmp, text)?;
+        if let Ok(m) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::File::options().write(true).open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    put().inspect_err(|_| drop(std::fs::remove_file(&tmp))).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// A name that nobody else uses, for what is about to replace this file.
+fn beside(path: &Path) -> PathBuf {
+    path.with_extension(format!("{:08x}.tmp", u32::from_ne_bytes(wire::random())))
 }
 
 /// What the types do not say about a config.
@@ -333,8 +357,7 @@ fn rewrite(path: &Path, at: usize, url: &str, key: Option<&str>, login_opens: Op
     if toml::from_str::<Config>(&new).map(list).unwrap_or_default() != want {
         bail!("cannot edit {}; write this there by hand for {old}:\n\n{}", path.display(), lines(url, key, login_opens).join("\n"));
     }
-    std::fs::write(path, new)?;
-    Ok(())
+    write(path, &new)
 }
 
 /// Where the config stays while this machine is on no relay, for the settings in it.
@@ -348,7 +371,7 @@ pub fn create(path: &Path, place: &Server, url: &str, key: Option<&str>) -> Resu
     let left = left_file(path);
     let kept = std::fs::read_to_string(&left).is_ok_and(|text| std::fs::write(path, text).is_ok() && rewrite(path, 0, url, key, None).is_ok());
     if !kept {
-        std::fs::write(path, template(url, key)).with_context(|| format!("cannot write {}", path.display()))?;
+        write(path, &template(url, key))?;
     }
     let first = load(path)?.servers().remove(0);
     if place.key_file != first.key_file {
@@ -415,7 +438,7 @@ pub fn remove_server(path: &Path, url: &str) -> Result<Server> {
         gone.move_to(&Server::further(&cfg.dir, &gone.url, None))?;
         block.move_to(&all[0])?;
     }
-    std::fs::write(path, new)?;
+    write(path, &new)?;
     Ok(gone)
 }
 
@@ -436,7 +459,8 @@ impl Share {
 /// Sets keys in the `[share]` section and leaves everything else, comments included, as it was.
 pub fn set_share(text: &str, values: &[(&str, String)]) -> String {
     let mut lines: Vec<String> = text.lines().map(Into::into).collect();
-    let start = lines.iter().position(|l| l.trim() == "[share]").unwrap_or_else(|| {
+    let header = |l: &String| l.split('#').next().unwrap().split_whitespace().collect::<String>() == "[share]";
+    let start = lines.iter().position(header).unwrap_or_else(|| {
         lines.extend(["".into(), "[share]".into()]);
         lines.len() - 1
     });
@@ -515,11 +539,17 @@ impl Share {
             bail!("there is no setting {key}; there are {}", keys.join(", "));
         };
         let quoted = |v: &str| if v.starts_with(['"', '\'']) { v.to_string() } else { v.to_string().written() };
-        Ok((key, match now.as_bytes()[0] {
+        let value = match now.as_bytes()[0] {
             b'"' => quoted(value),
             b'[' if !value.starts_with('[') => format!("[{}]", value.split(',').map(|v| quoted(v.trim())).collect::<Vec<_>>().join(", ")),
+            b't' | b'f' if !matches!(value, "true" | "false") => bail!("{key} is true or false, not {value}"),
+            b'0'..=b'9' if value.parse::<f32>().is_err() => bail!("{key} is a number, not {value}"),
             _ => value.into(),
-        }))
+        };
+        if let Err(e) = toml::from_str::<Share>(&format!("{key} = {value}")) {
+            bail!("{key} cannot be {value}: {}", e.message());
+        }
+        Ok((key, value))
     }
 
     /// What to write to turn `self` into `new`.
@@ -545,6 +575,11 @@ impl Share {
 /// Writes settings of `[share]` to the config, and nothing if anything else would change with them or
 /// the result were not a config.
 pub fn save_share(path: &Path, values: &[(&str, String)]) -> Result<()> {
+    write(path, &edit_share(path, values)?)
+}
+
+/// The text that `save_share` writes.
+pub fn edit_share(path: &Path, values: &[(&str, String)]) -> Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let new = set_share(&text, values);
     let by_hand = || {
@@ -560,7 +595,7 @@ pub fn save_share(path: &Path, values: &[(&str, String)]) -> Result<()> {
         bail!(by_hand());
     }
     check(&toml::from_str(&new).with_context(by_hand)?, path)?;
-    std::fs::write(path, new).with_context(|| format!("cannot write {}", path.display()))
+    Ok(new)
 }
 
 impl Config {
@@ -598,16 +633,33 @@ fn is_page(u: &str) -> bool {
     u.parse::<url::Url>().is_ok_and(|p| p.scheme() == "https" && p.origin().ascii_serialization() == u)
 }
 
+/// For what says how things are now.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    put(path, data, false)
+}
+
+/// For what must not be lost when the power fails, such as keys.
+pub fn keep_private(path: &Path, data: &[u8]) -> Result<()> {
+    put(path, data, true)
+}
+
+fn put(path: &Path, data: &[u8], keep: bool) -> Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let tmp = path.with_extension("tmp");
-    o.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?.write_all(data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let tmp = beside(path);
+    let put = || {
+        let mut f = o.open(&tmp)?;
+        f.write_all(data)?;
+        if keep {
+            f.sync_all()?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    put().inspect_err(|_| drop(std::fs::remove_file(&tmp))).with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn identity(path: &Path, create: bool) -> Result<Identity> {
@@ -615,7 +667,7 @@ fn identity(path: &Path, create: bool) -> Result<Identity> {
         Ok(t) => wire::unb64_32(t.trim()).with_context(|| format!("{} is corrupt", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             let seed = wire::random::<32>();
-            write_private(path, wire::b64(&seed).as_bytes())?;
+            keep_private(path, wire::b64(&seed).as_bytes())?;
             seed
         }
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
@@ -630,7 +682,7 @@ pub fn template(url: &str, pin: Option<&str>) -> String {
 
 [share]
 enabled = false         # nothing is shared until this is true
-on_start = false        # share whenever Deskstream starts, and on Linux after every login
+on_start = false        # share after every login, and whenever Deskstream starts
 allow_input = false     # let viewers use the mouse and keyboard
 input_devices = false   # Windows service: as a real keyboard and mouse, for games. Online ones may ban you for it
 clipboard = false       # copy text between this machine and viewers
@@ -875,5 +927,41 @@ mod tests {
         for (r, ok) in [("native", true), ("2560x1440", true), ("720", true), ("big", false), ("9p", false)] {
             assert_eq!(Share { resolution: r.into(), ..Default::default() }.max_height().is_ok(), ok, "{r}");
         }
+    }
+
+    #[test]
+    fn sections_with_a_comment_are_found() {
+        let dir = std::env::temp_dir().join(format!("ds-note-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+        std::fs::write(&path, template("https://a.example", None).replace("[share]", "[ share ]   # mine")).unwrap();
+        save_share(&path, &[("enabled", "true".into())]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(load(&path).unwrap().share.enabled && text.contains("[ share ]   # mine") && !text.contains("[share]"));
+        // What would not be a config any more is not written.
+        assert!(write(&path, "server = 1").is_err() && write(&path, &text.replace("fps = 120", "fps = 0")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // A link stays one, and nothing is left behind.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+            save_share(&link, &[("fps", "60".into())]).unwrap();
+            assert!(link.is_symlink() && load(&path).unwrap().share.fps == 60);
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o640);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| f.path().extension().unwrap() == "toml"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_typed_wrong_is_explained() {
+        let why = |p: &str| Share::default().typed(p).unwrap_err().to_string();
+        assert_eq!(why("fps=abc"), "fps is a number, not abc");
+        assert_eq!(why("clipboard=yes"), "clipboard is true or false, not yes");
+        assert!(why("codecs=vp9").starts_with("codecs cannot be [\"vp9\"]: unknown variant"), "{}", why("codecs=vp9"));
+        assert!(why("fps=1.5").starts_with("fps cannot be 1.5"));
+        assert_eq!(Share::default().typed("min_scale=1").unwrap().1, "1");
     }
 }

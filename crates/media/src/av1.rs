@@ -1,30 +1,42 @@
 //! The little of AV1's format that has to be known here.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code, reason = "each system needs its own part")]
 
-/// Whether the units (OBUs) of a frame include a sequence header, without which no decoder can start.
-pub(crate) fn has_sequence_header(d: &[u8]) -> bool {
+const SEQUENCE_HEADER: u8 = 1;
+pub(crate) const PADDING: u8 = 15;
+
+/// One unit (OBU) of a frame, and where the next one begins.
+pub(crate) struct Unit {
+    pub kind: u8,
+    pub end: usize,
+}
+
+pub(crate) fn units(d: &[u8]) -> impl Iterator<Item = Unit> {
     let mut at = 0;
-    while let Some(&head) = d.get(at) {
-        if head >> 3 & 15 == 1 {
-            return true;
-        }
+    std::iter::from_fn(move || {
+        let head = *d.get(at)?;
         at += 1 + (head >> 2 & 1) as usize;
+        let mut len = 0usize;
         if head & 2 == 0 {
             // Without a length it is the last one.
-            return false;
-        }
-        let mut len = 0usize;
-        for i in 0..8 {
-            let Some(&b) = d.get(at) else { return false };
-            at += 1;
-            len |= ((b & 127) as usize) << (7 * i);
-            if b & 128 == 0 {
-                break;
+            len = d.len();
+        } else {
+            for i in 0..8 {
+                let b = d.get(at).copied().unwrap_or(0);
+                at += 1;
+                len |= ((b & 127) as usize) << (7 * i);
+                if b & 128 == 0 {
+                    break;
+                }
             }
         }
-        at = at.saturating_add(len);
-    }
-    false
+        at = at.saturating_add(len).min(d.len());
+        Some(Unit { kind: head >> 3 & 15, end: at })
+    })
+}
+
+/// Whether a frame includes a sequence header, without which no decoder can start.
+pub(crate) fn has_sequence_header(d: &[u8]) -> bool {
+    units(d).any(|u| u.kind == SEQUENCE_HEADER)
 }
 
 /// The sequence header from what an encoder gives as its description: the unit itself, or the

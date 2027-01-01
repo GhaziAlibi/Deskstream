@@ -4,7 +4,7 @@
 use crate::{close_window, icon::{self, Look}, jobs, watch::Watch};
 use anyhow::{Context, Result};
 use client::status::State;
-use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, thread::JoinHandle, time::Duration};
 
 const EVERY: Duration = Duration::from_millis(1000);
 
@@ -56,16 +56,14 @@ fn quit(path: &Path) -> Result<()> {
     closed
 }
 
-/// Shares this screen without being asked, where the settings say so.
-pub fn share_on_start(path: &Path) {
+/// Shares this screen without being asked, where the settings or `asked` say so.
+pub fn share_on_start(path: &Path, asked: bool) -> Option<JoinHandle<()>> {
     let s = client::status::look(path);
-    if s.share.starts() && !s.shared {
-        act(path, Act::Start, None);
-    }
+    (!s.shared && (s.share.starts() || asked && s.joined && s.share.enabled)).then(|| act(path, Act::Start, None))
 }
 
 /// Starts and stops on a thread, as both take a moment. What goes wrong is shown in the window.
-fn act(path: &Path, act: Act, token: Option<String>) {
+fn act(path: &Path, act: Act, token: Option<String>) -> JoinHandle<()> {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
         let sharing = |what: &str| jobs::simply(&path, &["share", what]).map(drop);
@@ -79,13 +77,14 @@ fn act(path: &Path, act: Act, token: Option<String>) {
             eprintln!("{e:#}");
             let _ = open(&path, Some(&format!("{e:#}")), None);
         }
-    });
+    })
 }
 
 #[cfg(target_os = "linux")]
 pub fn run(path: PathBuf) -> Result<()> {
     use ksni::{Icon, MenuItem, ToolTip, blocking::TrayMethods, menu::StandardItem};
 
+    #[derive(Clone)]
     struct Tray {
         path: PathBuf,
         state: State,
@@ -116,7 +115,7 @@ pub fn run(path: PathBuf) -> Result<()> {
             menu(&self.state).into_iter().map(|(label, what)| StandardItem {
                 label,
                 enabled: what.is_some(),
-                activate: Box::new(move |t: &mut Self, token| if let Some(a) = what { act(&t.path, a, token) }),
+                activate: Box::new(move |t: &mut Self, token| if let Some(a) = what { act(&t.path, a, token); }),
                 ..Default::default()
             }.into()).collect()
         }
@@ -124,7 +123,16 @@ pub fn run(path: PathBuf) -> Result<()> {
 
     let watch = Watch::new(path.clone(), || {});
     let first = watch.now();
-    let handle = Tray { path: path.clone(), state: first.clone() }.spawn().context("this desktop has no place for the icon")?;
+    let tray = Tray { path: path.clone(), state: first.clone() };
+    // Right after a login, the desktop may not be ready for it yet.
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let handle = loop {
+        match tray.clone().spawn() {
+            Ok(h) => break h,
+            Err(_) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_secs(2)),
+            Err(e) => return Err(e).context("this desktop has no place for the icon"),
+        }
+    };
     let mut last = first;
     while !handle.is_stopped() {
         std::thread::sleep(EVERY);

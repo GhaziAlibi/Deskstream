@@ -32,11 +32,11 @@ deskstream join 203.0.113.5
 
 This also starts sharing, in the background, with mouse and keyboard. On Linux, your desktop may ask which screen to share.
 
-`join` prints a code and a link. In the window, click **Pair a browser** under **Servers** to get them.
+`join` prints a code and a link, and the window shows them. For new ones, click **Pair a browser** under **Servers**.
 
 ## 3. On the device you watch from
 
-Open the link. Or open `https://203.0.113.5:8443`, click **Add machine** and type the code.
+Open the link. Or open `https://203.0.113.5:8443`, click **Add computer** and type the code.
 
 The browser warns about the certificate, because the server made its own. Choose Advanced, then Proceed.
 

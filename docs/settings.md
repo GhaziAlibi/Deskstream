@@ -20,7 +20,7 @@ They stand under `[share]` in the file.
 | Key | Default | In the window | What it does |
 |---|---|---|---|
 | `enabled` | `false` | Sharing is allowed | Nothing is shared without it. `join` and `share start` turn it on |
-| `on_start` | `false` | Share when Deskstream starts | [Share without being asked](install.md#share-without-being-asked) |
+| `on_start` | `false` | Share again by itself, under **Sharing** | [Share without being asked](install.md#share-without-being-asked) |
 | `allow_input` | `false` | Use the mouse and keyboard | Viewers can use both. The first `join` turns it on |
 | `clipboard` | `false` | Copy and paste text | Text only, both ways |
 | `files` | `false` | Send and get files | To and from [`Downloads/Deskstream`](watching.md#files) |

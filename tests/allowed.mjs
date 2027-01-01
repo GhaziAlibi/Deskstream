@@ -249,7 +249,9 @@ try {
   await check('direct video: it comes back the same way after the server restarts', async () => {
     await restart(all);
     await until('desk online', () => relay.log.includes('desk: online'), 40000);
-    await until('QUIC again', async () => await v.isVisible('#viewer') && (await v.textContent('#stats')).includes('over QUIC') && relay.log.includes('viewer 1 connected'), 30000);
+    // Not the numbers from before.
+    await v.evaluate(() => { window.__stats = null; });
+    await until('QUIC again', async () => await v.isVisible('#viewer') && await v.evaluate(() => window.__stats?.fps > 20 && window.__stats.via) === 'QUIC', 30000);
   });
   await check('direct video: the switch on the page turns it off and on again', async () => {
     const flip = async (want) => {

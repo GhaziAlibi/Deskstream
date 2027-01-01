@@ -33,14 +33,24 @@ Check 'the Start menu opens the window' ((New-Object -ComObject WScript.Shell).C
 Check 'is in the list of apps' ((Get-ItemProperty $uninstall).DisplayName -eq 'Deskstream')
 Check 'does not start at login unless asked to' (-not (Get-ItemProperty $run -ErrorAction Ignore).Deskstream)
 
+# A fresh Windows may not have this key yet.
+if (-not (Test-Path $run)) { New-Item $run | Out-Null }
+Set-ItemProperty $run Deskstream "`"$dir\deskstream.exe`" share"
 Check 'installs over itself' ((Install) -eq 0)
 Check 'PATH has the folder once' ((UserPath) -ceq "$before;$dir")
+Check 'sharing at login needs no terminal any more' ((Get-ItemProperty $run).Deskstream -ceq "`"$dir\deskstream-ui.exe`" tray share")
+& "$dir\deskstream.exe" status | Out-Null
+Check 'the config hears of it' ((Get-Content "$env:APPDATA\deskstream\client.toml" -Raw) -match '(?m)^on_start = true')
+Check 'and decides from then on' ((Get-ItemProperty $run).Deskstream -ceq "`"$dir\deskstream-ui.exe`" tray")
+& "$dir\deskstream.exe" set on_start=false | Out-Null
+Check 'sharing at login can be turned off' (-not (Get-ItemProperty $run).Deskstream)
 
 $inUse = [IO.File]::Open("$dir\deskstream.exe", 'Open', 'Read', 'Read')
 Check 'stops when the program is in use' ((Install) -eq 2)
 $inUse.Close()
-# A fresh Windows may not have this key yet.
-if (-not (Test-Path $run)) { New-Item $run | Out-Null }
+New-Service Deskstream "$dir\deskstream.exe" | Out-Null
+Check 'does not leave the service behind without a word' ((Start-Process "$dir\uninstall.exe" "/S _?=$dir" -Wait -PassThru).ExitCode -eq 2 -and (Test-Path "$dir\deskstream.exe"))
+sc.exe delete Deskstream | Out-Null
 Set-ItemProperty $run DeskstreamTray 'as the window sets it'
 
 Set-Content "$dir\mine.txt" 'not from the installer'

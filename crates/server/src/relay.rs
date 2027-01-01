@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 use web_transport_quinn::Session;
-use wire::{e2e, frame, msg::*, probe, ws};
+use wire::{e2e, frame, msg::*, packet, probe, ws};
 
 /// Unauthenticated connections allowed per address at once.
 pub const MAX_PENDING: u32 = 32;
@@ -28,6 +28,9 @@ const AUTH_TIME: Duration = Duration::from_secs(10);
 /// How long a browser that came in with a link, without logging in, can return to that machine
 /// after it left.
 const PASS_TIME: Duration = Duration::from_secs(12 * 3600);
+/// Visits of one browser to one machine at the same time. A tab needs two when it shows files. The
+/// machine takes 64 in all, which nobody should use up for the others.
+const MAX_VISITS: usize = 16;
 
 pub struct Relay {
     pub cfg: Config,
@@ -73,7 +76,10 @@ struct Offer {
 }
 
 struct Viewer {
+    key: String,
     active: AtomicBool,
+    /// It gets everything but the picture.
+    paused: AtomicBool,
     /// Bytes sent to it since the last line in the log.
     sent: AtomicU64,
     link: Link,
@@ -313,6 +319,14 @@ where
         None => None,
     };
 
+    // Otherwise everyone would be told that they are not enrolled or paired.
+    if let Err(e) = relay.store.all() {
+        wire::log!("{e:#}");
+        frame::write_json(&mut p.w, &refuse("The server cannot read its list of computers. Its log says why.")).await?;
+        p.w.shutdown().await?;
+        return Ok(());
+    }
+
     let logged_in = relay.login.as_ref().is_none_or(|l| a.login.as_deref().is_some_and(|t| l.accepts(t)));
     // Never without a login, see `config::load`.
     let login_opens = relay.cfg.login_opens && logged_in;
@@ -332,7 +346,7 @@ where
         "enroll" => {
             let r = match relay.store.redeem(a.code.as_deref().unwrap_or(""), &key_text) {
                 Ok(name) => {
-                    eprintln!("{name}: enrolled, key {}", e2e::fingerprint(&key));
+                    wire::log!("{name}: enrolled, key {}", e2e::fingerprint(&key));
                     AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() }
                 }
                 Err(e) => refuse(e.to_string()),
@@ -343,7 +357,7 @@ where
         "join" => {
             let r = match relay.store.join(a.host.as_deref().unwrap_or(""), &key_text, a.code.as_deref()) {
                 Ok(name) => {
-                    eprintln!("{name}: joined, key {}", e2e::fingerprint(&key));
+                    wire::log!("{name}: joined, key {}", e2e::fingerprint(&key));
                     AuthResult { ok: true, name: Some(name), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() }
                 }
                 // The page has a code for whoever can log in there. Only older clients show the first text.
@@ -360,7 +374,7 @@ where
         // For a machine that wants to join: who has the login may let it in.
         "code" => {
             let r = if relay.login.is_none() {
-                refuse("This server has no login, so it gives out no codes here. On the server, run: deskstream-server allow")
+                refuse("This server has no login, so it gives out no codes here. On the server, run: deskstream-server allow. With Docker: docker exec deskstream deskstream-server allow")
             } else {
                 match relay.store.new_join_code() {
                     Ok(code) => AuthResult { ok: true, code: Some(code), ..Default::default() },
@@ -438,7 +452,7 @@ where
                 return Ok(());
             };
             drop(guard);
-            let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, ..Default::default() };
+            let ok = AuthResult { ok: true, name: Some(name.clone()), url: relay.cfg.public_url.clone(), login_opens: relay.cfg.login_opens, pause: true, ..Default::default() };
             frame::write_json(&mut p.w, &ok).await?;
             host(relay, name, key_text, p).await?;
         }
@@ -484,19 +498,23 @@ where
                 return Ok(());
             }
             // An unknown browser learns nothing about which machines exist.
+            let offline = h.is_none() && (known || paired);
             let problem = match (&h, known || paired) {
-                (_, false) => Some("This browser is not paired with that machine, or the pairing link has expired."),
-                (None, true) => Some("That machine is offline."),
+                (_, false) => Some("This browser is not paired with that computer, or the pairing link has expired."),
+                (None, true) => Some("That computer is offline."),
+                (Some(h), true) if h.viewers.read().unwrap().values().filter(|v| v.key == key_text).count() >= MAX_VISITS => {
+                    Some("This browser has that computer open too many times. Close some of its tabs.")
+                }
                 _ => None,
             };
             if let Some(text) = problem {
-                frame::write_json(&mut p.w, &refuse(text)).await?;
+                frame::write_json(&mut p.w, &AuthResult { offline, unpaired: !(known || paired), ..refuse(text) }).await?;
                 p.w.shutdown().await?;
                 return Ok(());
             }
             frame::write_json(&mut p.w, &AuthResult { ok: true, ..Default::default() }).await?;
             drop(guard);
-            let r = viewer(relay.clone(), h.unwrap(), by_login, p).await;
+            let r = viewer(relay.clone(), h.unwrap(), key_text, by_login, p).await;
             // Counts from the end of the visit. Not there any more if the machine sent them away.
             if let Some(until) = relay.passes.lock().unwrap().get_mut(&pass) {
                 *until = Instant::now() + PASS_TIME;
@@ -621,7 +639,7 @@ where
     if let Some(old) = relay.hosts.lock().unwrap().insert(name.clone(), h.clone()) {
         old.link.close(2, "the same machine connected again");
     }
-    eprintln!("{name}: online");
+    wire::log!("{name}: online");
 
     let media = async {
         let mut bucket = Bucket::new(relay.cfg.max_mbps_per_session);
@@ -630,10 +648,18 @@ where
                 h.refused.fetch_add(1, Relaxed);
                 continue;
             }
-            for v in h.viewers.read().unwrap().values().filter(|v| v.active.load(Relaxed)) {
+            let picture = d.first() == Some(&packet::VIDEO);
+            for v in h.viewers.read().unwrap().values().filter(|v| v.active.load(Relaxed) && !(picture && v.paused.load(Relaxed))) {
                 v.link.send(d.clone());
                 v.sent.fetch_add(d.len() as u64, Relaxed);
             }
+        }
+    };
+    // The machine decides who gets in, and it has done so already. Ending its connection because a
+    // file here cannot be written would send away everyone who watches.
+    let saved = |r: Result<()>| {
+        if let Err(e) = r {
+            wire::log!("{name}: {e:#}");
         }
     };
     let commands = async {
@@ -651,7 +677,7 @@ where
                 }
                 HostCmd::Grant { key } => {
                     let key = wire::unb64_32(&key).context("bad key")?;
-                    relay.store.grant(&h.name, &wire::b64(&key), true)?;
+                    saved(relay.store.grant(&h.name, &wire::b64(&key), true));
                 }
                 HostCmd::Revoke { key } => {
                     let guest = (h.name.clone(), key.clone());
@@ -659,12 +685,17 @@ where
                     if let Some(a) = &relay.allowed {
                         a.forget(&guest);
                     }
-                    relay.store.grant(&h.name, &key, false)?;
+                    saved(relay.store.grant(&h.name, &key, false));
                 }
-                HostCmd::Login { opens } => relay.store.set_login_opens(&h.name, opens)?,
+                HostCmd::Login { opens } => saved(relay.store.set_login_opens(&h.name, opens)),
                 HostCmd::Active { viewer } => {
                     if let Some(v) = h.viewers.read().unwrap().get(&viewer) {
                         v.active.store(true, Relaxed);
+                    }
+                }
+                HostCmd::Pause { viewer, on } => {
+                    if let Some(v) = h.viewers.read().unwrap().get(&viewer) {
+                        v.paused.store(on, Relaxed);
                     }
                 }
                 HostCmd::Drop { viewer } => {
@@ -695,11 +726,14 @@ where
     for v in h.viewers.read().unwrap().values() {
         v.close.notify_one();
     }
-    eprintln!("{name}: offline");
+    match &res {
+        Ok(()) => wire::log!("{name}: offline"),
+        Err(e) => wire::log!("{name}: offline ({e:#})"),
+    }
     res
 }
 
-async fn viewer<R, W>(relay: Arc<Relay>, h: Arc<Host>, login: bool, mut p: Peer<R, W>) -> Result<()>
+async fn viewer<R, W>(relay: Arc<Relay>, h: Arc<Host>, key: String, login: bool, mut p: Peer<R, W>) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -707,9 +741,9 @@ where
     let id = relay.next_viewer.fetch_add(1, Relaxed);
     let Side { r: mut hr, w: mut hw, _over } = relay.open(&h).await?;
     frame::write_json(&mut hw, &ViewerOpen { viewer: id, login }).await?;
-    let v = Arc::new(Viewer { active: AtomicBool::new(false), sent: AtomicU64::new(0), link: p.link, close: Notify::new() });
+    let v = Arc::new(Viewer { key, active: AtomicBool::new(false), paused: AtomicBool::new(false), sent: AtomicU64::new(0), link: p.link, close: Notify::new() });
     h.viewers.write().unwrap().insert(id, v.clone());
-    eprintln!("{}: viewer {id} connected", h.name);
+    wire::log!("{}: viewer {id} connected", h.name);
 
     let up = tokio::io::copy(&mut p.r, &mut hw);
     let down = tokio::io::copy(&mut hr, &mut p.w);
@@ -734,7 +768,7 @@ where
             let bytes = v.sent.swap(0, Relaxed);
             if bytes > 0 {
                 let (mbps, over) = (bytes as f64 * 8e-6 / LOG.as_secs_f64(), h.refused.swap(0, Relaxed));
-                eprintln!("{}: viewer {id} gets {mbps:.1} Mbps over {}; the computer is on {}; {over} packets over the limit", h.name, v.link.state(), h.link.state());
+                wire::log!("{}: viewer {id} gets {mbps:.1} Mbps over {}; the computer is on {}; {over} packets over the limit", h.name, v.link.state(), h.link.state());
             }
         }
     };
@@ -748,6 +782,6 @@ where
     h.viewers.write().unwrap().remove(&id);
     let _ = hw.shutdown().await;
     let _ = p.w.shutdown().await;
-    eprintln!("{}: viewer {id} left", h.name);
+    wire::log!("{}: viewer {id} left", h.name);
     Ok(())
 }

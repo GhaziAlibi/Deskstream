@@ -98,6 +98,11 @@ Section "Deskstream" main
   !insertmacro PATH add
 
   CreateShortcut "$SMPROGRAMS\Deskstream.lnk" "$INSTDIR\deskstream-ui.exe"
+  ; Before, this opened a terminal at every login.
+  ReadRegStr $0 HKCU "${RUN}" "Deskstream"
+  ${If} $0 == '"$INSTDIR\deskstream.exe" share'
+    WriteRegStr HKCU "${RUN}" "Deskstream" '"$INSTDIR\deskstream-ui.exe" tray share'
+  ${EndIf}
 
   WriteRegStr HKCU "${KEY}" "DisplayName" "Deskstream"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
@@ -114,7 +119,8 @@ Section "Deskstream" main
 SectionEnd
 
 Section /o "Share this screen at login" login
-  WriteRegStr HKCU "${RUN}" "Deskstream" '"$INSTDIR\deskstream.exe" share'
+  ; `deskstream` then notes it in its config, where the window can change it.
+  WriteRegStr HKCU "${RUN}" "Deskstream" '"$INSTDIR\deskstream-ui.exe" tray share'
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -123,6 +129,14 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  ; It runs a copy of its own, and only an administrator can remove it.
+  nsExec::Exec '"$SYSDIR\sc.exe" query Deskstream'
+  Pop $0
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "The Deskstream service is still on this computer, and goes on sharing it without these files. To remove it, first run this in a terminal opened as administrator:$\r$\n$\r$\ndeskstream service off$\r$\n$\r$\nUninstall the rest anyway?" /SD IDNO IDYES +3
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
   !insertmacro WAIT_FOR_ALL
   !insertmacro PATH remove
   ; Only what was installed: the folder may hold other things.

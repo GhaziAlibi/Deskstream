@@ -58,6 +58,15 @@ pub struct AuthResult {
     /// those who log in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub login: bool,
+    /// Refused only because that machine is not connected now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+    /// Refused only because that machine does not know this browser, or its link is used up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpaired: bool,
+    /// For machines: `HostCmd::Pause` is understood.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause: bool,
     /// Refused only because this address may not do that past the proxy. It may through the proxy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub elsewhere: bool,
@@ -91,6 +100,9 @@ pub enum HostCmd {
     /// Whether this machine lets in browsers that have logged in to the relay's page. Only for
     /// relays that said `login_opens`.
     Login { opens: bool },
+    /// The viewer does not look at the picture now: send it everything else. Only for relays that
+    /// said `pause`.
+    Pause { viewer: u32, on: bool },
 }
 
 /// Relay to host, after authentication, when it came over a WebSocket.
@@ -141,6 +153,9 @@ pub enum ToViewer {
         /// This viewer may send `ToHost::Stats`.
         #[serde(default)]
         log: bool,
+        /// This viewer may send `ToHost::Pause`.
+        #[serde(default)]
+        pause: bool,
     },
     Key { epoch: u8, key: String },
     Clip { text: String },
@@ -221,6 +236,8 @@ pub enum ToHost {
     Display { id: usize },
     /// Begin or stop to speak. Takes over from another viewer. Owners only.
     Mic { on: bool },
+    /// Stop sending the picture, or go on, for a page that nobody sees. Sound goes on.
+    Pause { on: bool },
     /// Press Ctrl+Alt+Del, which Windows does not take from a keyboard that is not real. Owners only.
     Attention,
     /// How the viewer fares, for the log of the machine. Times are in milliseconds. Owners only.

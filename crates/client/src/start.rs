@@ -1,13 +1,16 @@
 //! `deskstream share start` and `share stop`: sharing in the background, and with `on_start` also after every login.
 //! `join` ends with the first. Nothing here asks anything.
 
-use crate::config::{self, Config, Server};
+use crate::{config::{self, Config, Server}, watching};
 use anyhow::{Context, Result, bail};
 use std::{
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 
 /// The service of Windows shares this computer too, as a machine of its own. Whoever starts or stops
 /// sharing means all of it.
@@ -97,7 +100,10 @@ pub async fn begin(path: &Path) -> Result<Config> {
         // Capturing the screen may fail just after the server was reached.
         tokio::time::sleep(Duration::from_millis(700)).await;
         if !config::shared(&cfg.dir)? {
-            bail!("sharing began and ended again. To see why: {log}");
+            match watching::why_ended(&cfg.dir) {
+                Some(why) => bail!("sharing ended again: {why}"),
+                None => bail!("sharing began and ended again. To see why: {log}"),
+            }
         }
     }
     Ok(cfg)
@@ -181,11 +187,20 @@ fn status(cfg: &Config) -> String {
             None => format!("  {name} is connecting to {page}"),
         });
     }
+    if watching::asks(&cfg.dir) {
+        l.push(format!("\n{}", crate::status::ANSWER));
+    }
     l.join("\n")
 }
 
 /// The running copy began before the config was last changed, or before the program was updated.
-fn out_of_date(path: &Path, cfg: &Config) -> bool {
+/// Takes a change of the config as known to the program that shares, as it has no use for it.
+pub fn still_current(dir: &Path) -> Result<()> {
+    std::fs::File::options().write(true).open(config::lock_file(dir))?.set_modified(std::time::SystemTime::now())?;
+    Ok(())
+}
+
+pub fn out_of_date(path: &Path, cfg: &Config) -> bool {
     let changed = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let edited = matches!((changed(path), changed(&config::lock_file(&cfg.dir))), (Some(a), Some(b)) if a > b);
     edited || holder(&cfg.dir).is_some_and(|pid| {
@@ -325,8 +340,58 @@ pub async fn allow(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs this command while this screen is not shared, as both need the encoder and the line, and then
+/// goes on sharing if it was. Ctrl+C ends only the command.
+#[cfg(unix)]
+pub async fn paused(path: &Path, args: &[&str]) -> Result<()> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let was = stop(&config::load(path)?.dir).await?;
+    if was {
+        println!("Sharing pauses for this.\n");
+    }
+    let mut c = Command::new(crate::command()?);
+    c.arg("--config").arg(std::path::absolute(path)?).args(args);
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain system call. It must not go on when this is ended.
+    unsafe {
+        c.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let (mut int, mut term) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
+    let r = async {
+        let mut child = c.spawn().context("cannot start it")?;
+        loop {
+            if let Some(end) = child.try_wait()? {
+                return match end.signal() {
+                    Some(libc::SIGINT) => bail!("stopped"),
+                    Some(s) => bail!("it crashed (signal {s}). The driver of the graphics card may have failed"),
+                    // It has said why.
+                    None if !end.success() => bail!("that did not work"),
+                    None => Ok(()),
+                };
+            }
+            tokio::select! {
+                // A terminal tells it itself, but others may only know this process.
+                // SAFETY: a plain system call, for a child that was not waited for yet.
+                _ = int.recv() => { unsafe { libc::kill(child.id() as i32, libc::SIGINT) }; }
+                _ = term.recv() => { let _ = child.kill(); }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    };
+    let r = r.await;
+    if was {
+        println!("\nSharing again.");
+        begin(path).await?;
+    }
+    r
+}
+
 /// Does `work` while this screen is not shared, as both need the encoder and the line, and then goes
 /// on sharing if it was. Ctrl+C ends only the work.
+#[cfg(not(unix))]
 pub async fn paused(path: &Path, work: impl Future<Output = Result<()>>) -> Result<()> {
     let was = stop(&config::load(path)?.dir).await?;
     if was {
@@ -425,7 +490,7 @@ mod service {
     }
 }
 
-/// On Windows, the installer sets this up.
+/// Without a service for this, as on Windows, where the icon starts it.
 #[cfg(not(target_os = "linux"))]
 mod service {
     use super::*;
@@ -439,6 +504,9 @@ mod service {
     pub fn log() -> Result<String> {
         Ok(String::new())
     }
+    #[cfg(windows)]
+    pub use crate::at_login::share as at_login;
+    #[cfg(not(windows))]
     pub fn at_login(_: &Path, _: bool) -> Result<()> {
         Ok(())
     }

@@ -12,7 +12,9 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#include <fcntl.h>
 #include <pipewire/pipewire.h>
+#include <signal.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/props.h>
@@ -486,6 +488,34 @@ static void set_rate(AVCodecContext *c, int64_t bps, int fps) {
     c->rc_buffer_size = bps * 2 / fps;
 }
 
+static AVCodecContext *new_codec(const AVCodec *codec, int w, int h, int fps, int64_t bps) {
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    c->width = w;
+    c->height = h;
+    c->time_base = (AVRational){1, fps};
+    c->framerate = (AVRational){fps, 1};
+    c->gop_size = 1 << 20; // keyframes only on request
+    c->max_b_frames = 0;
+    c->color_range = AVCOL_RANGE_MPEG;
+    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    set_rate(c, bps, fps);
+    return c;
+}
+
+// What the encoders need that take their frames from the GPU.
+static void gpu_options(int kind, AVDictionary **o) {
+    av_dict_set(o, "rc_mode", kind == VULKAN ? "cbr" : "CBR", 0);
+    av_dict_set(o, "async_depth", "1", 0);
+    if (kind == VAAPI_LP) av_dict_set(o, "low_power", "1", 0);
+    if (kind == VULKAN) {
+        av_dict_set(o, "tune", "ull", 0);
+        av_dict_set(o, "usage", "stream", 0);
+    }
+}
+
 // `which`: 0 for H.264, 1 for HEVC, 2 for AV1.
 ds_enc *ds_enc_open(int kind, int which, const char *gpu, const ds_img *img, int w, int h, int fps,
                     int64_t bps, char *err, int en) {
@@ -506,19 +536,7 @@ ds_enc *ds_enc_open(int kind, int which, const char *gpu, const ds_img *img, int
     e->src_dmabuf = !img->data;
     e->pkt = av_packet_alloc();
     e->last = av_frame_alloc();
-    AVCodecContext *c = e->c = avcodec_alloc_context3(codec);
-    c->width = w;
-    c->height = h;
-    c->time_base = (AVRational){1, fps};
-    c->framerate = (AVRational){fps, 1};
-    c->gop_size = 1 << 20; // keyframes only on request
-    c->max_b_frames = 0;
-    c->color_range = AVCOL_RANGE_MPEG;
-    c->colorspace = AVCOL_SPC_BT709;
-    c->color_primaries = AVCOL_PRI_BT709;
-    c->color_trc = AVCOL_TRC_BT709;
-    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    set_rate(c, bps, fps);
+    AVCodecContext *c = e->c = new_codec(codec, w, h, fps, bps);
     AVDictionary *o = NULL;
     int r = 0;
     if (kind == NVENC || kind == SOFTWARE) {
@@ -567,13 +585,7 @@ ds_enc *ds_enc_open(int kind, int which, const char *gpu, const ds_img *img, int
         }
         if (r < 0) fail(err, en, "prepare frames", r);
     } else {
-        av_dict_set(&o, "rc_mode", kind == VULKAN ? "cbr" : "CBR", 0);
-        av_dict_set(&o, "async_depth", "1", 0);
-        if (kind == VAAPI_LP) av_dict_set(&o, "low_power", "1", 0);
-        if (kind == VULKAN) {
-            av_dict_set(&o, "tune", "ull", 0);
-            av_dict_set(&o, "usage", "stream", 0);
-        }
+        gpu_options(kind, &o);
         r = open_filters(e, gpu, w, h, err, en);
     }
     if (r >= 0 && (r = avcodec_open2(c, codec, &o)) < 0) fail(err, en, "open encoder", r);
@@ -635,13 +647,24 @@ int ds_enc_load(ds_enc *e, const ds_img *img) {
         f->hw_frames_ctx = av_buffer_ref(e->drm_frames);
     } else {
         f->format = img->pixfmt;
-        if ((r = av_frame_get_buffer(f, 0)) < 0) {
-            av_frame_free(&f);
-            return r;
+        if (e->kind == VULKAN) {
+            // It may read the memory after this call, which PipeWire needs back by then.
+            if ((r = av_frame_get_buffer(f, 0)) < 0) {
+                av_frame_free(&f);
+                return r;
+            }
+            const uint8_t *src[4] = {img->data};
+            int stride[4] = {img->stride};
+            av_image_copy(f->data, f->linesize, src, stride, img->pixfmt, img->w, img->h);
+        } else {
+            f->data[0] = (uint8_t *)img->data;
+            f->linesize[0] = img->stride;
+            f->buf[0] = av_buffer_create((uint8_t *)img->data, (size_t)img->stride * img->h, keep, NULL, AV_BUFFER_FLAG_READONLY);
+            if (!f->buf[0]) {
+                av_frame_free(&f);
+                return AVERROR(ENOMEM);
+            }
         }
-        const uint8_t *src[4] = {img->data};
-        int stride[4] = {img->stride};
-        av_image_copy(f->data, f->linesize, src, stride, img->pixfmt, img->w, img->h);
     }
     r = av_buffersrc_add_frame(e->src, f);
     av_frame_free(&f);
@@ -672,4 +695,46 @@ int ds_enc_bitrate(ds_enc *e, int64_t bps, int fps) {
     if (e->kind != NVENC && e->kind != SOFTWARE) return 0;
     set_rate(e->c, bps, fps);
     return 1;
+}
+
+// For encoders that cannot change the rate while they run: a new one that goes on with the same
+// frames and filters. 0 when that failed, and the encoder can only be closed then.
+int ds_enc_restart(ds_enc *e, int64_t bps, int fps) {
+    if (e->kind == NVENC || e->kind == SOFTWARE) return 0;
+    AVCodecContext *old = e->c, *c = new_codec(old->codec, old->width, old->height, fps, bps);
+    c->pix_fmt = old->pix_fmt;
+    c->hw_frames_ctx = av_buffer_ref(old->hw_frames_ctx);
+    const AVCodec *codec = old->codec;
+    avcodec_free_context(&e->c);
+    e->c = c;
+    AVDictionary *o = NULL;
+    gpu_options(e->kind, &o);
+    int r = avcodec_open2(c, codec, &o);
+    av_dict_free(&o);
+    return r >= 0;
+}
+
+// ---- Some drivers abort the program when the GPU hangs. That leaves a note for the next start.
+
+static char abort_file[4096];
+static volatile sig_atomic_t watching;
+
+static void on_abort(int sig) {
+    if (watching) {
+        int fd = open(abort_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            if (write(fd, "x", 1) < 0) {} // nothing to be done about it
+            close(fd);
+        }
+    }
+    // abort() goes on from here.
+}
+
+// `file` gets a byte when the program is aborted. NULL: no encoder runs any more.
+void ds_enc_watch(const char *file) {
+    watching = 0;
+    if (!file || strlen(file) >= sizeof abort_file) return;
+    strcpy(abort_file, file);
+    signal(SIGABRT, on_abort);
+    watching = 1;
 }

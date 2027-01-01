@@ -138,7 +138,7 @@ try {
     const g = await visit(await person(), b, link.slice(b.url.length + 1));
     await plays(g);
     const lost = await visit(await person(), a, link.slice(b.url.length + 1));
-    await until('refused', async () => /not paired|expired|Cannot show/.test(await says(lost)));
+    await until('refused', async () => /This link no longer works/.test(await says(lost)));
     await g.close();
     await lost.close();
   });

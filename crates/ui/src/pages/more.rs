@@ -29,23 +29,17 @@ fn login(app: &mut App, ui: &mut Ui) {
     }
     theme::section(ui, "When you log in to this computer");
     theme::group(ui, |ui| {
-        let mut icon = autostart::icon();
-        if theme::switch(ui, &mut icon, "Show the icon beside the clock", "It tells whether this screen is shared and watched").changed()
-            && let Err(e) = autostart::set_icon(icon)
-        {
-            app.fail(format!("{e:#}"));
-        }
-        // Elsewhere that is under Settings.
-        if let Some(now) = app.state.at_login {
-            theme::rule(ui);
-            let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::AtLogin(*on)));
-            let mut on = chosen.unwrap_or(now);
-            ui.add_enabled_ui(chosen.is_none(), |ui| {
-                if theme::switch(ui, &mut on, "Share this screen", "Works once this computer has joined a server").changed() {
-                    app.job(Job::AtLogin(on), "Saving");
-                }
-            });
-        }
+        // On Windows, it is also what begins to share then.
+        let shares = cfg!(windows) && app.state.share.starts();
+        let mut icon = autostart::icon() || shares;
+        let more = if shares { "It is there anyway while this screen is shared again by itself" } else { "It tells whether this screen is shared and watched" };
+        ui.add_enabled_ui(!shares, |ui| {
+            if theme::switch(ui, &mut icon, "Show the icon beside the clock", more).changed()
+                && let Err(e) = autostart::set_icon(icon)
+            {
+                app.fail(format!("{e:#}"));
+            }
+        });
     });
 }
 

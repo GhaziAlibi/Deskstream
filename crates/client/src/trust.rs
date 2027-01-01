@@ -1,12 +1,12 @@
 //! Browsers this machine lets in, and pairing codes waiting to be used. Files, so that the
 //! `pair` and `unpair` commands reach a running `share`.
 
-use crate::{config::write_private, pin::TRIES};
+use crate::{config::{keep_private, write_private}, pin::TRIES};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -52,6 +52,9 @@ pub struct Trust {
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Lets go by itself.
+struct Held(#[allow(dead_code)] MutexGuard<'static, ()>, #[allow(dead_code)] Option<std::fs::File>);
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -68,6 +71,14 @@ pub fn ago(t: u64) -> String {
 impl Trust {
     pub fn new(dir: &Path) -> Self {
         Self { dir: dir.into() }
+    }
+
+    /// Nobody else changes the files meanwhile, in this program or another. Some disks cannot do
+    /// that, and then it goes without.
+    fn lock(&self) -> Held {
+        let here = LOCK.lock().unwrap();
+        let f = std::fs::File::options().write(true).create(true).truncate(false).open(self.dir.join("viewers.lock")).ok();
+        Held(here, f.filter(|f| f.lock().is_ok()))
     }
 
     fn file(&self) -> PathBuf {
@@ -88,30 +99,30 @@ impl Trust {
     }
 
     pub fn add(&self, key: &[u8; 32], role: Role) -> Result<()> {
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         let mut all = self.all();
         all.retain(|v| v.key() != *key);
         all.push(Viewer { key: wire::b64(key), added: now(), role, tries: 0 });
-        write_private(&self.file(), &serde_json::to_vec_pretty(&all)?)
+        keep_private(&self.file(), &serde_json::to_vec_pretty(&all)?)
     }
 
     pub fn remove(&self, fingerprint: &str) -> Result<bool> {
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         let mut all = self.all();
         let n = all.len();
         all.retain(|v| wire::e2e::fingerprint(&v.key()) != fingerprint);
-        write_private(&self.file(), &serde_json::to_vec_pretty(&all)?)?;
+        keep_private(&self.file(), &serde_json::to_vec_pretty(&all)?)?;
         Ok(all.len() < n)
     }
 
     fn edit_tries(&self, key: &[u8; 32], f: impl FnOnce(u32) -> u32) -> Result<Option<u32>> {
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         let mut all = self.all();
         let Some(v) = all.iter_mut().find(|v| v.key() == *key) else { return Ok(None) };
         let before = v.tries;
         v.tries = f(before);
         if v.tries != before {
-            write_private(&self.file(), &serde_json::to_vec_pretty(&all)?)?;
+            keep_private(&self.file(), &serde_json::to_vec_pretty(&all)?)?;
         }
         Ok(Some(before))
     }
@@ -147,7 +158,7 @@ impl Trust {
 
     /// Like `take_try`.
     pub fn take_login_try(&self) -> Result<bool> {
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         let left = self.login_tries_left();
         if left > 0 {
             write_private(&self.login_tries(), (TRIES - left + 1).to_string().as_bytes())?;
@@ -156,7 +167,7 @@ impl Trust {
     }
 
     pub fn reset_login_tries(&self) -> Result<()> {
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         match std::fs::remove_file(self.login_tries()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -180,10 +191,10 @@ impl Trust {
             self.redeem(&o.secret);
             links.push(wire::e2e::pair_id(&o.secret));
         }
-        let _g = LOCK.lock().unwrap();
+        let _g = self.lock();
         let (guests, owners): (Vec<_>, Vec<_>) = self.all().into_iter().partition(|v| v.role == Role::Guest);
         if !guests.is_empty() {
-            write_private(&self.file(), &serde_json::to_vec_pretty(&owners)?)?;
+            keep_private(&self.file(), &serde_json::to_vec_pretty(&owners)?)?;
         }
         Ok((guests.iter().map(Viewer::key).collect(), links))
     }
@@ -279,6 +290,33 @@ mod tests {
         t.add(&[5; 32], Role::Owner).unwrap();
         assert!(t.all().len() == 1 && t.role(&[5; 32]) == Some(Role::Owner) && t.role(&[6; 32]).is_none());
         assert!(t.remove(&wire::e2e::fingerprint(&[5; 32])).unwrap() && t.role(&[5; 32]).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// As `deskstream unpair` several times at once. Here each has files of its own, as programs do.
+    #[test]
+    fn several_programs_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("ds-many-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Trust::new(&dir);
+        for n in 0..40 {
+            t.add(&[n; 32], Role::Owner).unwrap();
+        }
+        // The lock within this program would hide what the one on the file is for.
+        let alone = |n: u8| {
+            let f = std::fs::File::options().write(true).open(dir.join("viewers.lock")).unwrap();
+            f.lock().unwrap();
+            let mut all = t.all();
+            all.retain(|v| v.key() != [n; 32]);
+            keep_private(&t.file(), &serde_json::to_vec(&all).unwrap()).unwrap();
+        };
+        std::thread::scope(|s| {
+            for from in [0, 10, 20] {
+                s.spawn(move || (from..from + 10).for_each(alone));
+            }
+            s.spawn(|| (30..40).for_each(|n| assert!(t.remove(&wire::e2e::fingerprint(&[n; 32])).unwrap())));
+        });
+        assert!(t.all().is_empty(), "{} are left", t.all().len());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

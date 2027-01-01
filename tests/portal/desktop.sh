@@ -30,7 +30,7 @@ grep -rl --include="*.lua" module-logind "$XDG_CONFIG_HOME/wireplumber" | xargs 
 run() { "$@" > "$dir/$(basename "$1").log" 2>&1 & }
 run pipewire; sleep .5; run wireplumber; run pipewire-pulse
 if command -v sway >/dev/null; then WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 run sway -c /dev/null
-else run kwin_wayland --virtual --no-lockscreen --no-global-shortcuts; fi; sleep 2
+else run kwin_wayland --virtual --output-count 2 --width 1280 --height 720 --no-lockscreen --no-global-shortcuts; fi; sleep 2
 export WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")
 gcc -O2 -w $(pkg-config --cflags libpipewire-0.3) "$here/source.c" -o "$dir/source" $(pkg-config --libs libpipewire-0.3) || exit 1
 "$dir/source" "$STILL" > "$dir/node" & "$dir/source" "$STILL" 1024 768 > "$dir/node2" & sleep 1

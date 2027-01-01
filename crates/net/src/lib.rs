@@ -126,7 +126,7 @@ impl Session {
                                 };
                                 match open.await {
                                     Ok(s) => drop(tx.send(s).await),
-                                    Err(e) => eprintln!("viewer: {e:#}"),
+                                    Err(e) => wire::log!("viewer: {e:#}"),
                                 }
                             });
                         }
@@ -338,7 +338,7 @@ async fn open(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Conn> {
 /// Signing for another domain would let one relay log in to another in our name.
 fn checked(c: Conn, way: &Way, pinned: bool) -> Result<Conn> {
     if !pinned && !c.domain.eq_ignore_ascii_case(&way.host) {
-        bail!("the relay at {} calls itself {}; fix `domain` in server.toml", way.host, c.domain);
+        bail!("the server at {} calls itself {}; change `domain` in its server.toml", way.host, c.domain);
     }
     Ok(c)
 }
@@ -364,7 +364,7 @@ async fn way(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Way> {
     let bare = host.trim_matches(['[', ']']).to_string();
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
         .await
-        .with_context(|| format!("cannot resolve {host}"))?
+        .map_err(|e| anyhow::Error::from(e).context(NoAnswer(format!("cannot find {host}. Check the address, and that this computer is online"))))?
         .collect();
     if addrs.is_empty() {
         bail!("{host} has no address");
@@ -385,6 +385,43 @@ struct Way {
     /// Whether to connect where the page does.
     page: bool,
 }
+
+/// Nobody answers there. The details come as its cause, and help only those who look for them.
+#[derive(Debug)]
+pub struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// An error as people should read it.
+pub fn plain(e: &anyhow::Error) -> String {
+    if e.is::<NoAnswer>() { e.to_string() } else { format!("{e:#}") }
+}
+
+/// Whether nothing came back at all, rather than an answer that did not do.
+fn silent(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    e.chain().any(|c| {
+        c.is::<Late>() || matches!(c.downcast_ref(), Some(quinn::ConnectionError::TimedOut))
+            || c.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), ConnectionRefused | TimedOut | HostUnreachable | NetworkUnreachable | NetworkDown | AddrNotAvailable))
+    })
+}
+
+#[derive(Debug)]
+struct Late(String);
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "no answer from {}", self.0)
+    }
+}
+
+impl std::error::Error for Late {}
 
 /// The proxy in front of the relay wants a login, which no other way would change.
 #[derive(Debug)]
@@ -415,7 +452,15 @@ impl Way {
         let grace = if OVER_TCP.lock().unwrap().contains(self.url.as_str()) { Duration::ZERO } else { GRACE };
         let (quic, tcp) = (self.quic(), self.tcp());
         tokio::pin!(quic, tcp);
-        let both = |q: anyhow::Error, t: anyhow::Error| if t.is::<Locked>() { t } else { anyhow::anyhow!("{q:#}. Over TCP: {t:#}") };
+        let both = |q: anyhow::Error, t: anyhow::Error| {
+            let (nobody, e) = (silent(&q) && silent(&t), anyhow::anyhow!("{q:#}. Over TCP: {t:#}"));
+            match () {
+                _ if t.is::<Locked>() => t,
+                _ if nobody => e.context(NoAnswer(format!(
+                    "no answer from {}. Check the address, that the server runs, and that port {} is open there for TCP and UDP", self.host, self.port))),
+                _ => e,
+            }
+        };
         let failed = tokio::select! {
             r = &mut quic => match r {
                 Ok(c) => return Ok(c),
@@ -458,7 +503,7 @@ impl Way {
             last = Some(match tokio::time::timeout(Duration::from_secs(8), attempt).await {
                 Ok(Ok(c)) => return Ok(c),
                 Ok(Err(e)) => e.context(format!("cannot connect to {host}:{port} ({addr})")),
-                Err(_) => anyhow::anyhow!("no answer from {addr}; is the server running, and is port {port} open for UDP in its firewall?"),
+                Err(_) => Late(addr.to_string()).into(),
             });
         }
         Err(last.context("no address")?)
@@ -470,7 +515,7 @@ impl Way {
             last = Some(match tokio::time::timeout(Duration::from_secs(8), self.websocket(addr)).await {
                 Ok(Ok(c)) => return Ok(c),
                 Ok(Err(e)) => e,
-                Err(_) => anyhow::anyhow!("no answer from {addr}"),
+                Err(_) => Late(addr.to_string()).into(),
             });
         }
         Err(last.context("no address")?)
@@ -536,7 +581,7 @@ impl Conn {
     pub async fn auth(&mut self, id: &Identity, role: &str, code: Option<&str>) -> Result<AuthResult> {
         let r = self.ask(id, role, Extra { code: code.map(Into::into), ..Default::default() }).await?;
         if !r.ok {
-            bail!("the relay refused: {}", r.error.as_deref().unwrap_or("no reason given"));
+            bail!("the server refused: {}", r.error.as_deref().unwrap_or("no reason given"));
         }
         Ok(r)
     }

@@ -175,7 +175,9 @@ pub fn run(title: &'static str, mut command: Command, resume: Option<PathBuf>, c
             Ok(child.wait()?.success())
         };
         let mut done = go();
-        if let Some(path) = resume.filter(|_| o.lock().unwrap().cancelled) {
+        // Or when it ended before it came to that.
+        let paused = |o: &Output| o.cancelled || !matches!(done, Ok(true)) && !o.text.contains("Sharing again.");
+        if let Some(path) = resume.filter(|_| paused(&o.lock().unwrap())) {
             say("\nSharing again.\n");
             done = jobs::simply(&path, &["share", "start"]).map(|_| false);
         }

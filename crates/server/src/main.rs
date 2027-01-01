@@ -87,10 +87,11 @@ fn main() -> Result<()> {
 }
 
 async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
+    store.all()?;
     let tls = tls::setup(&cfg).await?;
     let mut addr: SocketAddr = cfg.listen.parse().context("listen must look like [::]:443 or 0.0.0.0:443")?;
     if addr.ip() == std::net::Ipv6Addr::UNSPECIFIED && std::net::UdpSocket::bind("[::1]:0").is_err() {
-        eprintln!("this system has no IPv6; listening on IPv4 only");
+        wire::log!("this system has no IPv6; listening on IPv4 only");
         addr.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
     }
 
@@ -120,22 +121,22 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
 
     let relay = relay::Relay::new(cfg, store, allowed)?;
     match &relay.cfg.public_url {
-        Some(url) => eprintln!("relay ready at {url}, through a trusted proxy that connects to port {}", relay.cfg.port()),
-        None => eprintln!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
+        Some(url) => wire::log!("relay ready at {url}, through a trusted proxy that connects to port {}", relay.cfg.port()),
+        None => wire::log!("relay ready on {} (UDP for media, TCP for the web page)", relay.cfg.url()),
     }
     if let Some(a) = &relay.allowed {
         let from = |l| Some(a.list(l).join(", ")).filter(|l| !l.is_empty()).unwrap_or("nowhere, until an address is allowed on the page".into());
-        eprintln!("computers can connect directly from {}", from(allow::List::Stream));
+        wire::log!("computers can connect directly from {}", from(allow::List::Stream));
         if let Some(at) = relay.cfg.direct_video {
-            eprintln!("browsers that have logged in can watch directly, at {at}, from {}", from(allow::List::Watch));
+            wire::log!("browsers that have logged in can watch directly, at {at}, from {}", from(allow::List::Watch));
         }
     }
     if let Some(l) = &relay.cfg.login {
         let then = if relay.cfg.login_opens { ", and can then open every computer that agrees to it" } else { "" };
-        eprintln!("browsers have to log in as {}{then}", l.user);
+        wire::log!("browsers have to log in as {}{then}", l.user);
     }
     if let Some(pin) = &tls.pin {
-        eprintln!("self-signed certificate; clients need server_key = \"{pin}\"");
+        wire::log!("self-signed certificate; clients need server_key = \"{pin}\"");
     }
 
     let r = relay.clone();
@@ -164,7 +165,7 @@ async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
     let web = tokio::spawn(http::serve(relay, listener, tls));
     tokio::select! {
         r = web => r??,
-        _ = shutdown() => eprintln!("stopping"),
+        _ = shutdown() => wire::log!("stopping"),
     }
     endpoint.close(0u32.into(), b"relay stopping");
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;

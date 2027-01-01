@@ -1,7 +1,7 @@
 //! Whether this screen is shared, who is watching, and guests.
 
 use crate::{app::{App, Page, begin}, glyph::{self, Glyph}, jobs::Job, theme::{self, Row, colors, strong}};
-use client::{status::Place, trust};
+use client::{status::{ANSWER, Place}, trust};
 use eframe::egui::{Align, Button, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
@@ -9,6 +9,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         return first(app, ui);
     }
     screen(app, ui);
+    if app.state.asks {
+        theme::group(ui, |ui| theme::block(ui, |ui| ui.label(ANSWER)));
+    }
+    if let Some(why) = &app.state.ended {
+        theme::group(ui, |ui| theme::block(ui, |ui| theme::wrong(ui, format!("Sharing ended: {why}"))));
+    }
 
     theme::section(ui, "Watching now");
     let mut all = std::mem::take(&mut app.watchers);
@@ -130,6 +136,27 @@ fn screen(app: &mut App, ui: &mut Ui) {
                 });
             });
         });
+        theme::rule(ui);
+        again(app, ui);
+    });
+}
+
+/// Without this, sharing ends when somebody logs out. Saved at once, as sharing need not start again for it.
+fn again(app: &mut App, ui: &mut Ui) {
+    // What was chosen, also before it is saved.
+    let chosen = [true, false].into_iter().find(|on| app.doing(|j| *j == Job::OnStart(*on)));
+    let mut on = chosen.unwrap_or(app.state.share.on_start);
+    // What starts at login knows only the usual config.
+    let usual = app.path == client::config::default_path();
+    let more = match (on, usual) {
+        (_, false) => "Whenever Deskstream starts",
+        (true, _) => "After you log in to this computer, and whenever Deskstream starts",
+        (false, _) => "Sharing ends when you log out, and then only starts when you start it",
+    };
+    ui.add_enabled_ui(chosen.is_none() && app.state.problem.is_none(), |ui| {
+        if theme::switch(ui, &mut on, "Share again by itself", more).changed() {
+            app.job(Job::OnStart(on), "Saving");
+        }
     });
 }
 
@@ -151,6 +178,7 @@ fn first(app: &mut App, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.set_width(WIDTH.min(ui.available_width()));
             let enter = form(app, ui);
+            app.trouble(ui);
             ui.add_space(4.0);
             let ready = can_join(app);
             if ui.add_enabled_ui(ready, |ui| theme::primary(ui, "Join").clicked()).inner || ready && enter {
@@ -172,7 +200,10 @@ pub fn can_join(app: &App) -> bool {
 /// The fields for one more server, or the first. `true`: Enter was pressed in one.
 pub fn form(app: &mut App, ui: &mut Ui) -> bool {
     let r = theme::field(ui, "Address of the server", &mut app.typed.address, "203.0.113.5 or stream.example.com", false);
-    begin(ui, &r);
+    // Not behind a question, which has a field of its own.
+    if app.ask.is_none() && app.offered.is_none() && !joining(app) {
+        begin(ui, &r);
+    }
     let mut enter = theme::entered(ui, &r);
     theme::small(ui, "Joining also starts sharing this screen.");
     ui.collapsing("I have a code from the server", |ui| {
