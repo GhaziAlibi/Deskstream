@@ -81,14 +81,16 @@ impl Running {
     }
 
     pub fn answer(&mut self, line: &str) {
-        if let Some(i) = &mut self.stdin {
-            let _ = writeln!(i, "{line}");
-        }
+        // First, as the next question may come at once, and would count as answered too.
         let mut o = self.out.lock().unwrap();
         if !o.text.ends_with('\n') {
             o.text.push('\n');
         }
         o.answered = o.text.len();
+        drop(o);
+        if let Some(i) = &mut self.stdin {
+            let _ = writeln!(i, "{line}");
+        }
     }
 
     /// Without an answer to wait for, it ends by itself where it cannot be ended from here, as root.
@@ -251,6 +253,14 @@ pub mod tests {
         r.answer("two");
         until("the end", &|| r.end().is_some());
         assert_eq!((r.text().as_str(), r.end(), r.asks()), ("hé\nCode: \ngot one\nCode: \n", Some(false), None));
+
+        // However fast the next question comes, it is not taken for the one just answered.
+        let mut r = sh("printf 'Code: '; while read a; do printf 'Code: '; done");
+        for i in 0..300 {
+            until(&format!("question {i}"), &|| r.asks() == Some(Question::Code));
+            r.answer("again");
+        }
+        r.cancel();
 
         let mut r = sh("exec sleep 60");
         until("its start", &|| r.child.lock().unwrap().is_some());
