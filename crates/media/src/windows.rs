@@ -1,7 +1,7 @@
 //! Desktop Duplication for the picture, WASAPI loopback for sound, SendInput for control, and devices of
 //! our own where they may be used.
 
-use crate::{Display, EncoderConfig, Options, mic::Player, test_pattern::Pattern, windows_hid::Hands, windows_mf::Encoder};
+use crate::{Codec, Display, EncoderConfig, Options, mic::Player, patience::Failures, test_pattern::Pattern, windows_hid::Hands, windows_mf::Encoder};
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     sync::{
@@ -81,6 +81,9 @@ pub struct Pipe {
     conv: Option<Converter>,
     enc: Option<Encoder>,
     enc_size: (u32, u32),
+    failures: Failures,
+    /// A codec whose encoder keeps failing, and how.
+    bad: Option<(Codec, anyhow::Error)>,
     age: Option<Duration>,
 }
 
@@ -216,7 +219,7 @@ pub fn stopped_by_user() -> bool {
 
 impl Pipe {
     fn new(gpu: Gpu, source: Source, outputs: Vec<Output>, displays: Vec<Display>, at: usize) -> Self {
-        Self { gpu, source, outputs, displays, at, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0), age: None }
+        Self { gpu, source, outputs, displays, at, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0), failures: Failures::default(), bad: None, age: None }
     }
 
     /// Displays may hang on different graphics cards, so each gets its own device.
@@ -384,6 +387,11 @@ impl Pipe {
 
     pub fn open_encoder(&mut self, cfg: EncoderConfig) -> Result<Option<String>> {
         self.close_encoder();
+        if let Some((codec, why)) = self.bad.take()
+            && codec == cfg.codec
+        {
+            bail!("{why:#}, also after it was opened again. Leaving {codec:?} alone for now");
+        }
         self.conv = Some(self.converter(cfg.width, cfg.height, cfg.fps)?);
         let e = Encoder::open(&self.gpu.device, cfg)?;
         let name = e.name.clone();
@@ -398,16 +406,46 @@ impl Pipe {
         self.conv = None;
     }
 
+    /// Encodes the picture as it is now. Returns whether it is a keyframe, or nothing when there is
+    /// none. Then `ready` tells whether the encoder has to be opened again.
     pub fn encode(&mut self, key: bool, out: &mut Vec<u8>) -> Result<Option<bool>> {
         if !self.ready() || !self.have_picture {
             return Ok(None);
+        }
+        match self.enc.as_mut().unwrap().listen() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.card_works()?;
+                return Ok(None);
+            }
+            Err(e) => return self.give_up(e).map(|()| None),
         }
         if self.dirty {
             self.compose()?;
             self.dirty = false;
         }
         let c = self.conv.as_ref().unwrap();
-        self.enc.as_mut().unwrap().encode(&c.out[c.turn], key, out)
+        let r = self.enc.as_mut().unwrap().encode(&c.out[c.turn], key, out);
+        r.or_else(|e| self.give_up(e).map(|()| None))
+    }
+
+    /// An error once the driver has reset the graphics card. Then nothing of ours on it works any more.
+    fn card_works(&self) -> Result<()> {
+        unsafe { self.gpu.device.GetDeviceRemovedReason() }.context("the graphics card was reset")
+    }
+
+    /// Closes the encoder that just failed, to be opened again. Its codec is left alone when that did
+    /// not help the last time.
+    fn give_up(&mut self, why: anyhow::Error) -> Result<()> {
+        self.card_works()?;
+        let codec = self.enc.as_ref().map(|e| e.codec);
+        self.close_encoder();
+        if self.failures.enough(Instant::now()) {
+            self.bad = codec.map(|c| (c, why));
+        } else {
+            eprintln!("{why:#}; opening it again");
+        }
+        Ok(())
     }
 
     pub fn set_bitrate(&mut self, bps: u32) -> bool {

@@ -872,6 +872,9 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                     broken.clear();
                     continue;
                 }
+                if !broken.is_empty() {
+                    bail!("no video encoder of this machine works for the viewers");
+                }
                 bail!("viewers and this machine have no video codec in common");
             };
             let (width, height) = media::scaled(full, scale);
