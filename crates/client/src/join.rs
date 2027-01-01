@@ -93,6 +93,10 @@ pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut
     let dir = path.parent().context("bad config path")?;
     std::fs::create_dir_all(dir)?;
     let old = path.exists().then(|| config::load(path)).transpose()?;
+    if old.is_some() {
+        // Before the server hears of it, as this may be written in a way that cannot be edited.
+        config::edit_share(path, &[("enabled", "true".into())])?;
+    }
     let mut place = Server::place(dir, old.as_ref(), &server);
     // Joined by its IP address before, and now by the public one.
     let moved = !place.is(&server);
@@ -116,7 +120,7 @@ pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut
         }
         let why = r.error.as_deref().unwrap_or("no reason given");
         if !r.login {
-            bail!("the relay refused: {why}");
+            bail!("the server refused: {why}");
         }
         let page = r.url.as_deref().filter(|u| u.starts_with("https://")).unwrap_or(&server);
         code = Some(ask(Ask { page: format!("{page}/?join"), own, wrong: code.is_some().then(|| why.into()) })?);
@@ -133,7 +137,7 @@ pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut
     let text = match &old {
         // Joining means sharing. Everything else stays as it was set, other servers included.
         Some(_) => {
-            let text = config::set_share(&std::fs::read_to_string(path)?, &[("enabled", "true".into())]);
+            let text = config::edit_share(path, &[("enabled", "true".into())])?;
             if new { config::add_server(&text, &server, pin.as_deref()) } else { text }
         }
         None => {
@@ -143,10 +147,10 @@ pub async fn enter(path: &Path, address: &str, name: String, ask: &mut dyn FnMut
             if !kept {
                 on.push(("allow_input", "true".into()));
             }
-            config::set_share(&std::fs::read_to_string(path)?, &on)
+            config::edit_share(path, &on)?
         }
     };
-    std::fs::write(path, text)?;
+    config::write(path, &text)?;
     let login_opens = start::agree(path, &server, r.login_opens)?;
     let own = own && server == place.page();
     Ok((Joined { name, page: place.page(), own, new, login_opens }, place))
@@ -210,6 +214,9 @@ pub async fn run(path: &Path, address: &str) -> Result<()> {
     }
     if own {
         said += "\nThe browser warns about the certificate, because the server made its own: choose Advanced, then Proceed.\n";
+    }
+    if !cfg.share.starts() {
+        said += "\nSharing ends when you log out. To share after every login: deskstream set on_start=true\n";
     }
     start::start(path, Some(said.trim_end().into())).await
 }

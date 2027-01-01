@@ -3,7 +3,7 @@
 
 use crate::glyph::{self, Glyph};
 use eframe::egui::{
-    self, Align, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Label, Layout, Margin, Rect, Response, RichText, Role, Sense, Shadow, Stroke,
+    self, Align, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Label, Layout, Margin, Rect, Response, RichText, Role, Sense, Shadow, Stroke,
     StrokeKind, TextEdit, TextStyle, Theme, Ui, UiBuilder, WidgetInfo, vec2,
 };
 use std::sync::Arc;
@@ -327,7 +327,18 @@ impl<'a> Row<'a> {
         Self { one: true, ..self }
     }
 
+    /// With one field or menu on the right, which a screen reader then calls by the words on the left.
+    pub fn control(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+        let (r, words) = self.both(ui, add);
+        r.labelled_by(words)
+    }
+
     pub fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.both(ui, add).0
+    }
+
+    /// Also returns which widget the words are.
+    fn both<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> (R, Id) {
         let c = colors(ui);
         let (full, before) = (ui.available_width(), if self.glyph.is_some() { 32.0 } else { 0.0 });
         let width = (full - before - self.right).max(140.0);
@@ -339,19 +350,20 @@ impl<'a> Row<'a> {
             glyph::draw(ui.painter(), g, egui::pos2(rect.left() + 10.0, rect.center().y), 20.0, c.dim);
         }
         let left = Rect::from_min_size(egui::pos2(rect.left() + before, rect.center().y - words / 2.0), vec2(width, words));
-        within(ui, "words", left, Layout::top_down(Align::Min), |ui| {
+        let words = within(ui, "words", left, Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let say = |ui: &mut Ui, text: RichText| {
                 let l = Label::new(text);
-                ui.add(if self.one { l.truncate() } else { l.wrap() });
+                ui.add(if self.one { l.truncate() } else { l.wrap() }).id
             };
-            say(ui, RichText::new(self.text));
+            let words = say(ui, RichText::new(self.text));
             if !self.more.is_empty() {
                 say(ui, RichText::new(self.more).size(SMALL).color(if self.bad { c.bad } else { c.dim }));
             }
+            words
         });
         let right = rect.with_min_x(left.right());
-        within(ui, "right", right, Layout::right_to_left(Align::Center), add)
+        (within(ui, "right", right, Layout::right_to_left(Align::Center), add), words)
     }
 }
 

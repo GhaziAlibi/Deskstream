@@ -118,7 +118,7 @@ async fn encoder(cfg: &Config) -> Result<Vec<Speed>> {
             pipe.wait(Duration::from_millis(100))?;
             for codec in codecs {
                 let e = EncoderConfig { codec, width: width(height), height, fps, bitrate: mbps * 800_000 };
-                let Ok(name) = pipe.open_encoder(e) else { continue };
+                let Ok(Some(name)) = pipe.open_encoder(e) else { continue };
                 let (mut n, mut buf) = (0, vec![]);
                 // The first frames include start-up costs.
                 let mut begin = Instant::now();

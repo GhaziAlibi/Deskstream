@@ -45,7 +45,7 @@ fn from_files(c: &Config) -> Result<Arc<CertifiedKey>> {
     Ok(Arc::new(ck))
 }
 
-fn sha256(d: &[u8]) -> Vec<u8> {
+pub fn sha256(d: &[u8]) -> Vec<u8> {
     ring::digest::digest(&ring::digest::SHA256, d).as_ref().to_vec()
 }
 
@@ -88,8 +88,8 @@ pub async fn setup(c: &Config) -> Result<Tls> {
         tokio::spawn(async move {
             while let Some(ev) = state.next().await {
                 match ev {
-                    Ok(ok) => eprintln!("certificate: {ok:?}"),
-                    Err(e) => eprintln!("certificate error: {e}"),
+                    Ok(ok) => wire::log!("certificate: {ok:?}"),
+                    Err(e) => wire::log!("certificate error: {e}"),
                 }
             }
         });
@@ -110,9 +110,9 @@ pub async fn setup(c: &Config) -> Result<Tls> {
                     Ok(k) => {
                         *r2.0.write().unwrap() = k;
                         seen = now;
-                        eprintln!("certificate reloaded");
+                        wire::log!("certificate reloaded");
                     }
-                    Err(e) => eprintln!("certificate not reloaded: {e:#}"),
+                    Err(e) => wire::log!("certificate not reloaded: {e:#}"),
                 }
             }
         });
@@ -120,22 +120,21 @@ pub async fn setup(c: &Config) -> Result<Tls> {
     } else {
         let path = c.state_dir.join("self-signed.key");
         let key = match std::fs::read(&path) {
-            Ok(der) => rcgen::KeyPair::try_from(der)?,
-            Err(_) => {
+            // Empty after a first start on a full disk.
+            Ok(der) if !der.is_empty() => rcgen::KeyPair::try_from(der).with_context(|| {
+                format!("{} is damaged. Put back a copy of it, or delete it: then the server makes a new key, and every computer has to join again", path.display())
+            })?,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+            _ => {
                 let k = rcgen::KeyPair::generate()?;
-                std::fs::write(&path, k.serialize_der())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-                }
+                crate::store::write_private(&path, k.serialize_der())?;
                 k
             }
         };
         let (ck, hash) = self_signed(c, &key)?;
         let parsed = rustls::server::ParsedCertificate::try_from(&ck.cert[0])?;
         let p = wire::b64(&sha256(&parsed.subject_public_key_info()));
-        std::fs::write(c.state_dir.join("server-key"), &p)?; // for the `enroll` command to print
+        crate::store::write_private(&c.state_dir.join("server-key"), &p)?; // for the `enroll` command to print
         pin = Some(p);
         *cert_hash.write().unwrap() = Some(hash);
         let r = Arc::new(Swappable(RwLock::new(ck)));

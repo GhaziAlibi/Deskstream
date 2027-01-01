@@ -24,13 +24,21 @@
 | The page says | What to do |
 |---|---|
 | "Open this page over HTTPS." | Use the address with `https://` |
-| "This browser is not paired with that machine." | Run `deskstream pair` on the computer and type the code |
+| "This browser is not paired with NAME" | Run `deskstream pair` on the computer and type the code |
 | "NAME is not here" | Is it shared? Run `deskstream share start` on it |
 | "NAME is busy" | Somebody watches through [another server](several-servers.md) |
 | "This browser has no WebCodecs support." | Update the browser, or use another one |
-| "The relay calls itself ..." | The `domain` in `server.toml` is not the name you opened |
+| "The server calls itself ..." | The `domain` in `server.toml` is not the name you opened |
 
 A code works once, for 5 minutes, and only while the screen is shared.
+
+## Sharing
+
+| What happens | What to do |
+|---|---|
+| "Waiting for permission" | The desktop of the shared computer asks whether its screen may be shared. Answer its dialog there |
+| Sharing ended by itself | `deskstream status` and the window say why. `deskstream share log` says more |
+| "no GPU encoder works, using the CPU" in the log | The lines below it say what each encoder answered. Sharing works, but takes more of the processor, and may not reach 120 fps |
 
 ## Mouse, keyboard and sound
 

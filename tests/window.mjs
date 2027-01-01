@@ -48,15 +48,19 @@ try {
   const code = run(bin('deskstream-server'), ['--config', relayToml, 'enroll', 'desk']).match(/[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)[0];
   run(bin('deskstream'), ['--config', clientToml, 'enroll', URL_, code, '--server-key', key]);
   writeFileSync(clientToml, readFileSync(clientToml, 'utf8').replace('enabled = false', 'enabled = true').replace('allow_input = false', 'allow_input = true').replace('clipboard = false', 'clipboard = true').replace('"auto"', '"software"'));
-  const share = start('share', bin('deskstream'), ['--config', clientToml, 'share'], { HOME: home });
-  await until('share online', () => share.log.includes('sharing as desk'), 15000);
+  let share;
+  const startShare = async () => {
+    share = start('share', bin('deskstream'), ['--config', clientToml, 'share'], { HOME: home });
+    await until('share online', () => share.log.includes('sharing as desk'), 15000);
+  };
+  await startShare();
   const pair = start('pair', bin('deskstream'), ['--config', clientToml, 'pair']);
   const link = (await until('link', () => pair.log.match(/https:\S+#pair=\S+/)))[0];
   await sleep(1000);
 
   // An X server as large as the first window, itself a window of the shared desktop. Without a
   // desktop in it, as those keep simulated input for themselves.
-  const x11 = start('x', 'Xwayland', ['-geometry', '1280x720', '-ac', '-noreset', '-displayfd', '1']);
+  const x11 = start('x', 'Xwayland', ['-shm', '-geometry', '1280x720', '-ac', '-noreset', '-displayfd', '1']);
   const x = { DISPLAY: `:${(await until('X', () => x11.log.match(/^(\d+)$/m)))[1]}`, SDL_VIDEO_DRIVER: 'x11' };
   const hand = start('hands', 'python3', [join(root, 'tests/window.py')], x);
   const said = createInterface(hand.stdout)[Symbol.asyncIterator]();
@@ -152,6 +156,21 @@ try {
     await does('held', ['key 42 1'], /key 42 1/);
     await does('released', ['key 29 1', 'key 56 1', 'key 16 1', 'key 16 0', 'key 56 0', 'key 29 0', 'key 42 0'], /key 42 0/);
     assert.equal(await Promise.race([v.over, sleep(3000).then(() => 'still there')]), 0);
+  });
+  await check('leaving while the PIN is asked for again', async () => {
+    const pin = async (args, input) => {
+      share.kill(); await share.over;
+      run(bin('deskstream'), ['--config', clientToml, 'pin', ...args], { input });
+      await startShare();
+    };
+    v = await open([]);
+    await pin([], '482915\n482915\n');
+    await until('the question', () => v.log.includes('PIN of desk'), 15000);
+    await until('the window', () => hands('focus'));
+    await hands('key 29 1', 'key 56 1', 'key 16 1', 'key 16 0', 'key 56 0', 'key 29 0');
+    const end = await Promise.race([v.over, sleep(3000).then(() => 'still there')]);
+    await pin(['--remove']);
+    assert.equal(end, 0);
   });
   await check('a Wayland window', async () => {
     const file = join(dir, 'w.png');

@@ -45,13 +45,16 @@ fn main() -> Result<()> {
     let notice = take("--notice")?;
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => window(path, notice),
-        ["tray"] => match only(&path, "tray.lock")? {
-            Some(_held) => {
-                tray::share_on_start(&path);
-                tray::run(path)
+        // `share`: also where the config does not say so, as the installer does not know it.
+        ["tray", ref more @ ..] if matches!(more, [] | ["share"]) => {
+            let held = only(&path, "tray.lock")?;
+            let start = (held.is_some() || !more.is_empty()).then(|| tray::share_on_start(&path, !more.is_empty())).flatten();
+            if held.is_some() {
+                return tray::run(path);
             }
-            None => Ok(()),
-        },
+            start.map(std::thread::JoinHandle::join);
+            Ok(())
+        }
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
             Ok(())

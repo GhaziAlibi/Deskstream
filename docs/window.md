@@ -4,7 +4,7 @@
 
 | Page | What is there |
 |---|---|
-| **Sharing** | Start and stop, who is watching, what viewers can do, and links for [guests](guests.md) |
+| **Sharing** | Start and stop, [share again by itself](install.md#share-without-being-asked), who is watching, what viewers can do, and links for [guests](guests.md) |
 | **Servers** | Join and leave [servers](several-servers.md), whether [logging in is enough](access.md#login-instead-of-pairing), and [paired browsers](access.md#pairing) |
 | **Settings** | The [PIN](access.md#pin) and the [settings](settings.md). Only the lines you change are written, and your comments stay. Sharing starts again to use them |
 | **More** | What starts at login, [the best settings](settings.md#find-the-best-settings), the [Windows service](windows-service.md) with [games](windows-games.md), the [Linux login screen](linux-login-screen.md), a [login](access.md#login) for the server, and [logs](troubleshooting.md) |
@@ -17,6 +17,6 @@ It tells whether the computer is shared: grey when it is not, green when it is, 
 
 **Quit** in its menu ends everything: it closes the window and stops sharing, like `deskstream share stop`. On Windows, both also stop the [service](windows-service.md#stop-it-for-a-while).
 
-To have the icon after every login, turn on **Show the icon beside the clock** under **More**. `deskstream-ui tray` shows only the icon.
+To have the icon after every login, turn on **Show the icon beside the clock** under **More**. On Windows, it is there anyway while **Share again by itself** is on. `deskstream-ui tray` shows only the icon.
 
 GNOME shows such icons only with an extension such as AppIndicator.

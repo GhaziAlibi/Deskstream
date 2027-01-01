@@ -95,7 +95,7 @@ try {
     server(['allow']);
     assert.throws(() => client(['share', 'start']), /deskstream join SERVER/);
     // There is no desktop here.
-    assert.throws(() => client(['join', URL_]), /began and ended again. To see why/);
+    assert.throws(() => client(['join', URL_]), /sharing ended again: no D-Bus session/);
     const text = readFileSync(clientToml, 'utf8');
     assert(/^login_opens = true$/m.test(text) && /enabled = true/.test(text), text);
     name = readFileSync(join(desk, 'name'), 'utf8');
@@ -151,8 +151,9 @@ try {
   await check('it starts at every login only if that is wanted', () => {
     const enabled = () => existsSync(join(dir, 'enabled'));
     assert(readFileSync(unit, 'utf8').includes(`ExecStart="${bin('deskstream')}" share`) && !enabled());
+    const now = pid();
     client(['set', 'on_start=true']);
-    assert(enabled());
+    assert(enabled() && pid() === now, 'nobody who watches is cut off for that');
     assert.equal(client(['share', 'stop']), 'Stopped.\n');
     assert(enabled() && client(['share', 'stop']).includes('not being shared'), 'the next login shares again');
     client(['set', 'enabled=false']);
@@ -289,7 +290,7 @@ try {
     client(['share', 'start']);
     const p = await visit(await person());
     await enter(p);
-    await shows(p, 'home', 'No machines yet');
+    await shows(p, 'home', 'No computers yet');
     assert(!(await role(p, 'list', { login: await p.evaluate(async () => (await (await fetch('config.json')).json()).ticket) })).hosts);
     const file = join(dir, 'state/devices.json'), all = JSON.parse(readFileSync(file, 'utf8'));
     all[name].login_opens = true;
@@ -332,7 +333,7 @@ try {
     client(['--config', join(dir, 'other/client.toml'), 'share', 'start']);
     assert.equal(readFileSync(join(dir, 'systemctl.log'), 'utf8'), calls);
     const p = await visit(me);
-    await shows(p, 'home', 'Is another machine now');
+    await shows(p, 'home', 'Is another computer now');
     await p.click('.machine + button');
     await p.click('.machine + button');
     await until('online', () => p.evaluate(() => document.querySelector('.machine span')?.textContent === 'Online'));

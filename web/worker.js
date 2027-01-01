@@ -11,9 +11,16 @@ import { Recorder, Shrinker } from './record.js';
 import { Voice } from './voice.js';
 
 const post = (t, d = {}) => postMessage({ t, ...d });
-const problem = (e) => ({ error: String(e?.message ?? e), login: !!e?.login });
+const problem = (e) => ({ error: String(e?.message ?? e), login: !!e?.login, offline: !!e?.offline, unpaired: !!e?.unpaired });
 const none = new Uint8Array(0);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** What `p` gives, unless that takes longer. */
+const within = async (ms, p) => {
+  let timer;
+  try { return await Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error('The server does not answer.')), ms); })]); } finally { clearTimeout(timer); }
+};
+/** How long a server may take for each of its answers. */
+const PATIENCE = 8000;
 let live = null, files = null;
 /** Whether the page has said that there is no direct connection. Once is enough. */
 let told = false;
@@ -36,12 +43,16 @@ onmessage = async ({ data: m }) => {
       post('tested', { link: { ...link, via: net.kind, cap: r.max_mbps } });
     } catch (e) { post('tested', problem(e)); }
   } else if (m.t === 'open') {
-    live = new Viewer(m);
-    try { await live.run(); } catch (e) { post('end', problem(e)); }
     live?.stop();
-    live = null;
+    const v = live = new Viewer(m);
+    let end;
+    try { await v.run(); } catch (e) { end = problem(e); }
+    v.post('end', end);
+    v.stop();
+    // Another one may have taken its place meanwhile.
+    if (live === v) live = null;
   } else if (m.t === 'files') (files ??= new Files(connect, post)).onPage(m);
-  else if (m.t === 'close') live?.net?.close();
+  else if (m.t === 'close') live?.leave();
   else live?.onPage(m);
 };
 
@@ -115,10 +126,12 @@ async function socket({ origin }) {
   let finish;
   const closed = new Promise((ok) => finish = ok);
   ws.onclose = () => { ended = true; while (waiting.length) waiting.shift()(null); finish(); };
-  await new Promise((ok, no) => {
-    ws.onopen = ok;
-    closed.then(() => no(new Error('The relay cannot be reached.')));
-  });
+  try {
+    await within(PATIENCE, new Promise((ok, no) => {
+      ws.onopen = ok;
+      closed.then(() => no(new Error('The server cannot be reached.')));
+    }));
+  } catch (e) { ws.close(); throw e; }
   const tagged = (tag, b) => { const m = new Uint8Array(b.length + 1); m[0] = tag; m.set(b, 1); if (!ended) ws.send(m); };
   return {
     kind: 'TCP',
@@ -151,22 +164,25 @@ async function connect(m, role, extra = {}) {
   let net = await straight(m);
   if (!net && self.WebTransport && !m.forceTcp) try { net = await quic(m); } catch (e) { console.info('QUIC failed, using TCP:', e?.message); }
   net ??= await socket(m);
-  const { nonce, domain } = await net.io.readJson();
+  try { return await introduce(net, m, role, extra); } catch (e) { net.close(); throw e; }
+}
+
+async function introduce(net, m, role, extra) {
+  const { nonce, domain } = await within(PATIENCE, net.io.readJson());
   // Signing for another name would let one relay log in to another as us.
   if ((net.direct || !m.certHash) && domain.toLowerCase() !== new URL(m.origin).hostname) {
-    net.close();
-    throw new Error(`The relay calls itself ${domain}. Fix "domain" in server.toml.`);
+    throw new Error(`The server calls itself ${domain}. Fix "domain" in server.toml.`);
   }
   const sig = await sign(m.identity, 'ds/relay/v1', concat(text(`${domain}\0${role}\0`), unb64(nonce)));
   await net.io.writeJson({ role, key: b64(await publicKey(m.identity)), sig: b64(sig), login: m.ticket, ...extra });
-  const r = await net.io.readJson();
+  const r = await within(PATIENCE, net.io.readJson());
   // On the list of those who stream, but not of those who watch.
   if (!r.ok && net.direct && r.elsewhere) {
     net.close();
     deaf = performance.now() + 60000;
     return connect({ ...m, direct: null }, role, extra);
   }
-  if (!r.ok) { net.close(); throw Object.assign(new Error(r.error ?? 'The relay refused.'), { login: r.login }); }
+  if (!r.ok) throw Object.assign(new Error(r.error ?? 'The server refused.'), { login: r.login, offline: r.offline, unpaired: r.unpaired });
   return [net, r];
 }
 
@@ -183,7 +199,7 @@ async function find(m) {
   const [net, { hosts: [h], proof }] = await connect(m, 'find', { pair: await pairId(secret) });
   net.close();
   // The relay names the machine; only the machine itself can prove it knows the code.
-  if (!await checkHost(secret, h.name, unb64(h.key), proof)) throw new Error('The machine could not prove that this code is its own.');
+  if (!await checkHost(secret, h.name, unb64(h.key), proof)) throw new Error('The computer could not prove that this code is its own.');
   return { machine: { name: h.name, hostKey: h.key }, secret: b64(secret) };
 }
 
@@ -240,15 +256,28 @@ class Viewer {
     this.stats = { fps: 0, shown: 0, mbps: 0, lost: 0, repaired: 0, rtt: 0, decode: 0, delay: 0, size: '', codec: '', freezes: 0 };
     this.decodeStart = new Map();
     this.timers = [];
+    this.silent = 0;            // seconds without an answer
+    this.still = 0;             // seconds without a new picture
+    /** Settled with the first picture, or when there will be none. */
+    this.begun = new Promise((ok) => { this.begin = ok; });
+    this.left = new Promise((_, no) => { this.leave = () => no(new Error('Left.')); });
+    this.left.catch(() => {});
   }
 
-  async run() {
+  /** To the page, which can tell by the number whether it still shows this one. */
+  post(t, d = {}) { if (!this.stopped) post(t, { ...d, visit: this.m.visit }); }
+
+  run() { return Promise.race([this.work(), this.left]); }
+
+  async work() {
     const { m } = this;
     if (!self.VideoDecoder) throw new Error('This browser has no WebCodecs support. Update it, or use another one.');
     const secret = m.secret && unb64(m.secret);
     const [net] = await connect(m, 'viewer', { host: m.name, pair: secret && await pairId(secret) });
+    // Left while that was going on.
+    if (this.stopped) return net.close();
     this.net = net;
-    this.k = await handshake(net.io, m.identity, unb64(m.hostKey), secret);
+    this.k = await within(PATIENCE * 2, handshake(net.io, m.identity, unb64(m.hostKey), secret));
     await this.send({ t: 'hello', ...await playable(), unlock: m.unlock });
     this.quality(m.quality);
     this.stats.via = net.kind;
@@ -257,12 +286,20 @@ class Viewer {
     every(12, () => this.check());
     every(500, () => this.publish());
     every(2000, () => this.tell());
-    every(1000, () => { this.pingAt = performance.now(); this.pingId = (this.pingId ?? 0) + 1; this.send({ t: 'ping', id: this.pingId }); });
+    every(1000, () => {
+      // A network can go away without a word, and TCP then waits for it for many minutes. Counted in
+      // pings, as none go out while the computer sleeps. None are answered before the PIN.
+      if (this.welcome && ++this.silent > 8) return net.close();
+      this.pingAt = performance.now();
+      this.pingId = (this.pingId ?? 0) + 1;
+      this.send({ t: 'ping', id: this.pingId });
+    });
     await Promise.race([this.control(), net.datagrams((d) => this.onDatagram(d)).then(() => { throw new Error('The connection was closed.'); })]);
   }
 
   stop() {
     this.stopped = true;
+    this.begin();
     this.stopRecording();
     this.voice?.stop();
     this.timers.forEach(clearInterval);
@@ -296,18 +333,19 @@ class Viewer {
         for (const e of this.keys.keys()) if (e !== m.epoch && e !== (m.epoch + 255) % 256) this.keys.delete(e);
         this.pump();
       } else if (m.t === 'pong') {
+        this.silent = 0;
         if (m.id === this.pingId) this.stats.rtt = performance.now() - this.pingAt;
       } else if (m.t === 'error') {
-        post('notice', { text: m.text });
+        this.post('notice', { text: m.text, bad: true });
       } else {
-        if (m.t === 'info') [this.hasSound, this.log] = [m.audio, m.log];
+        if (m.t === 'info') [this.hasSound, this.log, this.canPause, this.welcome] = [m.audio, m.log, m.pause, true];
         // The machine reads nothing else while it waits for the PIN.
         if (m.t === 'unlocked') this.quality(this.m.quality);
-        post(m.t, m);
+        this.post(m.t, m);
         // Guests can do nothing about it.
         if (m.t === 'info' && this.m.direct && this.m.ticket && !this.net.direct && !told) {
           told = true;
-          post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network to watch, or turn direct video off.' });
+          this.post('notice', { text: 'No direct connection, so the video goes through the proxy. On the first page, allow the IPv4 address of this network to watch, or turn direct video off.' });
         }
       }
     }
@@ -323,27 +361,56 @@ class Viewer {
     else if (m.t === 'invite') this.send({ t: 'invite' });
     else if (m.t === 'display') this.send({ t: 'display', id: m.id });
     else if (m.t === 'attention') this.send({ t: 'attention' });
+    else if (m.t === 'pause') this.pause(m.on);
     else if (m.t === 'record') this.record(m);
     else if (m.t === 'mic') this.speak(m);
     else if (m.t === 'kick') this.send({ t: 'kick', guest: m.guest });
     else if (m.t === 'control') this.send({ t: 'control', guest: m.guest, on: m.on });
   }
 
+  /** Goes without the picture while nobody sees the page. */
+  pause(on) {
+    if (!this.canPause || on === !!this.paused) return;
+    this.paused = on;
+    this.send({ t: 'pause', on });
+    this.still = 0;
+    // What was not sent is not lost. The machine begins again with a keyframe.
+    this.needKey = true;
+    this.asked = performance.now();
+    this.stuckSince = 0;
+    this.closed = undefined;
+    this.newest = 0;
+    this.base = [];
+    for (const m of [this.tally, this.parts, this.ready]) m.clear();
+    this.window = { expected: 0, got: 0, bytes: 0, delay: [], at: performance.now() };
+  }
+
   async speak({ on, port }) {
     this.voice?.stop();
     this.voice = null;
-    if (on && !await Voice.supported()) { port.close(); return post('mic', { failed: 'This browser cannot send sound from a microphone.' }); }
+    if (on && !await Voice.supported()) { port.close(); return this.post('mic', { failed: 'This browser cannot send sound from a microphone.' }); }
     // The machine ignores packets until it has read this.
     this.send({ t: 'mic', on });
-    if (on) this.voice = new Voice(port, (b) => this.sendDatagram(b), () => post('mic', { failed: 'The microphone stopped.' }));
+    if (on) this.voice = new Voice(port, (b) => this.sendDatagram(b), () => this.post('mic', { failed: 'The microphone stopped.' }));
   }
 
   /** `size` is the height to encode at, or 0 to keep the video as it comes. */
   async record({ on, name, size, fps, quality }) {
-    if (!on) return this.stopRecording();
-    const { width, height } = this.canvas;
-    const shrinker = size ? await Shrinker.make({ size, fps, quality }, width, height) : null;
     const say = (op, d = {}) => post('recording', { op, ...d });
+    const turn = this.turn = (this.turn ?? 0) + 1;
+    if (!on) {
+      // Asked to stop before it had begun.
+      if (this.waits) say('stopped');
+      this.waits = false;
+      return this.stopRecording();
+    }
+    // The size is not known before the first picture is there.
+    this.waits = true;
+    await this.begun;
+    const { width, height } = this.canvas;
+    const shrinker = size && !this.stopped && this.turn === turn ? await Shrinker.make({ size, fps, quality }, width, height) : null;
+    if (this.turn !== turn) return;
+    this.waits = false;
     if (this.stopped) return say('stopped');
     if (size && !shrinker) say('as it comes');
     const recorder = this.recorder = new Recorder({
@@ -366,7 +433,7 @@ class Viewer {
   quality(q) { return this.send({ t: 'quality', max_height: q?.height || null, max_mbps: q?.mbps || null }); }
 
   onDatagram(d) {
-    if (d[0] === VIDEO) this.onShard(d);
+    if (d[0] === VIDEO) { if (!this.paused) this.onShard(d); }
     else if (d[0] === AUDIO) this.onSound(d);
   }
 
@@ -507,14 +574,16 @@ class Viewer {
     const c = this.canvas;
     if (c.width !== area[2] || c.height !== area[3]) {
       [, , c.width, c.height] = area;
-      post('size', { w: c.width, h: c.height });
+      this.post('size', { w: c.width, h: c.height });
     }
     this.g.drawImage(f, ...area, ...area);
+    this.begin();
     f.close();
     this.stats.shown++;
   }
 
   report() {
+    if (this.paused) return;
     const w = this.window, now = performance.now();
     // The last few frames may still have packets on the way.
     for (let f = this.closed + 1; f <= this.newest - 4; f++) {
@@ -546,7 +615,9 @@ class Viewer {
     s.fps = ((s.shown - (this.shownBefore ?? 0)) * 1000) / (now - (this.publishedAt ?? now - 500));
     this.shownBefore = s.shown;
     this.publishedAt = now;
-    post('stats', { s: { ...s } });
+    this.still = this.welcome && !this.paused && s.shown === this.shownAt ? this.still + 0.5 : 0;
+    this.shownAt = s.shown;
+    this.post('stats', { s: { ...s, still: this.still } });
   }
 
   /** For the log of the machine, to find where a delay comes from. */

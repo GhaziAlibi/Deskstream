@@ -69,6 +69,8 @@ pub enum ToWindow {
     Notice(String),
     /// The connection was lost and is being made again. `None`: it is back.
     Again(Option<String>),
+    /// The machine wants its PIN, which is typed elsewhere.
+    Pin,
     Stats(Stats),
     /// No more will come. The reason, unless the person asked for it.
     End(Option<String>),
@@ -263,9 +265,7 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
         tokio::select! {
             m = inbox.recv() => match m.context("the connection was closed")?? {
                 ToViewer::Pin { left, wrong } => {
-                    if *seen {
-                        ui.say(ToWindow::Notice("Type the PIN where you started this program.".into()));
-                    }
+                    ui.say(ToWindow::Pin);
                     let pin = ask_pin(&v.name, left, wrong).await?;
                     send(&ToHost::Pin { pin });
                 }

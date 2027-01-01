@@ -1,12 +1,13 @@
-use crate::{Display, EncoderConfig, Options, kms, mic::Player, portal, test_pattern::Pattern};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::{Codec, Display, EncoderConfig, Options, failed, filler, kms, mic::Player, portal, test_pattern::Pattern};
+use anyhow::{Result, anyhow, bail};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
-    os::fd::IntoRawFd,
+    os::{fd::IntoRawFd, unix::ffi::OsStrExt},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-pub use portal::stopped_by_user;
+pub use portal::{Declined, asks, stopped_by_user};
 use wire::msg::Input;
 
 #[repr(C)]
@@ -44,6 +45,8 @@ unsafe extern "C" {
     fn ds_enc_load(e: *mut RawEnc, img: *const Img) -> c_int;
     fn ds_enc_encode(e: *mut RawEnc, key: c_int, data: *mut *const u8, size: *mut c_int, is_key: *mut c_int) -> c_int;
     fn ds_enc_bitrate(e: *mut RawEnc, bps: i64, fps: c_int) -> c_int;
+    fn ds_enc_restart(e: *mut RawEnc, bps: i64, fps: c_int) -> c_int;
+    fn ds_enc_watch(file: *const c_char);
     fn ds_audio_open(cb: extern "C" fn(*mut c_void, *const f32, c_int), user: *mut c_void) -> *mut RawAudio;
     fn ds_audio_close(a: *mut RawAudio);
     fn ds_mic_open(cb: extern "C" fn(*mut c_void, *mut f32, c_int), user: *mut c_void) -> *mut RawMic;
@@ -56,7 +59,7 @@ const KINDS: [(c_int, &str); 5] = [(0, "nvenc"), (1, "vaapi"), (2, "vaapi"), (3,
 
 enum Source {
     /// With the PipeWire node of each display.
-    Screen(*mut RawCap, Vec<u32>),
+    Screen(*mut RawCap, Vec<u32>, portal::Session),
     Login(kms::Screen),
     Test(Vec<Pattern>),
 }
@@ -95,6 +98,10 @@ pub struct Pipe {
     size: (u32, u32),
     /// Encoder that worked last time, tried first when reopening.
     good: Option<usize>,
+    /// Failures in a row of encoders that had opened.
+    failures: u32,
+    /// Encoders that failed lately are tried all the same.
+    no_rest: bool,
     loaded: bool,
 }
 
@@ -119,9 +126,9 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
         if c.is_null() {
             bail!("PipeWire refused the screen stream");
         }
-        (Source::Screen(c, s.nodes), s.displays, at, s.injector.map(Injector::Portal))
+        (Source::Screen(c, s.nodes, s.session), s.displays, at, s.injector.map(Injector::Portal))
     };
-    let pipe = Pipe { source, displays, at, enc: std::ptr::null_mut(), cfg: None, opt: opt.clone(), size: (0, 0), good: None, loaded: false };
+    let pipe = Pipe { source, displays, at, enc: std::ptr::null_mut(), cfg: None, opt: opt.clone(), size: (0, 0), good: None, failures: 0, no_rest: false, loaded: false };
     Ok((pipe, inj))
 }
 
@@ -134,6 +141,17 @@ impl Pipe {
     /// Frames that the encoder still holds. Only known on Windows.
     pub fn behind(&self) -> Option<i64> {
         None
+    }
+
+    /// Whether the displays have changed so that it has to be opened anew, or had better be while
+    /// nobody watches.
+    pub fn outdated(&self, idle: bool) -> bool {
+        matches!(&self.source, Source::Screen(_, _, s) if s.outdated(idle))
+    }
+
+    /// Tries encoders that failed lately too, as nothing else works. False when it already did.
+    pub fn no_rest(&mut self) -> bool {
+        !std::mem::replace(&mut self.no_rest, true)
     }
 
     pub fn displays(&self) -> &[Display] {
@@ -156,7 +174,7 @@ impl Pipe {
         if let Source::Login(s) = &mut self.source {
             s.close();
         }
-        if let Source::Screen(c, nodes) = &self.source
+        if let Source::Screen(c, nodes, _) = &self.source
             && unsafe { ds_cap_switch(*c, nodes[to], d.width as c_int, d.height as c_int) } == 0
         {
             bail!("PipeWire refused the stream of display {}", to + 1);
@@ -167,20 +185,34 @@ impl Pipe {
     /// Waits for a new picture and loads it into the encoder. Returns whether there was one.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool> {
         let enc = self.enc;
-        let loaded = self.with_picture(Some(timeout), |img| {
-            if enc.is_null() {
-                return Ok(1);
-            }
-            match unsafe { ds_enc_load(enc, img) } {
-                r if r < 0 => bail!("converting the picture failed ({r})"),
-                r => Ok(r),
-            }
-        })?;
-        if loaded == Some(1) {
+        let loaded = self.with_picture(Some(timeout), |img| Ok(if enc.is_null() { 1 } else { unsafe { ds_enc_load(enc, img) } }))?;
+        match loaded {
+            Some(r) if r < 0 => self.give_up(anyhow!("converting the picture failed ({r})"))?,
             // Opened for another size or format: nothing may be encoded until it is reopened.
-            self.loaded = false;
+            Some(1) => self.loaded = false,
+            _ => {}
         }
         Ok(loaded.is_some())
+    }
+
+    /// Where to note that encoder `i` failed.
+    fn mark(&self, i: usize, codec: Codec) -> PathBuf {
+        failed::file(&self.opt.state_dir, &format!("{}{i}-{codec:?}", KINDS[i].1))
+    }
+
+    /// Closes the encoder that just failed, and lets others go first for a while. An error when
+    /// that does not help either.
+    fn give_up(&mut self, why: anyhow::Error) -> Result<()> {
+        if let (Some(i), Some(c)) = (self.good.take(), self.cfg) {
+            failed::note(&self.mark(i, c.codec));
+        }
+        self.close_encoder();
+        self.failures += 1;
+        if self.failures > 2 * KINDS.len() as u32 {
+            return Err(why);
+        }
+        eprintln!("{why:#}; trying another encoder");
+        Ok(())
     }
 
     /// False until an encoder is open for the picture as it is now.
@@ -192,7 +224,7 @@ impl Pipe {
     fn with_picture<T>(&mut self, timeout: Option<Duration>, f: impl FnOnce(&Img) -> Result<T>) -> Result<Option<T>> {
         let mut img = Img { w: 0, h: 0, stride: 0, pixfmt: 0, data: std::ptr::null(), fd: -1, offset: 0, size: 0 };
         match &mut self.source {
-            Source::Screen(c, _) => {
+            Source::Screen(c, ..) => {
                 match unsafe { ds_cap_wait(*c, timeout.map_or(-1, |t| t.as_micros() as i64), &mut img) } {
                     0 => return Ok(None),
                     1 => {}
@@ -241,13 +273,14 @@ impl Pipe {
         {
             s.close();
         }
-        if let Source::Screen(c, _) = &self.source {
+        if let Source::Screen(c, ..) = &self.source {
             unsafe { ds_cap_active(*c, on as c_int) };
         }
     }
 
-    /// Opens an encoder for the current picture size and returns its name.
-    pub fn open_encoder(&mut self, cfg: EncoderConfig) -> Result<String> {
+    /// Opens an encoder for the current picture size and returns its name. `None` when there is no
+    /// picture yet.
+    pub fn open_encoder(&mut self, cfg: EncoderConfig) -> Result<Option<String>> {
         self.close_encoder();
         let want = self.opt.encoder.clone();
         let mut order: Vec<usize> = (0..KINDS.len()).filter(|&i| want == "auto" || KINDS[i].1 == want).collect();
@@ -259,8 +292,17 @@ impl Pipe {
         }
         let gpu = CString::new(self.opt.gpu.clone())?;
         let mut log = Vec::new();
+        if want == "auto" && !self.no_rest {
+            order.retain(|&i| {
+                let rests = failed::rests(&self.mark(i, cfg.codec));
+                if rests {
+                    log.push(format!("{}: left alone for a while, as it failed", KINDS[i].1));
+                }
+                !rests
+            });
+        }
         // The encoder is set up from a real picture, because its memory layout matters.
-        let opened = self
+        let Some(opened) = self
             .with_picture(None, |img| {
                 for &i in &order {
                     let mut err = [0 as c_char; 256];
@@ -282,40 +324,50 @@ impl Pipe {
                 }
                 Ok(None)
             })?
-            .context("there is no picture of the screen yet")?;
+        else {
+            return Ok(None);
+        };
         let (e, i) = opened.ok_or_else(|| anyhow!("no {:?} encoder works:\n  {}", cfg.codec, log.join("\n  ")))?;
         self.enc = e;
         self.good = Some(i);
         self.cfg = Some(cfg);
         self.loaded = true;
-        if KINDS[i].1 == "software" && want == "auto" {
-            eprintln!("no GPU encoder works, using the CPU:\n  {}", log.join("\n  "));
+        if KINDS[i].1 == "software" {
+            if want == "auto" {
+                eprintln!("no GPU encoder works, using the CPU:\n  {}", log.join("\n  "));
+            }
+        } else if want == "auto" {
+            let file = CString::new(self.mark(i, cfg.codec).as_os_str().as_bytes())?;
+            unsafe { ds_enc_watch(file.as_ptr()) };
         }
-        Ok(KINDS[i].1.into())
+        Ok(Some(KINDS[i].1.into()))
     }
 
     pub fn close_encoder(&mut self) {
         if !self.enc.is_null() {
-            unsafe { ds_enc_close(self.enc) };
+            unsafe {
+                ds_enc_close(self.enc);
+                ds_enc_watch(std::ptr::null());
+            }
             self.enc = std::ptr::null_mut();
         }
         self.cfg = None;
         self.loaded = false;
     }
 
-    /// Encodes the loaded picture again or for the first time. Returns whether it is a keyframe.
+    /// Encodes the loaded picture again or for the first time. Returns whether it is a keyframe, or
+    /// nothing when there is none. Then `ready` tells whether the encoder has to be opened again.
     pub fn encode(&mut self, key: bool, out: &mut Vec<u8>) -> Result<Option<bool>> {
-        if !self.loaded {
-            return Ok(None);
-        }
+        let Some(cfg) = self.cfg.filter(|_| self.loaded) else { return Ok(None) };
         let (mut data, mut size, mut is_key) = (std::ptr::null(), 0, 0);
         match unsafe { ds_enc_encode(self.enc, key as c_int, &mut data, &mut size, &mut is_key) } {
             1 => {
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size as usize) });
+                out.extend_from_slice(filler::trim(cfg.codec, unsafe { std::slice::from_raw_parts(data, size as usize) }));
+                self.failures = 0;
                 Ok(Some(is_key != 0))
             }
             0 => Ok(None),
-            r => bail!("the encoder failed ({r})"),
+            r => self.give_up(anyhow!("the encoder failed ({r})")).map(|()| None),
         }
     }
 
@@ -328,12 +380,25 @@ impl Pipe {
         }
         live
     }
+
+    /// Starts the encoder anew with another rate and keeps all that feeds it, which takes a small
+    /// part of the time that opening does. The next frame is a keyframe. False when it did not work
+    /// and has to be opened again.
+    pub fn restart(&mut self, bps: u32) -> bool {
+        let Some(c) = self.cfg.filter(|_| self.loaded) else { return false };
+        if unsafe { ds_enc_restart(self.enc, bps as i64, c.fps as c_int) } == 0 {
+            self.close_encoder();
+            return false;
+        }
+        self.cfg = Some(EncoderConfig { bitrate: bps, ..c });
+        true
+    }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
         self.close_encoder();
-        if let Source::Screen(c, _) = &self.source {
+        if let Source::Screen(c, ..) = &self.source {
             unsafe { ds_cap_close(*c) };
         }
     }
@@ -411,5 +476,29 @@ impl Drop for AudioCapture {
             ds_audio_close(self.raw);
             drop(Box::from_raw(self.sink));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs itself again as a program that a driver aborts.
+    #[test]
+    fn an_abort_is_noted_for_the_encoder_that_ran() {
+        const ASK: &str = "DESKSTREAM_TEST_ABORT";
+        if let Some(f) = std::env::var_os(ASK) {
+            let f = CString::new(f.as_bytes()).unwrap();
+            unsafe { ds_enc_watch(f.as_ptr()) };
+            std::process::abort();
+        }
+        let dir = std::env::temp_dir().join(format!("ds-abort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = failed::file(&dir, "vaapi1-Hevc");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux::tests::an_abort_is_noted_for_the_encoder_that_ran"]).env(ASK, &f).output().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&out.status), Some(6));
+        assert!(failed::rests(&f) && std::fs::metadata(&f).unwrap().len() == 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

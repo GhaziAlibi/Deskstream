@@ -53,7 +53,7 @@ It asks for a new PIN and joins the server like [any new computer](server.md#let
 
 The service then stays off, also after a restart. **If you stop it from afar, you cannot get back in.** Somebody at the computer has to start it again, with **Share this screen** or `deskstream share start`. Both also start normal sharing, if this user has joined a server.
 
-- Normal sharing that starts [at login](install.md#share-without-being-asked) does not bring the service back. The icon does, when it starts and **Share when Deskstream starts** is on.
+- Normal sharing that starts [by itself](install.md#share-without-being-asked) after a login brings the service back too.
 - While only the service runs, the window and the icon say "Shared by the service". `deskstream status` tells whether it runs. None of them shows who is watching through it.
 - Turning off **Sharing is allowed** in the window's settings while the screen is shared stops the service too.
 - If this user has joined no server, the window has no button to stop it. Use the icon or the command.

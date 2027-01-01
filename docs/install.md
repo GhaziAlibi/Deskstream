@@ -56,21 +56,16 @@ Each Linux download fits only the FFmpeg version of its system. If yours says th
 
 After `join`, or **Share this screen**, the computer is shared until you stop it, log out or restart. To have it shared again without asking:
 
-**Linux:** turn on **Share when Deskstream starts** under **Settings** in the window, or run:
+Turn on **Share again by itself** in the window under **Sharing**, or run:
 
 ```sh
 deskstream set on_start=true
 ```
 
-With systemd, the computer is then shared after every login, also if you stopped sharing before. Without systemd, it is shared when the icon beside the clock starts.
+The computer is then shared after every login, also if you stopped sharing before, and whenever the icon beside the clock starts. Whoever is watching is not cut off by this change.
 
-**Windows:** choose it in the installer, turn on **Share this screen** in the window under **More**, or run:
-
-```sh
-deskstream share at-login on
-```
-
-`off` stops that. With the `.zip`, `windows-autostart.ps1` makes a scheduled task instead: run it once in PowerShell, from the folder that holds `deskstream.exe`. The setting **Share when Deskstream starts** works on Windows too, but only when the icon starts.
+- **Windows:** the installer offers it too. The icon beside the clock then starts at every login and begins to share. With the `.zip`, `windows-autostart.ps1` can make a scheduled task for it instead: run it once in PowerShell, from the folder that holds `deskstream-ui.exe`.
+- **Linux without systemd:** only the icon starts it, so turn that on too.
 
 The icon itself starts at login if you turn on **Show the icon beside the clock** under **More**.
 
@@ -83,7 +78,7 @@ The server is [updated on its own](server.md#update), and with it the page you w
 
 ## Remove
 
-- **Windows:** first run `deskstream service off` as administrator, if you use the service, because the uninstaller does not remove it. Then uninstall Deskstream in the settings of Windows. It asks whether to delete your settings too.
+- **Windows:** first run `deskstream service off` as administrator, if you use the service, because the uninstaller cannot remove it, and stops when it is there. Then uninstall Deskstream in the settings of Windows. It asks whether to delete your settings too.
 - **Linux:** run `deskstream share stop`, and `deskstream login-screen off` if you use that. Then remove the package or the files. Your settings stay in `~/.config/deskstream`.
 
 `deskstream leave SERVER` takes a computer off a server. On the server, `deskstream-server remove NAME` does.

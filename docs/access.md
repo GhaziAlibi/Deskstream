@@ -18,7 +18,7 @@ A [login](#login) for the page works with each of them. Without one, anybody who
 deskstream pair
 ```
 
-On the device to watch from, open the link. Or open the server's page, click **Add machine** and type the code.
+On the device to watch from, open the link. Or open the server's page, click **Add computer** and type the code.
 
 - A code works once, for 5 minutes, and only while the screen is shared.
 - Whoever has it can use it, so keep it private.
@@ -46,7 +46,7 @@ Then restart it there: `sudo systemctl restart deskstream-server`. With the [Doc
 
 - A browser stays logged in for 30 days, or until you click **Log out**. Changing the user or the password logs out all of them.
 - After 10 wrong tries, an address has to wait 15 minutes.
-- A pairing or guest link works without the login, for its machine only. That browser can return to it for 12 hours after its last visit. A code typed by hand needs the login.
+- A pairing or guest link works without the login, for its computer only. That browser can return to it for 12 hours after its last visit. A code typed by hand needs the login.
 - Computers that share need no login. With one, a new computer can join at any time, [with a code from the page](server.md#let-a-computer-join).
 - Behind Cloudflare Access, people pass that first and then this one. Leave `[login]` out to have only Access.
 

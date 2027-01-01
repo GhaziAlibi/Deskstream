@@ -6,13 +6,19 @@ pub mod mic;
 pub mod test_pattern;
 
 #[cfg(target_os = "linux")]
+mod failed;
+#[cfg(target_os = "linux")]
+mod filler;
+#[cfg(target_os = "linux")]
 mod kms;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod outputs;
+#[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
-pub use linux::{AudioCapture, Injector, Pipe, open, stopped_by_user};
+pub use linux::{AudioCapture, Declined, Injector, Pipe, asks, open, stopped_by_user};
 
 #[cfg(windows)]
 mod windows;
@@ -21,7 +27,7 @@ mod windows_hid;
 #[cfg(windows)]
 mod windows_mf;
 #[cfg(windows)]
-pub use {windows::{AudioCapture, Injector, Pipe, open, stopped_by_user}, windows_hid::try_devices};
+pub use {windows::{AudioCapture, Declined, Injector, Pipe, asks, open, stopped_by_user}, windows_hid::try_devices};
 
 use std::path::PathBuf;
 pub use wire::packet::Codec;
@@ -43,7 +49,8 @@ pub struct Options {
     pub gpu: String,
     /// Import screen buffers on the GPU instead of copying through memory.
     pub zero_copy: bool,
-    /// Holds the token that lets Wayland skip the permission dialog next time.
+    /// Holds the token that lets Wayland skip the permission dialog next time, and notes about
+    /// encoders that failed.
     pub state_dir: PathBuf,
 }
 

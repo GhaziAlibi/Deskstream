@@ -9,13 +9,31 @@ function newWorker() {
   worker?.terminate();
   worker = new Worker('worker.js', { type: 'module' });
   worker.onmessage = hear;
-  worker.onerror = (e) => status('The viewer stopped', e.message, () => location.reload());
+  worker.onerror = (e) => status('The viewer stopped', e.message, { retry: () => location.reload() });
 }
 const send = (t, d = {}, transfer = []) => worker.postMessage({ t, ...d }, transfer);
 const params = new URLSearchParams(location.search);
 /** `deskstream join` sent this browser here for a code. Not in the hash, which the login of a proxy would lose. */
 let joining = params.has('join');
 let base, view = null;
+/** What the server says of itself. */
+async function config() {
+  const c = await (await fetch('config.json', { cache: 'no-store', signal: AbortSignal.timeout(8000) })).json(), tcp = params.has('tcp');
+  return { certHash: c.certHash, forceTcp: c.tcp || tcp, ticket: c.ticket ?? undefined, locked: c.locked, loginOpens: c.loginOpens, allowed: c.allowed, way: c.way && !tcp, direct: tcp ? null : c.direct, at: Date.now() };
+}
+/** Asks again when that is older than `age`: a server that restarts can have another certificate, or another address. */
+async function fresh(age = 60000) {
+  const b = base;
+  if (!b || Date.now() - b.at < age) return;
+  const now = await config().catch(() => null);
+  if (!now || base !== b) return;
+  const moved = now.direct && now.direct.origin !== b.direct?.origin;
+  Object.assign(b, now);
+  if (!moved) return;
+  // The worker may still be writing the end of a recording.
+  for (let i = 0; recording.on && i < 30; i++) await new Promise((ok) => setTimeout(ok, 100));
+  newWorker();
+}
 
 // Limits this browser asks for: { height, mbps }, 0 meaning none. Applies to every machine.
 const quality = {
@@ -43,11 +61,7 @@ let asked = null;
 /** For who came with a link: has the server expect this browser past the proxy, and learns where that is. */
 async function findWay(m, secret) {
   const ok = await new Promise((ok) => { asked = ok; send('way', { ...base, direct: null, ...m, secret }); setTimeout(ok, 5000); });
-  if (!ok || !base || base.direct) return;
-  const cfg = await fetch('config.json', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
-  if (!cfg?.direct || !base) return;
-  base.direct = cfg.direct;
-  newWorker();
+  if (ok && base && !base.direct) await fresh(0);
 }
 /** What a connection that carries a picture or files needs to know. */
 const way = () => ({ ...base, direct: direct.on ? base.direct : null });
@@ -70,13 +84,19 @@ const unlocked = new Map();
 
 // ---------------------------------------------------------------- pages
 
-function show(page) { for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; $('top').hidden = page === 'viewer'; $('nav').hidden = page !== 'home'; if (page !== 'home') $('logout').hidden = true; }
-/** `busy` shows that something is still going on. */
-function status(title, detail = '', retry = null, busy = false) {
-  $('status-title').textContent = title;
-  $('status-detail').textContent = detail;
+function show(page) {
+  // Everything else is for a window.
+  if (document.fullscreenElement && (page === 'home' || page === 'login')) document.exitFullscreen().catch(() => {});
+  for (const id of ['home', 'status', 'login', 'unlock', 'viewer']) $(id).hidden = id !== page; $('top').hidden = page === 'viewer'; $('nav').hidden = page !== 'home';
+  if (page !== 'home') $('logout').hidden = true;
+}
+/** `busy` shows that something is still going on. `button` is what the one that calls `retry` says. */
+function status(title, detail = '', { retry = null, button = 'Try again', busy = false, back = busy || !!retry } = {}) {
+  // A screen reader says it again with every change.
+  for (const [id, text] of [['status-title', title], ['status-detail', detail]]) if ($(id).textContent !== text) $(id).textContent = text;
   $('retry').hidden = !retry;
-  $('back').hidden = !retry;
+  $('retry').textContent = button;
+  $('back').hidden = !back || !base;
   $('retry').onclick = retry;
   $('busy').hidden = !busy;
   $('join-code').hidden = $('join-copy').hidden = true;
@@ -101,51 +121,72 @@ const copies = (id, text) => {
     catch { $(id).textContent = 'Not allowed'; }
   };
 };
-/** The next try to get back to a machine. */
-let again = 0;
+/** The next try to get back to a computer: what it does, and when it comes by itself. */
+let next = null, again = 0;
+function nextTry(go, ms) {
+  clearTimeout(again);
+  next = go;
+  if (go) again = setTimeout(go, ms);
+}
+addEventListener('online', () => next?.());
 const home = () => {
   joining = false;
   params.delete('join');
   history.replaceState(null, '', location.pathname + (params.size ? `?${params}` : ''));
-  start();
+  return start();
 };
 $('back').onclick = home;
+/** What a browser needs that a computer does not know. */
+const HOW = 'On that computer, run "deskstream pair" or click "Pair a browser" in its window. Then type the code here.';
+const enterCode = async () => {
+  await home();
+  if ($('home').hidden) return;
+  adding = true;
+  counted();
+  $('code').focus();
+};
 
+let starts = 0;
 async function start() {
-  clearTimeout(again);
+  const turn = ++starts;
+  nextTry(null);
+  if (view) drop();
   wanted = null;
+  finding = false;
   const [kind, value] = location.hash.slice(1).split('=');
   if (!base) {
     if (!self.isSecureContext || !crypto.subtle) return status('Open this page over HTTPS.');
-    status('Loading', '', null, true);
-    try {
-      const cfg = await (await fetch('config.json')).json();
-      base = { origin: location.origin, certHash: cfg.certHash, identity: await store.identity(), forceTcp: cfg.tcp || params.has('tcp'), ticket: cfg.ticket ?? undefined, locked: cfg.locked, loginOpens: cfg.loginOpens, allowed: cfg.allowed, way: cfg.way && !params.has('tcp'), direct: params.has('tcp') ? null : cfg.direct };
-      newWorker();
-    } catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, () => location.reload()); }
+    status('Loading', '', { busy: true });
+    const said = await config().catch(() => null);
+    if (turn !== starts) return;
+    if (!said) return status('The server does not answer', 'Check the connection of this device, and that the server runs.', { retry: start });
+    try { base = { origin: location.origin, identity: await store.identity(), ...said }; }
+    catch (e) { return status('This browser cannot be used', `It needs Ed25519 keys and storage. (${e.message})`, { retry: () => location.reload() }); }
+    newWorker();
   }
   if (kind === 'pair') {
     // Take the secret out of the address bar and history at once.
     history.replaceState(null, '', location.pathname + location.search);
     const [name, hostKey, secret] = value.split('.');
-    if (!secret) return status('This pairing link is incomplete.', 'Copy the whole link and try again.', home);
+    if (!secret) return status('This pairing link is incomplete', 'Copy the whole link and try again.', { back: true });
     return open({ name, hostKey }, secret);
   }
   if (kind === 'view') {
     const name = decodeURIComponent(value);
     const m = visit.get(name) ?? await store.machine(name) ?? offered.get(name);
+    if (turn !== starts) return;
     // Also without a login: the relay lets those return who came with a link.
     if (m) return open(m);
     if (!base.locked && base.loginOpens) {
       wanted = name;
-      status(`Looking for ${name}`, '', null, true);
+      status(`Looking for ${name}`, '', { busy: true });
       return send('list', base);
     }
-    if (!base.locked) return status('This browser is not paired with that machine.', 'Run "deskstream pair" on it and type the code here.', home);
+    if (!base.locked) return status(`This browser is not paired with ${name}`, HOW, { retry: enterCode, button: 'Enter a code' });
   }
   if (base.locked) return askLogin();
   if (joining) {
-    status('Getting a code', '', null, true);
+    status('Getting a code', '', { busy: true });
     return send('code', base);
   }
   await showHome();
@@ -199,6 +240,14 @@ async function showHome() {
   section();
   if (all.length || base.loginOpens) send('list', base);
 }
+/** Keeps the first page true while somebody looks at it. */
+async function look() {
+  const seen = () => base && !document.hidden && !$('home').hidden && (base.loginOpens || $('machines').children.length);
+  if (!seen()) return;
+  await fresh();
+  if (seen()) send('list', base);
+}
+setInterval(look, 15000);
 $('direct-on').onchange = () => { direct.on = $('direct-on').checked; };
 copies('fp-copy', () => $('fp').textContent);
 copies('join-command-copy', () => $('join-command').textContent);
@@ -331,7 +380,7 @@ let adding = false;
 function counted() {
   const none = !$('machines').children.length;
   $('add-panel').hidden = !none && !adding;
-  $('add-title').textContent = none ? 'No machines yet' : 'Add a machine';
+  $('add-title').textContent = none ? 'No computers yet' : 'Add a computer';
   $('add').hidden = none;
   $('add').setAttribute('aria-expanded', adding);
   $('join').hidden = !base.loginOpens;
@@ -353,6 +402,8 @@ $('again').onclick = $('again-too').onclick = () => {
   send('list', base);
 };
 
+/** Whether the page waits for the computer that a code belongs to. */
+let finding = false;
 $('pair').onsubmit = (e) => {
   e.preventDefault();
   const code = cleanCode($('code').value);
@@ -361,19 +412,23 @@ $('pair').onsubmit = (e) => {
   $('code').setAttribute('aria-invalid', !ok);
   if (!ok) return $('code').focus();
   $('code').value = '';
-  status('Checking the code', '', null, true);
+  status('Checking the code', '', { busy: true });
+  finding = true;
   send('find', { ...base, code });
 };
 function onFound({ machine, secret, error }) {
-  if (error) { status('This code did not work', error, home); $('back').hidden = true; } else open(machine, secret);
+  if (!finding) return;
+  finding = false;
+  if (error) status('This code did not work', error, { retry: enterCode, back: false }); else open(machine, secret);
 }
 
 function onCode({ code, error }) {
-  if (error) return status('There is no code', error, start);
-  status('Add your computer', 'Type this code where "deskstream join" asks for it. It works once, for 10 minutes.');
+  if (!joining) return;
+  if (error) return status('There is no code', error, { retry: start });
+  status('Add your computer', 'Type this code where "deskstream join" asks for it. It works once, for 10 minutes.', { back: true });
   $('join-code').textContent = code;
   $('join-copy').textContent = 'Copy';
-  $('join-code').hidden = $('join-copy').hidden = $('back').hidden = false;
+  $('join-code').hidden = $('join-copy').hidden = false;
 }
 $('join-copy').onclick = async () => {
   try { await navigator.clipboard.writeText($('join-code').textContent); $('join-copy').textContent = 'Copied'; }
@@ -406,7 +461,7 @@ async function onTested({ link, error }) {
   const most = Math.max(able.h264, able.hevc);
   $('test-result').replaceChildren(...[
     `Best for this connection: ${pick.height}p with up to ${pick.mbps} Mbps.`,
-    `Download: ${link.mbps} Mbps${link.atLimit ? (link.mbps === link.cap ? ', the limit set on the relay' : ' or more') : ''}, ${link.loss.toFixed(1)}% loss, over ${link.via}.`,
+    `Download: ${link.mbps} Mbps${link.atLimit ? (link.mbps === link.cap ? ', the limit set on the server' : ' or more') : ''}, ${link.loss.toFixed(1)}% loss, over ${link.via}.`,
     most ? `This browser reports smooth decoding up to ${most}p at 120 fps.` : 'This browser does not report smooth decoding at 120 fps, so frames may be skipped.',
     `This screen refreshes at about ${hz} Hz${hz < 110 ? `, so it shows ${hz} frames a second at most` : ''}.`,
   ].map((t, i) => el('span', i ? '' : 'best', t)));
@@ -424,7 +479,7 @@ function onList({ hosts, error }) {
     const name = wanted, m = offered.get(name);
     wanted = null;
     if (m && !error) return open(m);
-    return status(error ? 'The relay cannot be reached.' : `${name} is not here`, error ?? 'No machine with this name lets this browser in. Run "deskstream share start" on it.', start);
+    return status(error ? 'The server cannot be reached' : `${name} is not here`, error ?? 'No computer with this name lets this browser in. Start sharing on it, in its window or with "deskstream share start".', { retry: start });
   }
   if (base?.loginOpens && !$('home').hidden) {
     const have = new Set([...$('machines').children].map((li) => li.name));
@@ -433,22 +488,22 @@ function onList({ hosts, error }) {
   }
   for (const li of $('machines').children) {
     const h = hosts?.find((x) => x.name === li.name), other = h && h.key !== li.hostKey;
-    li.state.textContent = error ? 'Relay unreachable' : other ? 'Is another machine now; forget it to see the new one' : h?.online ? 'Online' : 'Offline';
+    li.state.textContent = error ? 'Server unreachable' : other ? 'Is another computer now; forget it to see the new one' : h?.online ? 'Online' : 'Offline';
     li.state.dataset.on = h?.online && !other ? 1 : '';
     li.hint.textContent = h?.online && !other ? 'Connect' : 'Try anyway';
     // It would only come back.
     li.forget.hidden = offered.has(li.name) && !other;
   }
   const all = $('machines').children.length, on = $('machines').querySelectorAll('[data-on="1"]').length;
-  $('online').textContent = error ? 'The relay cannot be reached. Check again in a moment.' : all ? `${on} of ${all} online` : '';
+  $('online').textContent = error ? 'The server cannot be reached. Trying again by itself.' : all ? `${on} of ${all} online` : '';
 }
 
 addEventListener('hashchange', () => {
   const at = location.hash.slice(1);
   if (at && !(at in SECTIONS)) return start();
   if (!$('home').hidden) return section();
-  // Back from a machine, with the button of the browser.
-  if (view) { view.leaving = true; send('close'); } else if (base && !base.locked) start();
+  // Back from a computer, with the button of the browser.
+  if (view || (base && !base.locked)) start();
 });
 
 // ---------------------------------------------------------------- viewing
@@ -467,13 +522,18 @@ const mute = {
 $('mute').onclick = () => { mute.on = !mute.on; };
 /** Names a button of the bar, also where there is room only for its icon. */
 function label(id, text, name) {
-  $(id).lastElementChild.textContent = $(id).title = text;
+  $(id).lastElementChild.textContent = text;
+  $(id).title = text + ($(id).dataset.keys ? ` (${$(id).dataset.keys})` : '');
   if (name) $(id).querySelector('use').setAttribute('href', `#i-${name}`);
 }
 
-function open(m, secret) {
-  clearTimeout(again);
-  status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`, '', null, true);
+let visits = 0;
+/** `more` is what goes on from the connection before this one. */
+async function open(m, secret, more) {
+  if (view) drop();
+  nextTry(null);
+  if (more) status(`Reconnecting to ${m.name}`, more.why, { busy: true });
+  else status(secret ? `Pairing with ${m.name}` : `Connecting to ${m.name}`, '', { busy: true });
   // A canvas can be handed to a worker only once, so every visit gets a new one.
   const canvas = document.createElement('canvas');
   canvas.id = 'screen';
@@ -483,17 +543,19 @@ function open(m, secret) {
   side.offer([]);
   $('record').hidden = true;
   $('mic').hidden = $('mute').hidden = true;
-  $('attention').hidden = true;
+  $('attention').hidden = $('still').hidden = $('notice').hidden = true;
   lastStats = null;
+  over = false;
   if (files.of !== m.name) files.reset();
-  view = { m, secret, canvas, w: 16, h: 9, held: new Set(), chain: Promise.resolve(), input: false };
+  view = { id: ++visits, m, secret, canvas, w: 16, h: 9, held: new Set(), chain: Promise.resolve(), input: false, ...more };
   const off = canvas.transferControlToOffscreen();
   const { port1, port2 } = new MessageChannel();
   view.port = port2;
   bind(canvas);
-  const v = view, go = () => send('open', { ...way(), ...m, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
-  if (!base.way || !direct.on) return go();
-  findWay(m, secret).then(() => { if (view === v) v.leaving ? ended() : go(); });
+  const v = view;
+  await fresh(more ? 0 : 60000);
+  if (view === v && base.way && direct.on) await findWay(m, secret);
+  if (view === v) send('open', { ...way(), ...m, visit: v.id, secret, unlock: unlocked.get(m.name), quality: quality.get(), canvas: off, sound: port1 }, [off, port1]);
 }
 
 async function startSound() {
@@ -543,7 +605,7 @@ $('unlock-form').onsubmit = (e) => {
   send('pin', { pin: $('pin').value });
   $('pin').value = '';
 };
-$('unlock-back').onclick = () => { view.leaving = true; send('close'); };
+$('unlock-back').onclick = home;
 
 async function hear({ data: d }) {
   // The login has run out, or a link did not replace it.
@@ -555,7 +617,8 @@ async function hear({ data: d }) {
   if (d.t === 'testing') { $('test-result').textContent = `Trying ${d.mbps} Mbps`; return; }
   if (d.t === 'tested') return onTested(d);
   if (d.t === 'recording') return recording.hear(d);
-  if (!view) return;
+  // From one that this page has left.
+  if (!view || d.visit !== view.id) return;
   if (d.t === 'pin') {
     if (!await paired(false)) return;
     askPin(d);
@@ -571,34 +634,43 @@ async function hear({ data: d }) {
     $('lock').hidden = !d.input;
     // Limits set by a guest would do nothing.
     $('height').hidden = $('mbps').hidden = !!d.guest;
-    if (!d.files) files.reset();
+    if (d.files) files.aim(); else files.reset();
     $('record').hidden = !d.record;
     $('mic').hidden = !d.mic;
     $('mute').hidden = !d.audio;
     mute.show();
     $('attention').hidden = !d.attention;
     side.offer([...(d.share ? ['share', 'members'] : []), ...(d.files ? ['files'] : []), ...(d.record ? ['rec'] : []), ...(d.guest ? [] : ['stats'])]);
-    if (view.muted) notice('The connection was lost, so your microphone is off.');
     if (view.rerecord && d.record) recording.start();
     document.title = d.name || view.m.name;
     show('viewer');
     fit();
     wake();
-    if (view.unshared) notice('The connection was lost, so sharing with guests has stopped.');
+    unseen();
+    const lost = [view.muted && 'your microphone is off', view.unshared && 'sharing with guests has stopped'].filter(Boolean);
+    if (lost.length) notice(`The connection was lost, so ${lost.join(' and ')}.`, true);
     if (d.audio) startSound().catch((e) => console.warn(e));
   } else if (d.t === 'size') { view.w = d.w; view.h = d.h; fit(); }
   else if (d.t === 'stats') onStats(d.s);
   else if (d.t === 'clip') {
     view.clip = d.text;
     navigator.clipboard?.writeText(d.text).catch(() => {});
-  } else if (d.t === 'notice') notice(d.text);
+  } else if (d.t === 'notice') notice(d.text, d.bad);
   else if (d.t === 'displays') displays(d);
   else if (d.t === 'sharing') sharing.show(d);
   else if (d.t === 'control') controlled(d.on);
   else if (d.t === 'mic') mic.hear(d);
   else if (d.t === 'invite') sharing.invite(d);
-  else if (d.t === 'bye') { Object.assign(view, { bye: d.text, busy: d.busy }); send('close'); }
-  else if (d.t === 'end') ended(d.error, d.login);
+  else if (d.t === 'bye') { send('close'); ended({ bye: d.text, busy: d.busy }); }
+  else if (d.t === 'end') ended(d);
+}
+
+/** Goes without the picture while nobody can see it, and comes back to it at once. */
+let unseenTimer;
+function unseen() {
+  clearTimeout(unseenTimer);
+  const off = document.hidden && !recording.on;
+  unseenTimer = setTimeout(() => { if (view?.info) send('pause', { on: off }); }, off ? 3000 : 0);
 }
 
 /** A guest was given mouse and keyboard, or no longer has them. */
@@ -615,46 +687,66 @@ function controlled(on) {
 }
 
 let noticeTimer;
-function notice(text) {
-  $('notice').textContent = text;
+/** `bad`: something did not work. Stays for as long as it takes to read. */
+function notice(text, bad = false) {
+  $('notice').firstElementChild.textContent = text;
+  $('notice').dataset.bad = bad ? 1 : '';
   $('notice').hidden = false;
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => $('notice').hidden = true, 6000);
+  noticeTimer = setTimeout(() => $('notice').hidden = true, 3000 + 50 * text.length);
 }
+$('notice').lastElementChild.onclick = () => { $('notice').hidden = true; };
 
-function ended(error, login) {
-  const { m, secret, info, tries = 0, leaving, bye, busy } = view;
-  const kept = info ? { unshared: sharing.state?.on && sharing.state.yours, rerecord: recording.on, muted: mic.on } : { unshared: view.unshared, rerecord: view.rerecord, muted: view.muted };
+/** Puts away what belongs to this visit. */
+function finish() {
   mic.off();
   sharing.reset();
   view.audio?.close();
   $('sound-hint').hidden = true;
   if (document.pointerLockElement) document.exitPointerLock();
   view = null;
-  if (leaving) { files.reset(); return home(); }
+}
+
+/** Leaves the computer that is open. */
+function drop() {
+  send('close');
+  finish();
+  files.reset();
+}
+
+function ended({ error = 'The connection was lost.', login, offline, unpaired, bye, busy }) {
+  const { m, secret, info, tries = 0 } = view, guest = !!visit.get(m.name);
+  const kept = info ? { unshared: sharing.state?.on && sharing.state.yours, rerecord: recording.on, muted: mic.on } : { unshared: view.unshared, rerecord: view.rerecord, muted: view.muted };
+  finish();
   // What it says is meant for those who came with a link.
   if (login) { files.reset(); return askLogin(secret || visit.get(m.name) ? error : ''); }
   // In use through another server. A code that was not used up works later.
   if (busy) {
     files.reset();
-    return status(`${m.name} is busy`, bye, () => open(m, secret));
+    return status(`${m.name} is busy`, bye, { retry: () => open(m, secret) });
   }
   if (bye) {
     files.reset();
     visit.set(null);
     history.replaceState(null, '', location.pathname + location.search);
     document.title = 'Deskstream';
-    return status('You can no longer watch', bye);
+    return status('You can no longer watch', bye, { back: true });
   }
-  // Came up once, then dropped: the machine or the network is probably on its way back. When a
-  // server or proxy between them restarts, the machine needs some seconds as well.
-  if (info || (tries && tries < 6)) {
-    status(`Reconnecting to ${m.name}`, error, () => open(m), true);
-    again = setTimeout(() => { open(m); Object.assign(view, kept, { tries: info ? 1 : tries + 1 }); }, 1500 + 500 * tries);
-    return;
+  // Came up once, then dropped: the computer or the network is probably on its way back. When a
+  // server or proxy between them restarts, the computer needs some seconds as well. Goes on for as
+  // long as it takes, unless it is not let in any more.
+  if (info || (tries && !(unpaired && tries >= 6))) {
+    const go = () => open(m, null, { ...kept, why: error, tries: info ? 1 : tries + 1 });
+    status(`Reconnecting to ${m.name}`, error, { retry: go, busy: true });
+    return nextTry(go, info ? 1500 : tries < 6 ? 1500 + 500 * tries : document.hidden ? 60000 : 10000);
   }
   files.reset();
-  status(`Cannot show ${m.name}`, error, () => open(m));
+  if (unpaired && secret) return status('This link no longer works', 'Each works once, for 5 minutes, and only while the computer is shared. Ask for a new one.', { back: true });
+  if (unpaired && guest) return status(`Cannot show ${m.name}`, 'This browser is not paired with it any more. Ask for a new link.', { back: true });
+  if (unpaired) return status(`Cannot show ${m.name}`, `This browser is not paired with it. ${HOW}`, { retry: enterCode, button: 'Enter a code' });
+  const retry = () => open(m, secret);
+  if (offline) return status(`${m.name} is offline`, guest ? 'Its screen is not shared now.' : 'Start sharing on it, in its window or with "deskstream share start".', { retry });
+  status(`Cannot show ${m.name}`, error, { retry });
 }
 
 for (const t of ['pointerdown', 'keydown']) addEventListener(t, () => { if (view?.audio?.state === 'suspended') view.audio.resume(); }, true);
@@ -682,6 +774,8 @@ function onStats(s) {
   const a = view?.audio, heard = view?.heard;
   if (heard) s.sound = { ...heard, output: ((a.baseLatency ?? 0) + (a.outputLatency ?? 0)) * 1000 };
   lastStats = window.__stats = s;
+  $('still').hidden = s.still < 2;
+  if (s.still >= 2) $('still').textContent = `No picture for ${Math.floor(s.still)} s, waiting for ${view.m.name}`;
   if (side.visible('stats')) figures(s);
   if ($('stats').hidden) return;
   const n = (x, d = 0) => x.toFixed(d);
@@ -704,20 +798,42 @@ function fit() {
 new ResizeObserver(fit).observe($('stage'));
 
 // Controls show while the pointer is near the top, and for a moment after connecting.
-let hideAt = 0;
+let hideAt = 0, over = false;
 function wake(ms = 3000) {
   hideAt = performance.now() + ms;
   $('bar').dataset.on = 1;
-  setTimeout(() => { if (performance.now() >= hideAt - 20 && !$('bar').matches(':focus-within, :hover')) $('bar').dataset.on = ''; }, ms);
+  setTimeout(() => { if (performance.now() >= hideAt - 20 && !over && !$('bar').matches(':focus-within')) $('bar').dataset.on = ''; }, ms);
 }
+$('bar').addEventListener('pointerenter', () => { over = true; });
+$('bar').addEventListener('pointerleave', (e) => { over = false; wake(e.pointerType === 'mouse' ? 800 : 3000); });
+$('bar').addEventListener('focusout', () => wake(Math.max(800, hideAt - performance.now())));
+new ResizeObserver(() => $('stage').style.setProperty('--bar', `${$('bar').offsetHeight}px`)).observe($('bar'));
+let edge = 0;
+const offEdge = () => { clearTimeout(edge); edge = 0; };
 // On the whole window, as the picture may leave a border at the top.
-$('stage').addEventListener('pointermove', (e) => { if (e.clientY < 48 && !document.pointerLockElement) wake(1500); });
+$('stage').addEventListener('pointermove', (e) => {
+  if (document.pointerLockElement || e.pointerType === 'touch') return;
+  if (!document.fullscreenElement) { if (e.clientY < 48) wake(1500); return; }
+  // There, what is at the top of the other screen has to stay in reach: only the handle brings the
+  // controls, or a rest at the very edge.
+  if (e.clientY > 2 || e.buttons) offEdge(); else edge ||= setTimeout(() => { edge = 0; wake(1500); }, 300);
+});
+$('stage').addEventListener('pointerleave', offEdge);
+$('handle').onpointerenter = (e) => { if (e.pointerType === 'mouse') wake(1500); };
+$('handle').onclick = () => { wake(); $('handle').blur(); };
 $('full').onclick = async () => {
   if (document.fullscreenElement) return document.exitFullscreen();
-  await $('viewer').requestFullscreen({ navigationUI: 'hide' });
+  // All of the page, so that what it says while it reconnects can be read and clicked too.
+  await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
   // Lets Alt+Tab, Escape and the like reach the other machine, where the browser allows it.
   navigator.keyboard?.lock?.().catch(() => {});
 };
+document.addEventListener('fullscreenchange', () => label('full', document.fullscreenElement ? 'Leave full screen' : 'Full screen'));
+document.addEventListener('pointerlockchange', () => {
+  // What was held may be let go where the page does not hear of it.
+  releaseAll();
+  if (document.pointerLockElement) notice(document.fullscreenElement && navigator.keyboard?.lock ? 'Hold Escape to get the mouse back, or press Ctrl+Alt+G.' : 'Escape or Ctrl+Alt+G gives the mouse back.');
+});
 $('lock').onclick = () => view.canvas.requestPointerLock({ unadjustedMovement: true })?.catch?.(() => view.canvas.requestPointerLock());
 $('info').onclick = () => { $('stats').hidden = !$('stats').hidden; $('info').setAttribute('aria-pressed', !$('stats').hidden); if (lastStats) onStats(lastStats); };
 for (const id of ['height', 'mbps']) $(id).onchange = () => {
@@ -733,7 +849,7 @@ function displays({ list, current }) {
 }
 $('display').onchange = () => { send('display', { id: +$('display').value }); $('display').blur(); };
 quality.show();
-$('leave').onclick = () => { view.leaving = true; send('close'); };
+$('leave').onclick = home;
 for (const b of $('bar').querySelectorAll('button')) b.addEventListener('click', () => b.blur());
 
 // ---------------------------------------------------------------- sidebar
@@ -957,13 +1073,16 @@ const files = {
     $('no-files').hidden = false;
     this.count();
   },
+  /** Where it connects, which can change while the page is open. */
+  aim() { this.worker?.postMessage({ t: 'files', op: 'open', machine: { ...way(), name: view.m.name, hostKey: view.m.hostKey, unlock: unlocked.get(view.m.name) } }); },
   tell(op, d = {}) {
     if (!this.worker) {
       // Apart from the picture's worker, so that neither waits for the other.
       const w = this.worker = new Worker('worker.js', { type: 'module' });
       w.onmessage = ({ data }) => { if (this.worker === w) this.hear(data); };
+      w.onerror = () => { if (this.worker === w) this.hear({ op: 'problem', text: 'Files cannot be shown. Reload the page.' }); };
       this.of = view.m.name;
-      w.postMessage({ t: 'files', op: 'open', machine: { ...way(), name: view.m.name, hostKey: view.m.hostKey, unlock: unlocked.get(view.m.name) } });
+      this.aim();
     }
     this.worker.postMessage({ t: 'files', op, ...d });
   },
@@ -1045,17 +1164,23 @@ addEventListener('drop', (e) => {
   if ($('viewer').hidden || !view?.info?.files) return;
   const items = [...e.dataTransfer.items].filter((i) => i.kind === 'file');
   const plain = items.filter((i) => !i.webkitGetAsEntry?.()?.isDirectory);
-  if (plain.length < items.length) notice('Folders cannot be uploaded. Pack them into an archive first.');
+  if (plain.length < items.length) notice('Folders cannot be uploaded. Pack them into an archive first.', true);
   files.upload(plain.map((i) => i.getAsFile()).filter(Boolean));
 });
-addEventListener('beforeunload', (e) => { if (files.busy() || recording.on) e.preventDefault(); });
+addEventListener('beforeunload', (e) => {
+  // Ctrl+W closes this page, though it was meant for the other computer. Browsers keep it for themselves.
+  const typed = ctrl.waiting || ['ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'].some((k) => view?.held.has(KEYS[k]));
+  if (typed) releaseAll();
+  if (files.busy() || recording.on || typed) e.preventDefault();
+});
 
 // ---------------------------------------------------------------- microphone
 
 const mic = {
   on: false,
+  turn: 0,
   async start() {
-    const v = view;
+    const v = view, turn = ++this.turn, over = () => this.turn !== turn || view !== v;
     this.on = true;
     this.show();
     let stream, ctx;
@@ -1063,8 +1188,8 @@ const mic = {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
       await ctx.audioWorklet.addModule('mic.js');
-      // Turned off again, or left, while the browser was asking.
-      if (!this.on || view !== v) { stream.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
+      // Turned off, or even on again, while the browser was asking. Or left.
+      if (over()) { stream.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
       const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 }), { port1, port2 } = new MessageChannel();
       node.port.postMessage({ port: port1 }, [port1]);
       ctx.createMediaStreamSource(stream).connect(node);
@@ -1075,14 +1200,15 @@ const mic = {
       await ctx.resume();
     } catch (e) {
       stream?.getTracks().forEach((t) => t.stop());
-      if (!this.used) ctx?.close();
-      if (view !== v || !this.on) return;
+      if (this.used?.ctx !== ctx) ctx?.close();
+      if (over()) return;
       this.stop({ NotAllowedError: 'This browser does not allow the microphone. Change it in the settings of this page.', NotFoundError: 'There is no microphone.' }[e.name] ?? `The microphone cannot be used. ${e.message}`);
     }
   },
   /** Stops listening here. */
   off() {
     this.on = false;
+    this.turn++;
     this.used?.stream.getTracks().forEach((t) => t.stop());
     this.used?.ctx.close();
     this.used = null;
@@ -1091,7 +1217,7 @@ const mic = {
   stop(why) {
     if (this.used) send('mic', { on: false });
     this.off();
-    if (why) notice(why);
+    if (why) notice(why, true);
   },
   hear(d) {
     if (d.failed) this.stop(d.failed);
@@ -1150,6 +1276,7 @@ const recording = {
     clearInterval(this.timer);
     this.timer = setInterval(() => this.tick(), 500);
     this.tick();
+    unseen();
   },
   tick() {
     const s = this.since === null ? null : Math.floor((performance.now() - this.since) / 1000);
@@ -1169,9 +1296,10 @@ const recording = {
     clearInterval(this.timer);
     $('rec-badge').hidden = true;
     this.show();
+    unseen();
     const made = this.now;
     this.now = new Set();
-    if (error) notice(`Recording has stopped. ${error}`);
+    if (error) notice(`Recording has stopped. ${error}`, true);
     else if (!made.size) notice('Nothing was recorded.');
     if (made.size) {
       // Browsers allow one download without asking. The list has the rest.
@@ -1291,7 +1419,7 @@ const u16 = (x) => (x > 32767 ? x - 65536 : x);
 
 function bind(c) {
   const locked = () => document.pointerLockElement === c;
-  const relative = (e) => { if (locked()) emit(bytes(2, Math.round(e.movementX), Math.round(e.movementY)), true); };
+  const relative = (e) => { const x = Math.round(e.movementX), y = Math.round(e.movementY); if (locked() && (x || y)) emit(bytes(2, x, y), true); };
   if ('onpointerrawupdate' in c) c.addEventListener('pointerrawupdate', relative);
   c.addEventListener('pointermove', (e) => {
     // Only the first button down and the last one up have events of their own. Those between come as moves.
@@ -1337,9 +1465,27 @@ const pasting = () => new Promise((ok) => {
   pasted = done;
 });
 
+/** With Ctrl+Alt, as in `deskstream-view`. */
+const SHORTCUTS = {
+  KeyF: () => $('full').click(),
+  KeyG: () => { if (document.pointerLockElement) document.exitPointerLock(); else if (!$('lock').hidden) $('lock').click(); },
+  KeyD: () => { const s = $('display'); if (!s.hidden) { s.value = (+s.value + 1) % s.options.length; s.onchange(); } },
+  KeyS: () => $('info').click(),
+  KeyQ: () => home(),
+};
+
 function key(e, down) {
-  if (!view?.input || $('viewer').hidden || e.target.closest?.('select, #side')) return;
-  if (!KEYS[e.code]) return;
+  if (!view || $('viewer').hidden) return;
+  const code = KEYS[e.code], away = e.target.closest?.('select, #side, #bar');
+  // AltGr looks the same on Windows, and types letters.
+  if (down && !away && e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && !e.getModifierState('AltGraph') && SHORTCUTS[e.code]) {
+    e.preventDefault();
+    if (!e.repeat) { releaseAll(); SHORTCUTS[e.code](); }
+    return;
+  }
+  if (!view.input || !code) return;
+  // What was pressed on the picture is let go there too, wherever the focus is by then.
+  if (away && (down || !view.held.has(code))) return;
   const paste = down && !e.repeat && e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph') && view.info?.clipboard;
   // The browser has to act on the keys that paste, or it sends no paste event.
   if (!paste) e.preventDefault();
@@ -1366,7 +1512,13 @@ function pass(e, down, paste = false) {
   v.chain = v.chain.then(async () => {
     if (paste) {
       const t = await text;
-      if (t && t !== v.clip && t.length < 200000) {
+      if (t?.length >= 200000) {
+        // Without the key: it would paste what was copied before.
+        if (view === v) notice(`This text is too long to paste. It has ${t.length.toLocaleString()} characters, and 200,000 is the limit.`, true);
+        v.busy--;
+        return;
+      }
+      if (t && t !== v.clip) {
         v.clip = t;
         send('clip', { text: t });
         await new Promise((r) => setTimeout(r, 120));
@@ -1379,6 +1531,11 @@ function pass(e, down, paste = false) {
 addEventListener('keydown', (e) => key(e, true));
 addEventListener('keyup', (e) => key(e, false));
 addEventListener('blur', releaseAll);
-document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+document.addEventListener('visibilitychange', () => {
+  unseen();
+  if (document.hidden) return releaseAll();
+  next?.();
+  look();
+});
 
 start();

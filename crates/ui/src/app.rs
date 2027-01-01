@@ -102,6 +102,8 @@ pub struct App {
     /// How long to measure each format, in seconds.
     pub seconds: u32,
     pub ask: Option<(join::Ask, mpsc::Sender<String>)>,
+    /// Somebody gave up that question. What the command then says is no news.
+    gave_up: bool,
     pub running: Option<Running>,
     pub dialog: Option<Dialog>,
     pub browsers: List<Paired>,
@@ -112,8 +114,12 @@ pub struct App {
     pub ctx: Context,
     jobs: mpsc::Sender<Job>,
     news: mpsc::Receiver<News>,
+    #[cfg(test)]
+    tell: mpsc::Sender<News>,
     watch: Watch,
     show: Arc<Mutex<Option<String>>>,
+    /// What had the keyboard in the last picture.
+    typing: Option<egui::Id>,
 }
 
 /// How often to see whether another copy wants this window shown, or gone.
@@ -122,6 +128,8 @@ const EVERY: Duration = Duration::from_millis(700);
 impl App {
     pub fn new(path: PathBuf, notice: Option<String>, ctx: &Context) -> Self {
         let (tx, news) = mpsc::channel();
+        #[cfg(test)]
+        let tell = tx.clone();
         let c = ctx.clone();
         let jobs = jobs::spawn(path.clone(), move |n| {
             let _ = tx.send(n);
@@ -162,6 +170,7 @@ impl App {
             pair_at: None,
             seconds: 10,
             ask: None,
+            gave_up: false,
             running: None,
             dialog: None,
             browsers: List::default(),
@@ -171,13 +180,22 @@ impl App {
             ctx: ctx.clone(),
             jobs,
             news,
+            #[cfg(test)]
+            tell,
             watch,
             show,
+            typing: None,
         };
         if let Some(n) = notice {
             app.fail(n);
         }
         app
+    }
+
+    /// As a job does.
+    #[cfg(test)]
+    pub fn tell(&self, n: News) {
+        self.tell.send(n).unwrap();
     }
 
     pub fn fail(&mut self, text: impl Into<String>) {
@@ -244,9 +262,12 @@ impl App {
                         self.open(&ask.page.clone());
                     }
                     self.ask = Some((ask, tx));
+                    // Or what is typed goes on into the field behind the question.
+                    self.ctx.memory_mut(|m| m.focused().map(|f| m.surrender_focus(f)));
                 }
                 News::Done(r) => {
                     self.ask = None;
+                    let gave_up = std::mem::take(&mut self.gave_up);
                     self.watch.look();
                     let i = self.work.iter().position(|w| w.done.is_none());
                     match r {
@@ -261,7 +282,9 @@ impl App {
                         }
                         Err(e) => {
                             i.map(|i| self.work.remove(i));
-                            self.fail(format!("{e:#}"));
+                            if !gave_up {
+                                self.fail(format!("{e:#}"));
+                            }
                         }
                     }
                 }
@@ -382,6 +405,7 @@ impl App {
                             ui.set_width(width);
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                             self.page(ui);
+                            self.follow_keyboard(ui);
                         });
                     });
                 });
@@ -406,6 +430,18 @@ impl App {
         }
     }
 
+    /// The Tab key may go to what is above or below the part that can be seen.
+    fn follow_keyboard(&mut self, ui: &Ui) {
+        let now = ui.memory(|m| m.focused());
+        if now != self.typing
+            && let Some(r) = now.and_then(|id| ui.ctx().read_response(id)).filter(|r| r.layer_id == ui.layer_id())
+            && !r.interact_rect.contains_rect(r.rect)
+        {
+            ui.scroll_to_rect(r.rect.expand2(vec2(0.0, 12.0)), None);
+        }
+        self.typing = now;
+    }
+
     fn keys(&mut self, ui: &Ui) {
         for (page, _, _, key) in PAGES {
             if self.dialog.is_none() && self.offered.is_none() && self.ask.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)) {
@@ -427,6 +463,8 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
         glyph::screen(ui.painter(), egui::Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(34.0, 29.0)), self.lit(ui), !self.state.watching.is_empty());
         let words = self.state.words();
+        // All of it does not fit here.
+        let words = words.strip_suffix(", nobody is watching").unwrap_or(&words);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.with_min_x(rect.left() + 50.0).shrink2(vec2(0.0, 5.0))), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(Label::new(strong(self.state.name().unwrap_or("This computer"))).truncate());
@@ -479,8 +517,9 @@ impl App {
 
     /// Lies over the page, so that nothing moves when it comes and goes.
     fn notice(&mut self, page: egui::Rect) {
-        // A dialog shows it itself.
-        if self.dialog.is_some() || self.ask.is_some() {
+        // A dialog shows it itself, and so does the page for the first server, whose fields it would cover.
+        let first = !self.state.joined && self.page == Page::Sharing && self.notice.as_ref().is_some_and(|n| n.bad);
+        if self.dialog.is_some() || self.ask.is_some() || first {
             return;
         }
         let Some(n) = &self.notice else { return };
@@ -579,7 +618,7 @@ impl App {
             let _ = tx.send(self.typed.code.trim().to_string());
         }
         if stop || left {
-            self.ask = None;
+            (self.ask, self.gave_up) = (None, true);
         }
     }
 

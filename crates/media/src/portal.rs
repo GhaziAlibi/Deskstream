@@ -1,6 +1,6 @@
 //! Screen and input access through xdg-desktop-portal, the only way in under Wayland.
 
-use crate::{Display, Options};
+use crate::{Display, Options, outputs::{self, Outputs}};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use std::{
@@ -8,8 +8,9 @@ use std::{
     os::fd::OwnedFd,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
+    time::Duration,
 };
 use wire::msg::Input;
 use zbus::{
@@ -22,18 +23,66 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const CAST: &str = "org.freedesktop.portal.ScreenCast";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
 
-static CLOSED: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static ASKS: AtomicBool = AtomicBool::new(false);
 
 /// Whether sharing was ended from the desktop, for example with the button in the system tray.
 pub fn stopped_by_user() -> bool {
-    CLOSED.load(Relaxed)
+    STOPPED.load(Relaxed)
 }
+
+/// Whether the desktop shows a dialog that somebody has to answer first.
+pub fn asks() -> bool {
+    ASKS.load(Relaxed)
+}
+
+/// Somebody said no to that.
+#[derive(Debug)]
+pub struct Declined;
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the screen sharing request was declined")
+    }
+}
+
+impl std::error::Error for Declined {}
 
 type Dict = HashMap<String, OwnedValue>;
 type Opts<'a> = HashMap<&'a str, Value<'a>>;
 
+/// A session with the portal. Ends with this, or the desktop would go on saying that it is shared.
+pub struct Session {
+    conn: Connection,
+    path: OwnedObjectPath,
+    watch: tokio::task::JoinHandle<()>,
+    /// The desktop ended it because a display went away.
+    lost: Arc<AtomicBool>,
+    outputs: Option<Outputs>,
+    /// A new one includes every display there is, without asking.
+    complete: bool,
+}
+
+impl Session {
+    /// Whether a new one is needed. Or, while nobody watches, would do better.
+    pub fn outdated(&self, idle: bool) -> bool {
+        self.lost.load(Relaxed) || idle && self.complete && self.outputs.as_ref().is_some_and(|o| o.has_new(Duration::from_secs(3)))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.watch.abort();
+        let (conn, path) = (self.conn.clone(), self.path.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { conn.call_method(Some(BUS), &path, Some("org.freedesktop.portal.Session"), "Close", &()).await });
+        }
+    }
+}
+
 pub struct Screen {
     pub fd: OwnedFd,
+    pub session: Session,
     /// One for each display, in the same order.
     pub nodes: Vec<u32>,
     pub displays: Vec<Display>,
@@ -57,13 +106,20 @@ macro_rules! request {
         let (code, results): (u32, Dict) = msg.body().deserialize()?;
         match code {
             0 => results,
-            1 => bail!("the screen sharing request was declined"),
+            1 => bail!(Declined),
             _ => bail!("the desktop portal could not complete {}", $method),
         }
     }};
 }
 
 pub async fn open(opt: &Options) -> Result<Screen> {
+    let r = connect(opt).await;
+    ASKS.store(false, Relaxed);
+    r
+}
+
+async fn connect(opt: &Options) -> Result<Screen> {
+    let outputs = Outputs::watch();
     let conn = Connection::session().await.context("no D-Bus session; run this inside your desktop session")?;
     let cast = Proxy::new(&conn, BUS, PATH, CAST).await?;
     let remote = Proxy::new(&conn, BUS, PATH, REMOTE).await?;
@@ -81,18 +137,30 @@ pub async fn open(opt: &Options) -> Result<Screen> {
         remember.insert("restore_token", t.trim().into());
     }
 
-    let session_token = format!("ds{}", std::process::id());
+    static SESSIONS: AtomicU32 = AtomicU32::new(0);
+    let session_token = format!("ds{}_{}", std::process::id(), SESSIONS.fetch_add(1, Relaxed));
     let r = request!(&conn, main, "CreateSession", (), Opts::from([("session_handle_token", session_token.as_str().into())]));
     let session: String = r.get("session_handle").context("no session")?.try_clone()?.try_into()?;
     let session = OwnedObjectPath::try_from(session)?;
 
     let ended = Proxy::new(&conn, BUS, session.clone(), "org.freedesktop.portal.Session").await?;
     let mut ended = ended.receive_signal("Closed").await?;
-    tokio::spawn(async move {
-        if ended.next().await.is_some() {
-            CLOSED.store(true, Relaxed);
+    let lost = Arc::new(AtomicBool::new(false));
+    let (gone, displays) = (lost.clone(), outputs.clone());
+    let watch = tokio::spawn(async move {
+        if ended.next().await.is_none() {
+            return;
         }
+        // KDE ends it too when a display goes away. That becomes known at about the same time.
+        for _ in 0..10 {
+            if displays.as_ref().is_some_and(|d| d.lost_one(Duration::from_secs(3))) {
+                return gone.store(true, Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        STOPPED.store(true, Relaxed);
     });
+    let mut kept = Session { conn: conn.clone(), path: session.clone(), watch, lost, outputs: outputs.clone(), complete: false };
 
     let mut source = Opts::from([
         ("types", 1u32.into()),        // whole monitors
@@ -106,10 +174,20 @@ pub async fn open(opt: &Options) -> Result<Screen> {
         source.extend(remember);
     }
     request!(&conn, &cast, "SelectSources", (&session), source);
-    if token.is_none() {
-        eprintln!("Waiting for permission: answer the screen sharing dialog on this machine. Select every display you want to switch between.");
-    }
-    let r = request!(&conn, main, "Start", (&session, ""), Opts::new());
+    // A saved permission is not always enough, and nothing tells. It answers at once where it is.
+    let asked = async {
+        if token.is_some() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        ASKS.store(true, Relaxed);
+        eprintln!("Waiting for permission: answer the screen sharing dialog on this computer. Select every display you want to switch between.");
+        std::future::pending().await
+    };
+    let start = async { anyhow::Ok(request!(&conn, main, "Start", (&session, ""), Opts::new())) };
+    let r = tokio::select! {
+        r = start => r?,
+        r = asked => r,
+    };
 
     if let Some(t) = r.get("restore_token") {
         let t: String = t.try_clone()?.try_into()?;
@@ -119,11 +197,14 @@ pub async fn open(opt: &Options) -> Result<Screen> {
     if streams.is_empty() {
         bail!("no screen was selected");
     }
-    let screens: Vec<(u32, (i32, i32))> = streams.into_iter().map(|(node, props)| {
-        (node, props.get("size").and_then(|v| v.try_clone().ok()?.try_into().ok()).unwrap_or((0, 0)))
+    let all = outputs.as_ref().map(Outputs::all).unwrap_or_default();
+    let screens: Vec<Target> = streams.into_iter().map(|(node, props)| {
+        let pair = |name| props.get(name).and_then(|v| v.try_clone().ok()?.try_into().ok());
+        let size = pair("size").unwrap_or((0, 0));
+        Target { node, size, output: outputs::find(&all, pair("position"), size) }
     }).collect();
-    let nodes = screens.iter().map(|s| s.0).collect();
-    let displays = screens.iter().map(|(_, (w, h))| Display { width: *w as u32, height: *h as u32 }).collect();
+    let nodes = screens.iter().map(|s| s.node).collect();
+    let displays = screens.iter().map(|s| Display { width: s.size.0 as u32, height: s.size.1 as u32 }).collect();
 
     let fd: zvariant::OwnedFd = cast.call("OpenPipeWireRemote", &(&session, Opts::new())).await?;
     let injector = if opt.input {
@@ -132,15 +213,22 @@ pub async fn open(opt: &Options) -> Result<Screen> {
             eprintln!("control was not allowed in the dialog; viewers can only watch");
         }
         let odd_wheel = kde && odd_wheel(&conn).await;
-        (devices != 0).then(|| Injector { remote: remote.clone(), session: Arc::new(session), screens, at: 0, odd_wheel })
+        kept.complete = kde && devices != 0;
+        (devices != 0).then(|| Injector { remote: remote.clone(), session: Arc::new(session), screens, outputs, at: 0, odd_wheel })
     } else {
         None
     };
-    // Closing the bus connection would end the session, so it has to outlive this function.
-    if injector.is_none() {
-        std::mem::forget(conn);
-    }
-    Ok(Screen { fd: fd.into(), nodes, displays, injector })
+    Ok(Screen { fd: fd.into(), session: kept, nodes, displays, injector })
+}
+
+/// A display that was shared.
+#[derive(Clone, Copy)]
+struct Target {
+    node: u32,
+    /// As it was then, in the units that the pointer moves in.
+    size: (i32, i32),
+    /// Which one it is for the compositor, which knows when the size changes.
+    output: Option<u32>,
 }
 
 pub fn save_private(path: &std::path::Path, text: &str) -> Result<()> {
@@ -195,8 +283,8 @@ async fn odd_wheel(conn: &Connection) -> bool {
 pub struct Injector {
     remote: Proxy<'static>,
     session: Arc<OwnedObjectPath>,
-    /// Node and size of each display.
-    screens: Vec<(u32, (i32, i32))>,
+    screens: Vec<Target>,
+    outputs: Option<Outputs>,
     at: usize,
     odd_wheel: bool,
 }
@@ -211,7 +299,8 @@ impl Injector {
         let s: &ObjectPath = &self.session;
         let o = || Opts::new();
         let p = &self.remote;
-        let (node, size) = self.screens[self.at];
+        let Target { node, size, output } = self.screens[self.at];
+        let size = output.and_then(|o| self.outputs.as_ref()?.size(o)).unwrap_or(size);
         let at = |x: u16, y: u16| {
             let f = |v: u16, size: i32| v as f64 / 65535.0 * (size - 1).max(1) as f64;
             (f(x, size.0), f(y, size.1))

@@ -2,7 +2,7 @@
 //! to start again for it.
 
 use crate::{app::{App, Dialog, begin}, glyph::Glyph, jobs::Job, theme::{self, Row, colors}};
-use eframe::egui::{Align, ComboBox, Context, DragValue, Label, Layout, RichText, Slider, Ui, vec2};
+use eframe::egui::{Align, ComboBox, Context, DragValue, Label, Layout, Response, RichText, Ui, vec2};
 use wire::packet::Codec;
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
@@ -13,9 +13,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let s = &mut app.edited;
     theme::group(ui, |ui| {
         theme::switch(ui, &mut s.enabled, "Sharing is allowed", "Nothing is shared while this is off");
-        theme::rule(ui);
-        let more = if cfg!(windows) { "Otherwise only when you start it" } else { "Also after you log in to this computer. Otherwise only when you start it" };
-        ui.add_enabled_ui(s.enabled, |ui| theme::switch(ui, &mut s.on_start, "Share when Deskstream starts", more));
     });
     theme::section(ui, "People who open this computer can");
     theme::group(ui, |ui| {
@@ -37,23 +34,29 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     theme::section(ui, "Picture");
     theme::group(ui, |ui| {
         let native = [("native", "As on the screen"), ("2160p", "2160p"), ("1440p", "1440p"), ("1080p", "1080p"), ("720p", "720p")];
-        Row::new("Largest resolution").show(ui, |ui| choose(ui, "resolution", &mut s.resolution, &native));
+        Row::new("Largest resolution").control(ui, |ui| choose(ui, "resolution", &mut s.resolution, &native));
         theme::rule(ui);
-        Row::new("Frame rate").more("Pictures per second").show(ui, |ui| ui.add(DragValue::new(&mut s.fps).range(1..=480).suffix(" fps")));
+        Row::new("Frame rate").more("Pictures per second").control(ui, |ui| ui.add(DragValue::new(&mut s.fps).range(1..=480).suffix(" fps")));
         theme::rule(ui);
-        Row::new("Highest bitrate").more("It goes lower by itself when the line is slow").show(ui, |ui| {
-            ui.add(DragValue::new(&mut s.max_mbps).range(1..=1000).suffix(" Mbps"));
+        Row::new("Highest bitrate").more("It goes lower by itself when the line is slow").control(ui, |ui| {
+            ui.add(DragValue::new(&mut s.max_mbps).range(1..=1000).suffix(" Mbps"))
         });
         theme::rule(ui);
-        Row::new("Lowest resolution").more("How far it may drop before the frame rate suffers").show(ui, |ui| {
-            let mut percent = (s.min_scale * 100.0).round();
-            if ui.add(Slider::new(&mut percent, 10.0..=100.0).step_by(5.0).suffix(" %")).changed() {
-                s.min_scale = percent / 100.0;
+        Row::new("Lowest resolution").more("How far it may drop before the frame rate suffers").control(ui, |ui| {
+            // It only ever drops to these.
+            let mut lowest = if s.min_scale > 0.75 { "1" } else if s.min_scale > 0.5 { "0.75" } else { "0.5" }.to_string();
+            let before = lowest.clone();
+            let r = choose(ui, "lowest", &mut lowest, &[("1", "100 %"), ("0.75", "75 %"), ("0.5", "50 %")]);
+            if lowest != before {
+                s.min_scale = lowest.parse().unwrap_or(s.min_scale);
             }
+            r
         });
         theme::rule(ui);
-        let displays = [("primary", "The main one"), ("0", "Display 1"), ("1", "Display 2"), ("2", "Display 3"), ("3", "Display 4")];
-        Row::new("Display to begin with").more("Viewers can switch").show(ui, |ui| choose(ui, "display", &mut s.display, &displays));
+        let names: Vec<(String, String)> = (0..displays().max(s.display.parse().map_or(0, |n: usize| n.saturating_add(1).min(16)))).map(|n| (n.to_string(), format!("Display {}", n + 1))).collect();
+        let mut displays = vec![("primary", "The main one")];
+        displays.extend(names.iter().map(|(v, name)| (v.as_str(), name.as_str())));
+        Row::new("Display to begin with").more("Viewers can switch").control(ui, |ui| choose(ui, "display", &mut s.display, &displays));
     });
     theme::section(ui, "Formats");
     theme::group(ui, |ui| {
@@ -84,12 +87,12 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         theme::section(ui, "Graphics card");
         theme::group(ui, |ui| {
             let encoders = [("auto", "Choose by itself"), ("nvenc", "NVENC"), ("vaapi", "VA-API"), ("vulkan", "Vulkan"), ("software", "Processor")];
-            Row::new("Encoder").show(ui, |ui| choose(ui, "encoder", &mut s.encoder, &encoders));
+            Row::new("Encoder").control(ui, |ui| choose(ui, "encoder", &mut s.encoder, &encoders));
             theme::rule(ui);
             let found = cards();
             let mut cards = vec![("", "Choose by itself")];
             cards.extend(found.iter().map(|c| (c.as_str(), c.as_str())));
-            Row::new("Card").more("For computers with more than one").show(ui, |ui| choose(ui, "gpu", &mut s.gpu, &cards));
+            Row::new("Card").more("For computers with more than one").control(ui, |ui| choose(ui, "gpu", &mut s.gpu, &cards));
             theme::rule(ui);
             theme::switch(ui, &mut s.zero_copy, "Skip the copy through memory", "AMD and Intel only. Experimental");
         });
@@ -156,13 +159,24 @@ fn cards() -> Vec<String> {
 }
 
 /// A list to choose from. What is written in the config by hand stays, also when it is not in the list.
-fn choose(ui: &mut Ui, id: &str, value: &mut String, all: &[(&str, &str)]) {
+fn choose(ui: &mut Ui, id: &str, value: &mut String, all: &[(&str, &str)]) -> Response {
     let now = all.iter().find(|a| a.0 == value).map_or(value.as_str(), |a| a.1).to_string();
     ComboBox::from_id_salt(id).selected_text(now).show_ui(ui, |ui| {
         for (v, name) in all {
             ui.selectable_value(value, v.to_string(), *name);
         }
-    });
+    }).response
+}
+
+/// How many displays there are. Where that cannot be told, as many as most have at most.
+fn displays() -> usize {
+    #[cfg(windows)]
+    // SAFETY: a plain question.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CMONITORS) } as usize;
+    #[cfg(not(windows))]
+    let n = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten()
+        .filter(|c| std::fs::read_to_string(c.path().join("status")).is_ok_and(|s| s.trim() == "connected")).count();
+    if n == 0 { 4 } else { n }
 }
 
 /// Best first. The order of those already there may be on purpose, so it stays.

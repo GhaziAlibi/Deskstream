@@ -31,6 +31,10 @@ pub struct State {
     /// Why the config cannot be used.
     pub problem: Option<String>,
     pub shared: bool,
+    /// It waits until somebody answers a dialog of the desktop.
+    pub asks: bool,
+    /// Why sharing ended by itself.
+    pub ended: Option<String>,
     pub share: Share,
     pub places: Vec<Place>,
     pub watching: Vec<Watcher>,
@@ -45,9 +49,9 @@ pub struct State {
     pub service: bool,
     pub service_runs: bool,
     pub games: bool,
-    /// Windows: whether sharing starts when somebody logs in. Elsewhere `on_start` says that.
-    pub at_login: Option<bool>,
 }
+
+pub const ANSWER: &str = "The desktop of this computer asks whether its screen may be shared. Answer its dialog, and select every display you want to see.";
 
 /// How often `follow` looks.
 const EVERY: Duration = Duration::from_millis(700);
@@ -82,6 +86,12 @@ pub fn print(s: &State) {
     if let Some(p) = &s.problem {
         println!("Problem: {p}");
     }
+    if s.asks {
+        println!("{ANSWER}");
+    }
+    if let Some(w) = &s.ended {
+        println!("Sharing ended: {w}");
+    }
     for p in &s.places {
         let how = match &p.state {
             _ if !s.shared => "not sharing".into(),
@@ -114,7 +124,6 @@ pub fn look(path: &Path) -> State {
     }
     #[cfg(windows)]
     {
-        s.at_login = Some(crate::at_login::get(""));
         let runs = crate::service::runs();
         (s.service, s.service_runs) = (runs.is_some(), runs == Some(true));
         s.games = crate::driver::is_on();
@@ -138,6 +147,9 @@ pub fn look(path: &Path) -> State {
         .collect();
     if s.shared {
         s.watching = watching::load(&cfg.dir);
+        s.asks = watching::asks(&cfg.dir);
+    } else {
+        s.ended = watching::why_ended(&cfg.dir);
     }
     let t = Trust::new(&cfg.dir);
     s.paired = t.all().iter()
@@ -171,6 +183,7 @@ impl State {
             _ if self.service_runs && !self.shared => "Shared by the service".into(),
             _ if !self.joined => "Not on a server yet".into(),
             _ if !self.shared => "Not shared".into(),
+            _ if self.asks => "Waiting for permission".into(),
             0 if self.online() => "Shared, nobody is watching".into(),
             0 if self.places.iter().any(|p| matches!(p.state, Some(Err(_)))) => "Shared, but not online".into(),
             0 => "Connecting".into(),
@@ -216,7 +229,17 @@ mod tests {
         assert_eq!(look(&path).words(), "Shared, but not online");
         server.forget_state();
         assert_eq!(look(&path).words(), "Connecting");
+        server.set_state(None);
+        watching::ask(&dir, true);
+        watching::ended(&dir, Some("no screen"));
+        let s = look(&path);
+        assert!(s.asks && s.ended.is_none() && s.words() == "Waiting for permission");
         drop(held);
+        let s = look(&path);
+        assert!(!s.asks && s.ended.as_deref() == Some("no screen") && s.words() == "Not shared");
+        watching::ask(&dir, false);
+        watching::ended(&dir, None);
+        assert!(!watching::asks(&dir) && look(&path).ended.is_none());
 
         pin::set(&dir, "123456").unwrap();
         Trust::new(&dir).add(&[1; 32], Role::Guest).unwrap();

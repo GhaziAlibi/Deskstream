@@ -51,6 +51,8 @@ struct ViewerState {
     /// When it came, in seconds since 1970.
     since: u64,
     heard: Instant,
+    /// It does without the picture for now.
+    paused: bool,
 }
 
 impl ViewerState {
@@ -85,11 +87,13 @@ struct Link {
     cmd: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
     /// Keys the relay has not been told to forget yet.
     stale: Mutex<Vec<[u8; 32]>>,
+    /// The relay can leave out the picture for one viewer.
+    pauses: AtomicBool,
 }
 
 impl Link {
     fn new(server: Server, stale: Vec<[u8; 32]>) -> Self {
-        Self { server, session: RwLock::new(None), cmd: Mutex::new(None), stale: Mutex::new(stale) }
+        Self { server, session: RwLock::new(None), cmd: Mutex::new(None), stale: Mutex::new(stale), pauses: AtomicBool::new(false) }
     }
 
     fn tell(&self, m: HostCmd) {
@@ -493,8 +497,8 @@ impl Shared {
         if !v.guest() {
             let _ = v.out.try_send(self.displays());
         }
-        // The first one hears it from the media thread.
-        if !viewers.is_empty() && let Some(text) = *self.note.lock().unwrap() {
+        // The first one hears it from the media thread, where that runs.
+        if (!viewers.is_empty() || media::asks()) && let Some(text) = *self.note.lock().unwrap() {
             let _ = v.out.try_send(ToViewer::Error { text: text.into() });
         }
         self.active.store(link_of(id), Relaxed);
@@ -572,6 +576,10 @@ impl Shared {
             let _ = v.out.try_send(ToViewer::Key { epoch: k.epoch, key: wire::b64(&k.raw) });
         }
         self.idr.store(true, Relaxed);
+        self.note_watchers(viewers);
+    }
+
+    fn note_watchers(&self, viewers: &Viewers) {
         watching::save(&self.cfg.dir, viewers.iter().map(|(id, v)| Watcher {
             fingerprint: e2e::fingerprint(&v.key),
             guest: v.guest(),
@@ -582,11 +590,11 @@ impl Shared {
     }
 
     /// Lowest rate and strongest FEC any owner needs, as everyone gets the same stream. Guests
-    /// take it as it is.
+    /// take it as it is, and whoever does not look at it needs nothing.
     fn budget(&self) -> (f64, f64) {
         let v = self.viewers.lock().unwrap();
         let max = self.cfg.share.max_mbps as f64 * 1e6;
-        v.values().filter(|v| !v.guest()).fold((max, 10.0), |(t, p), v| {
+        v.values().filter(|v| !v.guest() && !v.paused).fold((max, 10.0), |(t, p), v| {
             let chosen = v.max_mbps.map_or(max, |m| m as f64 * 1e6);
             (t.min(v.rate.target).min(chosen), f64::max(p, v.rate.parity))
         })
@@ -596,7 +604,7 @@ impl Shared {
     /// config and by every owner.
     fn full_size(&self, screen: (u32, u32)) -> (u32, u32) {
         let v = self.viewers.lock().unwrap();
-        let limits = v.values().filter(|v| !v.guest()).filter_map(|v| v.max_height).chain(self.cfg.share.max_height().ok().flatten());
+        let limits = v.values().filter(|v| !v.guest() && !v.paused).filter_map(|v| v.max_height).chain(self.cfg.share.max_height().ok().flatten());
         match limits.min() {
             Some(h) if h < screen.1 => media::scaled(screen, h as f32 / screen.1 as f32),
             _ => screen,
@@ -620,6 +628,31 @@ impl Shared {
 
     fn watched(&self) -> bool {
         !self.viewers.lock().unwrap().is_empty()
+    }
+
+    /// Waits a moment when there are viewers, but none that looks at the picture.
+    fn unseen(&self) -> bool {
+        let v = self.viewers.lock().unwrap();
+        let unseen = !v.is_empty() && v.values().all(|v| v.paused);
+        if unseen {
+            drop(self.wake.wait_timeout(v, Duration::from_millis(200)).unwrap());
+        }
+        unseen
+    }
+
+    /// Stops sending the picture to one viewer, or goes on.
+    fn pause(&self, id: Id, on: bool) {
+        let mut viewers = self.viewers.lock().unwrap();
+        let link = &self.links[link_of(id)];
+        let Some(v) = viewers.get_mut(&id).filter(|v| v.paused != on && link.pauses.load(Relaxed)) else { return };
+        v.paused = on;
+        v.rate.pause();
+        // First, so that the relay lets the keyframe through.
+        link.tell(HostCmd::Pause { viewer: id as u32, on });
+        if !on && self.may_ask_idr(v.role) {
+            self.idr.store(true, Relaxed);
+        }
+        self.wake.notify_all();
     }
 
     fn millis(&self) -> u32 {
@@ -651,7 +684,7 @@ fn owners_only(m: &ToHost) -> Option<&'static str> {
         ToHost::Mic { .. } => Some("microphone"),
         ToHost::Attention => Some("Ctrl+Alt+Del"),
         ToHost::Stats { .. } => Some("statistics"),
-        ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Idr { .. } | ToHost::Ping { .. } => None,
+        ToHost::Hello { .. } | ToHost::Pin { .. } | ToHost::Idr { .. } | ToHost::Ping { .. } | ToHost::Pause { .. } => None,
     }
 }
 
@@ -663,13 +696,17 @@ pub struct Pacer {
     last_new: Instant,
     /// Smoothed time between new pictures.
     source: Duration,
+    /// The last frame showed nothing new.
+    repeated: bool,
+    /// How much earlier than usual the last frame went out. The next repeat makes up for it.
+    early: Duration,
 }
 
 impl Pacer {
     pub fn new(fps: u32) -> Self {
         let now = Instant::now();
         let interval = Duration::from_secs(1) / fps;
-        Self { interval, last_sent: now, last_new: now, source: interval }
+        Self { interval, last_sent: now, last_new: now, source: interval, repeated: false, early: Duration::ZERO }
     }
 
     /// Returns when a frame is due; true when the picture is new.
@@ -677,27 +714,46 @@ impl Pacer {
         let mut fresh = false;
         loop {
             let now = Instant::now();
-            // A source that keeps up will deliver any moment: allow for jitter before repeating.
-            let keeping_up = self.source < self.interval * 5 / 4 && now - self.last_new < self.interval * 6;
-            let patience = if keeping_up && !fresh { self.interval * 3 / 2 } else { self.interval };
-            let due = self.last_sent + patience;
+            let due = self.due(fresh);
             if now >= due {
                 // Stay on the beat instead of drifting by the processing time.
                 self.last_sent = if now - due < self.interval { due } else { now };
+                (self.repeated, self.early) = (!fresh, Duration::ZERO);
                 return Ok(fresh);
             }
             if pipe.wait(due - now)? {
-                let now = Instant::now();
-                let gap = (now - self.last_new).min(self.interval * 8);
-                self.source = (self.source * 7 + gap) / 8;
-                self.last_new = now;
                 fresh = true;
-                if now - self.last_sent >= self.interval * 7 / 10 {
-                    self.last_sent = now;
+                if self.arrived(Instant::now()) {
                     return Ok(true);
                 }
             }
         }
+    }
+
+    /// When to send without waiting any longer, with a new picture at hand or the old one.
+    fn due(&self, fresh: bool) -> Instant {
+        let due = self.last_sent + self.interval;
+        if fresh {
+            return due;
+        }
+        // A repeat just before a new picture would only hold that up. Some jitter is normal.
+        let (due, next) = (due + self.early, self.last_new + self.source);
+        let soon = next < due + self.interval * 7 / 10;
+        if soon { due.max(next + self.interval / 2) } else { due }
+    }
+
+    /// Notes a new picture. Whether it goes out now, rather than at the next beat.
+    fn arrived(&mut self, now: Instant) -> bool {
+        let gap = (now - self.last_new).min(self.interval * 8);
+        self.source = (self.source * 7 + gap) / 8;
+        self.last_new = now;
+        let since = now - self.last_sent;
+        // After a repeat there is nothing that it could crowd.
+        if since < self.interval * 7 / 10 && !self.repeated {
+            return false;
+        }
+        (self.last_sent, self.repeated, self.early) = (now, false, self.interval.saturating_sub(since));
+        true
     }
 }
 
@@ -713,8 +769,9 @@ struct Encoded {
 
 fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encoded>) -> Result<()> {
     let s = &sh.cfg.share;
-    let mut broken: HashSet<Codec> = HashSet::new();
     loop {
+        // Codecs that no encoder here manages. Tried again for the next one who watches.
+        let mut broken: HashSet<Codec> = HashSet::new();
         // Nobody watching: capture nothing, use nothing.
         pipe.close_encoder();
         pipe.set_active(false);
@@ -723,7 +780,7 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
         {
             let mut v = sh.viewers.lock().unwrap();
             while v.is_empty() {
-                if sh.stopped.load(Relaxed) {
+                if sh.stopped.load(Relaxed) || pipe.outdated(true) {
                     return Ok(());
                 }
                 v = sh.wake.wait_timeout(v, Duration::from_millis(500)).unwrap().0;
@@ -744,6 +801,9 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
             if sh.stopped.load(Relaxed) {
                 return Ok(());
             }
+            if pipe.outdated(false) {
+                bail!("a display was removed or turned off");
+            }
             let note = pipe.note();
             if note != noted {
                 noted = note;
@@ -758,6 +818,9 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                 pipe.switch(to)?;
                 cur = None;
                 waited = Instant::now();
+            }
+            if sh.unseen() {
+                continue;
             }
             let fresh = pacer.next(&mut pipe)?;
             sent += 1;
@@ -801,6 +864,10 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                 }
             }
             let Some(codec) = sh.codecs().into_iter().find(|c| !broken.contains(c)) else {
+                if !broken.is_empty() && pipe.no_rest() {
+                    broken.clear();
+                    continue;
+                }
                 bail!("viewers and this machine have no video codec in common");
             };
             let (width, height) = media::scaled(full, scale);
@@ -823,9 +890,17 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                     }
                 }
             };
-            if reopen {
+            let same = cur.is_some_and(|c| EncoderConfig { bitrate, ..c } == want) && pipe.ready();
+            if reopen && same && pipe.restart(bitrate) {
+                (cur, opened) = (Some(want), Instant::now());
+                sh.idr.store(true, Relaxed);
+            } else if reopen {
                 match pipe.open_encoder(want) {
-                    Ok(name) => {
+                    Ok(None) => {
+                        cur = None;
+                        continue;
+                    }
+                    Ok(Some(name)) => {
                         encoder.clone_from(&name);
                         if cur.is_none_or(|c| c.codec != codec) {
                             eprintln!("encoding {codec:?} {width}x{height} at {} fps with {name}", s.fps);
@@ -903,7 +978,6 @@ fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
         mk.key.seal(packet::VIDEO, id as u64, &head.aad(), &mut body, 0);
         let l = fec::Layout::new(body.len(), head.parity);
         parity_buf.clear();
-        fec::encode(&l, &body, &mut parity_buf);
 
         // Spread the frame over part of its interval so router queues see a stream, not a burst.
         let total = l.total();
@@ -919,6 +993,10 @@ fn sender_thread(sh: Arc<Shared>, rx: std_mpsc::Receiver<Encoded>) {
                 }
             }
             head.idx = i as u16;
+            if i == l.data {
+                // Only now, as the frame itself does not have to wait for it.
+                fec::encode(&l, &body, &mut parity_buf);
+            }
             let shard = if i < l.data {
                 &body[i * fec::SHARD..i * fec::SHARD + l.shard_len(i)]
             } else {
@@ -937,7 +1015,16 @@ fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
     let mut enc = media::audio::Encoder::new(128_000)?;
     let test = sh.cfg.share.display.starts_with("test");
     let sh = sh.clone();
-    let mut previous: Option<Bytes> = None;
+    // Each packet goes twice: cheap, and it hides single losses. The copy follows later, as what
+    // is lost is often a few packets in a row. Receivers wait 8 ms for it.
+    let (copy, copies) = std_mpsc::channel::<(Instant, Session, Bytes)>();
+    let spawned = std::thread::Builder::new().name("ds-copies".into()).spawn(move || {
+        while let Ok((at, session, p)) = copies.recv() {
+            std::thread::sleep((at + Duration::from_millis(5)).saturating_duration_since(Instant::now()));
+            session.send_datagram(p);
+        }
+    });
+    spawned.ok()?;
     let send = move |pcm: &[f32]| {
         let now = sh.millis();
         enc.push(pcm, |opus, ago| {
@@ -954,10 +1041,7 @@ fn start_audio(sh: &Arc<Shared>) -> Option<Box<dyn std::any::Any>> {
             mk.key.seal(packet::AUDIO, seq as u64, &aad, &mut p, 8);
             let p = Bytes::from(p);
             session.send_datagram(p.clone());
-            // Each packet goes twice, 5 ms apart: cheap, and it hides single losses.
-            if let Some(old) = previous.replace(p) {
-                session.send_datagram(old);
-            }
+            let _ = copy.send((Instant::now(), session, p));
         });
     };
     if test {
@@ -1074,13 +1158,41 @@ fn note(set: &mut HashSet<Held>, what: Held, down: bool) {
     }
 }
 
+/// Shares until something ends it, and notes what.
 pub async fn run(cfg: Config) -> Result<()> {
+    let dir = cfg.dir.clone();
+    let Err(e) = share(cfg).await else { return Ok(()) };
+    if e.is::<Running>() {
+        return Err(e);
+    }
+    watching::ended(&dir, Some(&format!("{e:#}")));
+    if e.is::<media::Declined>() {
+        // Not a failure, after which systemd would start it again, and so ask again.
+        eprintln!("{e:#}");
+        return Ok(());
+    }
+    Err(e)
+}
+
+/// Another copy shares already.
+#[derive(Debug)]
+struct Running;
+
+impl std::fmt::Display for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("this screen is already being shared; to stop that: deskstream share stop")
+    }
+}
+
+impl std::error::Error for Running {}
+
+async fn share(cfg: Config) -> Result<()> {
     // One that was just told to stop takes a moment.
     let until = Instant::now() + Duration::from_secs(3);
     let mut only = loop {
         match config::lock(&cfg.dir)? {
             Some(l) => break l,
-            None if Instant::now() > until => bail!("this screen is already being shared; to stop that: deskstream share stop"),
+            None if Instant::now() > until => bail!(Running),
             None => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     };
@@ -1088,6 +1200,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     std::io::Write::write_all(&mut only, std::process::id().to_string().as_bytes())?;
     cfg.servers().iter().for_each(Server::forget_state);
     watching::save(&cfg.dir, vec![]);
+    watching::ask(&cfg.dir, false);
+    watching::ended(&cfg.dir, None);
     let ids = cfg.servers().iter().map(|s| Ok(Arc::new(s.identity(false)?))).collect::<Result<Vec<_>>>()?;
     let (input_tx, mut input_rx) = mpsc::channel(1024);
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
@@ -1151,8 +1265,19 @@ pub async fn run(cfg: Config) -> Result<()> {
         relays.spawn(relay_loop(sh.clone(), link, id));
     }
     let media = async {
+        let mut before = false;
         loop {
-            let (pipe, inj) = media::open(&sh.cfg.media()).await?;
+            let (pipe, inj) = match media::open(&sh.cfg.media()).await {
+                Ok(o) => o,
+                // It did work, so the desktop may only have no display for a while.
+                Err(e) if before && !e.is::<media::Declined>() => {
+                    eprintln!("cannot capture the screen: {e:#}; trying again in 5 s");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            before = true;
             sh.has_input.store(inj.is_some(), Relaxed);
             sh.set_displays(pipe.displays().iter().map(|d| Display { width: d.width, height: d.height }).collect(), pipe.display());
             sh.stopped.store(false, Relaxed);
@@ -1181,8 +1306,26 @@ pub async fn run(cfg: Config) -> Result<()> {
         #[allow(unreachable_code)]
         anyhow::Ok(())
     };
+    let asking = async {
+        let mut was = false;
+        loop {
+            let asks = media::asks();
+            if asks != was {
+                was = asks;
+                watching::ask(&sh.cfg.dir, asks);
+                let text = "The desktop of that computer asks whether its screen may be shared. Somebody has to answer the dialog there.";
+                let v = sh.viewers.lock().unwrap();
+                *sh.note.lock().unwrap() = asks.then_some(text);
+                for v in v.values().filter(|_| asks) {
+                    let _ = v.out.try_send(ToViewer::Error { text: text.into() });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
     let r = tokio::select! {
         r = media => r,
+        () = asking => unreachable!(),
         Some(r) = relays.join_next() => r.map_err(Into::into).flatten(),
         _ = async {
             // Starting again would undo a stop from the desktop, as the saved permission needs no
@@ -1191,6 +1334,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             eprintln!("sharing was stopped from the desktop");
+            watching::ended(&sh.cfg.dir, Some("it was stopped from the desktop."));
         } => {
             sh.stop_sharing(&mut sh.viewers.lock().unwrap());
             std::process::exit(0)
@@ -1240,6 +1384,7 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
             if !sh.taken(&v, link) {
                 sh.stop_sharing(&mut v);
                 v.clear();
+                sh.note_watchers(&v);
             }
         }
         if began.elapsed() > Duration::from_secs(30) {
@@ -1247,7 +1392,7 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
         }
         let which = if sh.links.len() > 1 { format!("{}: ", l.server.page()) } else { String::new() };
         eprintln!("{which}{e:#}; trying again in {wait} s");
-        l.server.set_state(Some(&format!("{e:#}")));
+        l.server.set_state(Some(&net::plain(&e)));
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(30);
     }
@@ -1256,7 +1401,8 @@ async fn relay_loop(sh: Arc<Shared>, link: usize, id: Arc<Identity>) -> Result<(
 async fn serve(sh: &Arc<Shared>, link: usize, id: &Arc<Identity>) -> Result<()> {
     let l = &sh.links[link];
     let mut c = net::connect(&l.server.url, l.server.key.as_deref(), sh.cfg.share.max_mbps).await?;
-    let AuthResult { name, url, login_opens, .. } = c.auth(id, "host", None).await?;
+    let AuthResult { name, url, login_opens, pause, .. } = c.auth(id, "host", None).await?;
+    l.pauses.store(pause, Relaxed);
     let name = name.context("the relay sent no name")?;
     l.server.save(&name, url.as_deref())?;
     eprintln!("sharing as {name} through {}", l.server.page());
@@ -1543,6 +1689,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         #[cfg(not(windows))]
         attention: false,
         log: !guest && sh.timing.on(),
+        pause: sh.links[link].pauses.load(Relaxed),
     };
 
     let (out, mut outbox) = mpsc::channel(64);
@@ -1560,6 +1707,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         by_login,
         since: crate::trust::now(),
         heard: Instant::now(),
+        paused: false,
     });
     if let Err(why) = admitted {
         return refuse(why, &keys.h2v, &mut nw, &mut w, &mut r).await;
@@ -1648,6 +1796,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                     }
                 }
                 ToHost::Display { id } => sh.choose_display(&sh.viewers.lock().unwrap(), id),
+                ToHost::Pause { on } => sh.pause(vid, on),
                 ToHost::Mic { on } => sh.speak(&sh.viewers.lock().unwrap(), vid, on),
                 ToHost::Attention => {
                     #[cfg(windows)]
@@ -1768,6 +1917,81 @@ mod tests {
         (sh, dir)
     }
 
+    /// Sends what a source with this time between pictures gives, at most 120 a second. Returns the
+    /// frames per second, and how long new pictures waited, on average and at worst.
+    fn pace(gap: impl Fn(u32) -> f64) -> (f64, f64, f64) {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let mut p = Pacer { last_sent: start, last_new: start, ..Pacer::new(120) };
+        let (mut frames, mut waits, mut fresh) = (0, vec![], None);
+        let mut next = gap(0);
+        for i in 1.. {
+            // Whatever is due before the next picture.
+            while p.due(fresh.is_some()) <= at(next) {
+                let due = p.due(fresh.is_some());
+                (p.last_sent, p.repeated, p.early) = (due, fresh.is_none(), Duration::ZERO);
+                waits.extend(fresh.take().map(|t: Instant| (due - t).as_secs_f64() * 1000.0));
+                frames += 1;
+            }
+            if next > 5000.0 {
+                break;
+            }
+            if p.arrived(at(next)) {
+                waits.push(0.0);
+                frames += 1;
+                fresh = None;
+            } else {
+                fresh = Some(at(next));
+            }
+            next += gap(i);
+        }
+        (frames as f64 / 5.0, waits.iter().sum::<f64>() / waits.len() as f64, waits.iter().copied().fold(0.0, f64::max))
+    }
+
+    #[test]
+    fn new_pictures_do_not_wait_for_repeats() {
+        // With some jitter, as real ones have.
+        let every = |ms: f64| move |i: u32| ms + [0.0, 0.8, -0.8, 0.4, -0.4][i as usize % 5];
+        for ms in [8.34, 11.1, 13.3, 16.7, 20.0, 33.3] {
+            let (fps, wait, worst) = pace(every(ms));
+            assert!(wait < 0.5 && worst < 4.0, "every {ms} ms: waits {wait} ms, {worst} at worst");
+            assert!(fps < 124.0, "{fps} frames at one every {ms} ms");
+        }
+        // The configured rate, where there is room for repeats.
+        assert!(pace(every(16.7)).0 > 110.0 && pace(every(33.3)).0 > 110.0 && pace(|_| 1e4).0 > 118.0);
+        // Without any rhythm, neither too many go out nor does one wait for long.
+        let (fps, _, worst) = pace(|i| [3.0, 19.0, 7.0, 42.0, 5.0, 12.0, 27.0][i as usize % 7]);
+        assert!(fps < 124.0 && worst < 8.4, "{fps} frames, {worst} ms at worst");
+    }
+
+    #[test]
+    fn whoever_does_not_look_holds_nobody_back() {
+        let (sh, dir) = shared();
+        let (a, mut told) = someone(1, Role::Owner, BOTH);
+        let (mut b, _b) = someone(2, Role::Owner, BOTH);
+        (b.rate.target, b.max_height) = (3e6, Some(480));
+        sh.admit(1, a).unwrap();
+        sh.admit(2, b).unwrap();
+        let (cmd, mut cmds) = mpsc::unbounded_channel();
+        *sh.links[0].cmd.lock().unwrap() = Some(cmd);
+        sh.pause(2, true);
+        assert!(cmds.try_recv().is_err() && sh.budget().0 == 3e6, "the relay cannot do that");
+        sh.links[0].pauses.store(true, Relaxed);
+        sh.pause(2, true);
+        assert!(matches!(cmds.try_recv(), Ok(HostCmd::Pause { viewer: 2, on: true })));
+        assert!(sh.budget().0 > 3e6 && sh.full_size((1920, 1080)) == (1920, 1080) && !sh.unseen());
+        sh.pause(1, true);
+        assert!(sh.unseen() && sh.watched());
+        sh.idr.store(false, Relaxed);
+        sh.pause(2, false);
+        assert!(!sh.unseen() && sh.idr.load(Relaxed) && sh.budget().0 == 3e6);
+        // It still hears about everything else.
+        while told.try_recv().is_ok() {}
+        sh.announce_displays(&sh.viewers.lock().unwrap());
+        assert!(told.try_recv().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_right_pin_holds_for_one_browser_and_one_pin() {
         let (sh, dir) = shared();
@@ -1842,6 +2066,7 @@ mod tests {
             by_login: false,
             since: n as u64,
             heard: Instant::now(),
+            paused: false,
         };
         (v, rx)
     }

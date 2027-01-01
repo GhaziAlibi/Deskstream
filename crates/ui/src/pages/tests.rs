@@ -66,10 +66,97 @@ fn a_new_computer_is_asked_for_a_server() {
     field.type_text("http://a.example");
     w.run_steps(3);
     click(&mut w, "Join");
-    assert!(w.query_by_label_contains("must start with https").is_some());
+    // Above the button, and nothing lies over the fields.
+    let wrong = w.get_by_label_contains("must start with https").rect();
+    assert!(wrong.top() > w.get_by_label("Address of the server").rect().top() && wrong.bottom() < w.get_by_role_and_label(What::Button, "Join").rect().top());
     for page in [Page::Servers, Page::Settings, Page::More] {
         go(&mut w, page);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_question_has_the_keyboard_to_itself() {
+    let dir = folder();
+    let mut w = window(&dir.join("client.toml"));
+    let (tx, answer) = std::sync::mpsc::channel();
+    let field = w.get_by_label("Address of the server");
+    field.focus();
+    field.type_text("a.example");
+    w.run_steps(3);
+    let ask = client::join::Ask { page: "https://a.example".into(), own: false, wrong: Some("not that one".into()) };
+    w.state().as_ref().unwrap().tell(crate::jobs::News::Code(ask, tx));
+    until(&mut w, "the question", |w| w.query_by_label("Code").is_some());
+    w.run_steps(3);
+    assert!(w.get_by_label("Code").is_focused());
+    w.get_by_label("Code").type_text("ABCD");
+    w.run_steps(3);
+    let typed = &w.state().as_ref().unwrap().typed;
+    assert_eq!((typed.code.as_str(), typed.address.as_str()), ("ABCD", "a.example"));
+    // Giving up is no mistake.
+    click(&mut w, "Cancel");
+    assert!(answer.recv().is_err());
+    w.state().as_ref().unwrap().tell(crate::jobs::News::Done(Err(anyhow::anyhow!("no code"))));
+    w.run_steps(5);
+    assert!(w.query_by_label("Code").is_none() && w.query_by_label_contains("no code").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn says_why_sharing_ended_or_waits() {
+    let (dir, path) = configured();
+    config::save_share(&path, &[("enabled", "true".into())]).unwrap();
+    watching::ended(&dir, Some("the display is gone"));
+    let mut w = window(&path);
+    assert!(w.query_by_label("Sharing ended: the display is gone").is_some());
+    let held = config::lock(&dir).unwrap();
+    config::load(&path).unwrap().servers()[0].set_state(None);
+    watching::ended(&dir, None);
+    watching::ask(&dir, true);
+    until(&mut w, "it asks", |w| w.query_by_label(client::status::ANSWER).is_some());
+    watching::ask(&dir, false);
+    until(&mut w, "it was answered", |w| w.query_by_label(client::status::ANSWER).is_none());
+    // All of it on the page, and what fits in the menu.
+    assert!(w.query_by_label("Shared, nobody is watching").is_some() && w.query_by_label("Shared").is_some());
+    drop(held);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sharing_can_begin_by_itself() {
+    let (dir, path) = configured();
+    let mut w = window(&path);
+    for on in [true, false] {
+        w.get_by_role_and_label(What::CheckBox, "Share again by itself").click();
+        until(&mut w, "it is saved", |w| {
+            let app = w.state().as_ref().unwrap();
+            app.idle() && app.state.share.on_start == on
+        });
+        assert!(w.state().as_ref().unwrap().changes().is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn settings_work_with_the_keyboard() {
+    let (dir, path) = configured();
+    let mut w = window(&path);
+    w.set_size(Vec2::new(820.0, 480.0));
+    go(&mut w, Page::Settings);
+    for (what, name) in [(What::ComboBox, "Largest resolution"), (What::ComboBox, "Lowest resolution"), (What::ComboBox, "Display to begin with"), (What::SpinButton, "Frame rate"), (What::SpinButton, "Highest bitrate")] {
+        assert!(w.query_by_role_and_label(what, name).is_some(), "{name}");
+    }
+    let low = |w: &Window| w.get_by_role_and_label(What::CheckBox, "Log how long each step takes").rect();
+    assert!(low(&w).top() > 480.0);
+    for _ in 0..40 {
+        if w.get_by_role_and_label(What::CheckBox, "Log how long each step takes").is_focused() {
+            break;
+        }
+        w.key_press(eframe::egui::Key::Tab);
+        w.run_steps(2);
+    }
+    w.run_steps(40);
+    assert!(w.get_by_role_and_label(What::CheckBox, "Log how long each step takes").is_focused() && low(&w).bottom() <= 480.0, "{:?}", low(&w));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

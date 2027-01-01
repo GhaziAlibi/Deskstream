@@ -88,7 +88,7 @@ fn read(path: &Path) -> Result<Option<Vec<Net>>> {
 
 fn write(path: &Path, nets: &[Net]) -> Result<()> {
     let text: Vec<String> = nets.iter().map(Net::to_string).collect();
-    crate::store::write_private(path, &serde_json::json!(text).to_string())
+    crate::store::write_private(path, serde_json::json!(text).to_string())
 }
 
 impl Allowed {
@@ -169,7 +169,7 @@ impl Allowed {
             }
         }
         write(&kept.path, &new).map_err(|e| {
-            eprintln!("cannot save the allowed addresses: {e:#}");
+            wire::log!("cannot save the allowed addresses: {e:#}");
             "The server could not save this."
         })?;
         *nets = new;

@@ -56,7 +56,7 @@ impl Login {
             Ok(t) => wire::unb64_32(t.trim()).with_context(|| format!("{} is corrupt; delete it", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let new = wire::random::<32>();
-                crate::store::write_private(&path, &wire::b64(&new))?;
+                crate::store::write_private(&path, wire::b64(&new))?;
                 new
             }
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
@@ -103,7 +103,7 @@ impl Login {
         // Also with a wrong user, so that the time taken does not tell which of the two was wrong.
         let right = tokio::task::spawn_blocking(move || hash.matches(&password)).await?;
         if !right || user != self.user {
-            eprintln!("wrong login from {ip}");
+            wire::log!("wrong login from {ip}");
             return Ok(Outcome::Wrong);
         }
         self.tries.lock().unwrap().remove(&counted(ip));

@@ -32,6 +32,11 @@ export class Files {
   cancel(job) {
     if (!job) return;
     if (job.begun) this.ask({ t: 'cancel', id: job.id }).catch(() => {});
+    else {
+      // Its turn may come much later.
+      this.jobs.delete(job.id);
+      this.post('failed', { id: job.id, text: 'Cancelled.' });
+    }
     this.fail(job, new Error('Cancelled.'));
   }
 
@@ -89,6 +94,7 @@ export class Files {
   // ---- transfers
 
   async run(job) {
+    if (job.stopped) return;
     try {
       if (!job.stopped) await this.link();
       if (!job.stopped) {

@@ -23,7 +23,8 @@ futures-util.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls-acme = { version = "0.15.4", default-features = false, features = ["ring", "tls12", "webpki-roots"] }
 webpki-roots = "1"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
+flate2 = "1"
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 

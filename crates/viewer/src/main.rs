@@ -275,6 +275,7 @@ fn main() {
     if let Err(e) = &r {
         eprintln!("{e:#}");
     }
+    ask::give_back();
     // Not only a return, as a question in the terminal may still be waiting for an answer.
     std::process::exit(r.is_err() as i32);
 }
@@ -341,7 +342,10 @@ fn run(a: Args) -> Result<()> {
         }
         _ => rt.block_on(app.choose())?,
     };
-    watch(&rt, app, machine, (max_height, max_mbps), &look)
+    let r = watch(&rt, app, machine, (max_height, max_mbps), &look);
+    // Without waiting for an answer to a question in the terminal.
+    rt.shutdown_background();
+    r
 }
 
 fn watch(rt: &tokio::runtime::Runtime, mut app: App, m: Machine, most: (Option<u32>, Option<u32>), look: &Look) -> Result<()> {

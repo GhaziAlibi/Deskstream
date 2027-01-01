@@ -150,7 +150,7 @@ try {
   await check('the right login opens the page, and video comes over QUIC', async () => {
     const p = await visit(me);
     await enter(p);
-    await shows(p, 'home', 'Your machines');
+    await shows(p, 'home', 'Your computers');
     const [c] = await me.cookies();
     assert(c.httpOnly && c.secure && c.sameSite === 'Strict' && c.name.startsWith('__Host-'), JSON.stringify(c));
     await p.goto('about:blank');
@@ -245,7 +245,7 @@ try {
     await c.addCookies([{ name: 'access', value: 'yes', url: PUBLIC }]);
     await p.goto(PUBLIC);
     await enter(p);
-    await shows(p, 'home', 'Your machines');
+    await shows(p, 'home', 'Your computers');
     await p.goto('about:blank');
     await p.goto(`${PUBLIC}/${await link()}`);
     const s = await plays(p);

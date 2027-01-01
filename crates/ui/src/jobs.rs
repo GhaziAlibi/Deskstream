@@ -17,8 +17,8 @@ pub enum Job {
     Save(Vec<(&'static str, String)>),
     Leave(String),
     LoginOpens(String, bool),
-    #[cfg_attr(not(windows), allow(dead_code, reason = "goes with starting and stopping there"))]
-    AtLogin(bool),
+    /// Whether to share again without being asked.
+    OnStart(bool),
     SetPin(String),
     RemovePin,
     Unpair(String),
@@ -42,7 +42,7 @@ impl Job {
             Job::Stop => !s.open(),
             Job::Leave(url) => !s.places.iter().any(|p| p.url == *url),
             Job::LoginOpens(url, yes) => s.places.iter().all(|p| p.url != *url || (p.login_opens == Some(true)) == *yes),
-            Job::AtLogin(yes) => s.at_login.is_none_or(|on| on == *yes),
+            Job::OnStart(yes) => s.share.on_start == *yes,
             Job::SetPin(_) => s.pin,
             Job::RemovePin => !s.pin,
             Job::Unpair(fp) | Job::Kick(fp) => !s.paired.iter().any(|v| v.fingerprint == *fp),
@@ -174,7 +174,7 @@ fn run(path: &Path, job: Job, tell: &Tell) -> Result<Done> {
         }
         Job::Leave(url) => just(&["leave", &url]),
         Job::LoginOpens(url, yes) => just(&["login-opens", on(yes), &url]),
-        Job::AtLogin(yes) => just(&["share", "at-login", on(yes)]),
+        Job::OnStart(yes) => just(&["set", if yes { "on_start=true" } else { "on_start=false" }]),
         Job::SetPin(new) => call(path, &["pin"], &new, &|_| None).map(|_| Done::Nothing),
         Job::RemovePin => just(&["pin", "--remove"]),
         Job::Unpair(fp) => just(&["unpair", &fp]),

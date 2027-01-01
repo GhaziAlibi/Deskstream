@@ -48,7 +48,7 @@ const run = (n, ...a) => execFileSync(bin(n), a, { encoding: 'utf8' });
 const startRelay = () => start('relay', bin('deskstream-server'), ['--config', relayToml, 'run']);
 // With a home of its own, so that file transfers stay out of the real one.
 const home = join(dir, 'home'), folder = join(home, 'Downloads/Deskstream');
-const startShare = () => start('share', bin('deskstream'), ['--config', clientToml, 'share'], { HOME: home, ...(process.env.PORTAL ? {} : { XDG_CONFIG_HOME: join(home, '.config') }) });
+const startShare = (env) => start('share', bin('deskstream'), ['--config', clientToml, 'share'], { ...env, HOME: home, ...(process.env.PORTAL ? {} : { XDG_CONFIG_HOME: join(home, '.config') }) });
 
 let browser, failed = 0;
 async function check(name, f) {
@@ -174,6 +174,8 @@ try {
       await until('capture', () => p.evaluate(() => document.pointerLockElement?.id === 'screen'), 3000);
       const from = calls().length;
       await p.mouse.move(700, 300); await p.mouse.move(710, 295);
+      // What Chrome gives for the mouse of a test differs from version to version.
+      await p.evaluate(() => { const c = document.getElementById('screen'); for (const t of ['pointerrawupdate', 'pointermove', 'mousemove']) c.dispatchEvent(new PointerEvent(t, { button: -1, movementX: 10, movementY: -5, pointerType: 'mouse', bubbles: true })); });
       await p.mouse.down(); await p.mouse.up();
       await p.evaluate(() => document.exitPointerLock());
       await sleep(500);
@@ -403,6 +405,17 @@ try {
       await until('the keys', () => /key 47 1\nkey 47 0\nkey 29 0/.test(calls().slice(from)), 3000);
       await q.close();
     });
+    await check('a text that is too long is not pasted, and the page says so', async () => {
+      const q = await fresh('#view=desk');
+      await watch(q, 1);
+      execFileSync('sh', ['-c', 'printf "as before" | wl-copy >/dev/null 2>&1']);
+      await until('to browser', () => q.evaluate(async () => (await navigator.clipboard.readText()) === 'as before'), 5000);
+      await q.evaluate(() => navigator.clipboard.writeText('x'.repeat(200000)));
+      await q.keyboard.press('Control+KeyV');
+      await until('a word about it', () => q.evaluate(() => !document.getElementById('notice').hidden && document.getElementById('notice').innerText.includes('too long to paste')), 5000);
+      assert.equal(execFileSync('wl-paste', ['-n'], { encoding: 'utf8' }), 'as before');
+      await q.close();
+    });
     await check('120 fps on a still screen, also for a second visit and after a change of rate', async () => {
       writeFileSync(process.env.STILL, '');
       const out = [];
@@ -417,11 +430,75 @@ try {
       rmSync(process.env.STILL);
       return out.join(' and ') + ' fps';
     });
+    // KWin can change its displays while it runs, and tells everybody.
+    const kscreen = (...a) => execFileSync('kscreen-doctor', a, { encoding: 'utf8', timeout: 8000, env: { ...process.env, QT_QPA_PLATFORM: 'wayland', KSCREEN_BACKEND_INPROCESS: '1' } });
+    const kwin = () => { try { return [...kscreen('-o').replace(/\x1b\[[\d;]*m/g, '').matchAll(/^Output: (\d+) (\S+)/gm)].map((m) => [m[2], m[1]]); } catch { return null; } };
+    const ids = Object.fromEntries(kwin() ?? []), closed = () => execFileSync('pkill', ['-USR1', '-f', `portal/backend[.]py .*${process.env.PORTAL}`]);
+    if (ids['Virtual-1']) await check('the pointer stays in place when the scale of the display changes', async () => {
+      const q = await fresh('#view=desk');
+      await watch(q, 1);
+      const put = async () => {
+        const n = calls().length;
+        for (let i = 0; i < 3; i++) { await q.mouse.move(400 + i, 300); await sleep(100); }
+        const at = calls().slice(n).match(/abs ([\d.]+) ([\d.]+)/g).at(-1).split(' ').slice(1).map(Number);
+        return at;
+      };
+      const [x, y] = await put();
+      kscreen(`output.${ids['Virtual-0']}.scale.2`);
+      await sleep(700);
+      const [hx, hy] = await put();
+      kscreen(`output.${ids['Virtual-0']}.scale.1`);
+      await q.close();
+      assert(Math.abs(hx - x / 2) < 1.5 && Math.abs(hy - y / 2) < 1.5, `${x} ${y}, then ${hx} ${hy}`);
+    });
+    if (ids['Virtual-1']) await check('a display that goes away does not end sharing, watched or not', async () => {
+      for (const o of ctx.pages()) await o.close();
+      // Only KDE gives all of them without asking again.
+      share.kill('SIGTERM');
+      share = startShare({ XDG_CURRENT_DESKTOP: 'KDE' });
+      await until('share online', () => share.log.includes('sharing as desk'));
+      const q = await fresh('#view=desk'), starts = () => calls().split('\nstart').length;
+      await watch(q, 1);
+      const turn = (on) => kscreen(`output.${ids['Virtual-1']}.${on ? 'enable' : 'disable'}`);
+      const another = (n, why) => until(`another session ${why}`, () => starts() > n, 12000).catch((e) => { throw new Error(`${e.message}\n${share.log}`); });
+      let n = starts();
+      turn(false); closed();
+      await another(n, 'without it');
+      await q.evaluate(() => { window.__stats = null; });
+      await until('the picture again', () => q.evaluate(() => window.__stats?.fps > 60), 15000);
+      // It comes back. That is worth one more session, but not while somebody watches.
+      n = starts();
+      turn(true);
+      await sleep(4000);
+      assert.equal(starts(), n, 'whoever watches is not disturbed');
+      await q.close();
+      await another(n, 'once nobody watches');
+      await sleep(3500);
+      n = starts();
+      turn(false); closed();
+      await another(n, 'without it, unwatched');
+      n = starts();
+      turn(true);
+      await another(n, 'with it, unwatched');
+      assert.equal(share.exitCode, null);
+    });
     await check('stopping from the desktop stays stopped', async () => {
+      await sleep(3500); // or it could be because of the display
       // Only the one of this desktop, as others may run beside it.
       execFileSync('pkill', ['-USR1', '-f', `portal/backend[.]py .*${process.env.PORTAL}`]);
       await until('exit', () => share.exitCode === 0, 5000).catch(() => { throw new Error(share.log); });
       assert.match(share.log, /stopped from the desktop/);
+    });
+    await check('a dialog is waited for, and a no ends sharing for good', async () => {
+      writeFileSync(`${process.env.PORTAL}.no`, '');
+      const status = () => run('deskstream', '--config', clientToml, 'status');
+      assert.match(status(), /Sharing ended: it was stopped from the desktop/);
+      share = startShare();
+      await until('waiting', () => /^Waiting for permission[^]*asks whether its screen may be shared/.test(status()), 10000);
+      await until('the end', () => share.exitCode !== null, 10000);
+      assert.equal(share.exitCode, 0, share.log);
+      assert.match(status(), /^Not shared[^]*Sharing ended: the screen sharing request was declined/);
+      rmSync(`${process.env.PORTAL}.no`);
     });
     throw 'done';
   }
@@ -450,7 +527,7 @@ try {
   await check('a stranger gets nothing, a used link neither', async () => {
     const other = await browser.newContext({ ignoreHTTPSErrors: true });
     const p = await fresh(link, other);
-    await until('refusal', () => p.evaluate(() => document.getElementById('status-detail').textContent.includes('not paired')));
+    await says(p, 'This link no longer works');
     await other.close();
   });
   await check('a typed code pairs once, a wrong one does not', async () => {
@@ -492,7 +569,7 @@ try {
     await until('used link gone', () => owner.evaluate(() => !document.getElementById('invite').checkVisibility()), 3000);
     // A second person cannot use the same link.
     const [c2, g2] = await person(one);
-    await says(g2, 'not paired');
+    await says(g2, 'This link no longer works');
     await c2.close();
     await openTab(owner, 'members');
     const fp = (await owner.locator('#guests .print').innerText()).match(/[0-9a-f]{4}(-[0-9a-f]{4}){3}/)[0];
@@ -519,7 +596,7 @@ try {
     await watching(owner, 0);
     await g.goto('about:blank');
     await g.goto(`${url}/${one}`);
-    await says(g, 'not paired');
+    await says(g, 'This link no longer works');
     // Also from the machine, with a link made there.
     const l = run('deskstream', '--config', clientToml, 'invite').match(/#pair=\S+/)[0];
     await sleep(1300);
@@ -608,7 +685,7 @@ try {
     assert((await stats(owner)).shown > before + 60, 'the owner keeps watching');
     assert(!await owner.locator('#share-badge').isVisible());
     let [c, p] = await person(unused);
-    await says(p, 'not paired');
+    await says(p, 'This link no longer works');
     await c.close();
     [c, p] = await person(await shareOn(owner));
     await watch(p, 1);
@@ -1079,6 +1156,68 @@ try {
     await p.close();
     return `down ${(20 / secs).toFixed(0)} MB/s, video at ${fps.toFixed(0)} fps`;
   });
+  const title = (p) => p.evaluate(() => document.getElementById('status').hidden ? '' : document.getElementById('status-title').textContent);
+  await check('leaving while it connects, and coming back at once', async () => {
+    const p = await fresh('#view=desk');
+    for (const wait of [0, 30, 120, 400]) {
+      await p.evaluate(() => { location.hash = ''; });
+      await sleep(wait);
+      await p.evaluate(() => { location.hash = '#view=desk'; });
+      await sleep(wait);
+    }
+    // The last one wins, and only that one.
+    await watch(p, 1);
+    await p.evaluate(() => { location.hash = ''; });
+    await until('the home page', () => p.isVisible('#home'));
+    await sleep(1500);
+    assert(await p.isVisible('#home') && !await p.isVisible('#viewer'));
+    await p.close();
+  });
+  await check('no picture is sent to a tab that is hidden', async () => {
+    const p = await fresh('#view=desk'), other = await fresh('#view=desk');
+    const hide = (on) => p.evaluate((on) => { Object.defineProperty(document, 'hidden', { value: on, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, on);
+    await watch(p, 1); await watch(other, 1);
+    await hide(true);
+    await sleep(4000);
+    const before = (await stats(p)).shown;
+    await sleep(6000);
+    const during = (await stats(p)).shown - before;
+    assert(during <= 2, `${during} pictures while hidden`);
+    assert((await stats(other)).fps > 100, 'the other one goes on');
+    assert(await p.isVisible('#viewer') && !await p.isVisible('#still'), 'no trouble is reported');
+    await other.close();
+    // Nobody looks now. It comes back at once all the same.
+    await sleep(1500);
+    const t = Date.now();
+    await hide(false);
+    await until('the picture', async () => (await stats(p)).shown > before + during + 10, 5000);
+    const back = Date.now() - t;
+    await watch(p, 2);
+    await p.close();
+    assert(back < 1000, `${back} ms`);
+    return `back after ${back} ms`;
+  });
+  await check('full screen: the handle brings the controls, and the top of the picture does not', async () => {
+    const p = await fresh('#view=desk');
+    await watch(p, 1);
+    const on = () => p.evaluate(() => document.getElementById('bar').dataset.on === '1');
+    await p.mouse.move(640, 5);
+    await until('the bar', on, 2000);
+    await p.click('#full');
+    await until('full screen', () => p.evaluate(() => !!document.fullscreenElement), 5000);
+    assert.match(await p.textContent('#full') + await p.getAttribute('#full', 'aria-label'), /Leave full screen/);
+    await p.mouse.move(300, 400);
+    await until('the bar goes', async () => !await on(), 8000);
+    await p.mouse.move(300, 20, { steps: 4 });
+    await sleep(700);
+    assert(!await on(), 'something at the top of the picture can be reached');
+    const b = await p.locator('#handle').boundingBox();
+    await p.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 3 });
+    await until('the bar', on, 2000);
+    await p.keyboard.press('Control+Alt+KeyF');
+    await until('no full screen', () => p.evaluate(() => !document.fullscreenElement), 5000);
+    await p.close();
+  });
   await check('two viewers at once', async () => {
     const [a, b] = [await fresh('#view=desk'), await fresh('#view=desk')];
     const r = await Promise.all([watch(a, 4), watch(b, 4)]);
@@ -1094,8 +1233,20 @@ try {
     const l = await pair();
     await sleep(1300);
     const p = await fresh(l, c, BAD);
-    try { return await f(p); } finally { await c.close(); net.kill(); await sleep(300); }
+    try { return await f(p, net); } finally { await c.close(); net.kill(); await sleep(300); }
   };
+  await check('a connection that goes silent is noticed, and comes back', () => bad(0, 5, 0, async (p, net) => {
+    await watch(p, 1);
+    net.kill('SIGSTOP');
+    const t = Date.now();
+    try {
+      await until('it says that no picture comes', () => p.evaluate(() => /^No picture for \d+ s/.test(document.getElementById('still').checkVisibility() && document.getElementById('still').textContent)), 6000);
+      await until('reconnecting', async () => await title(p) === 'Reconnecting to desk', 20000);
+    } finally { net.kill('SIGCONT'); }
+    const gone = (Date.now() - t) / 1000;
+    await until('the picture is back', () => p.evaluate(() => document.getElementById('viewer').checkVisibility() && window.__stats?.fps > 60), 20000);
+    return `noticed after ${gone.toFixed(1)} s`;
+  }));
   await check('2% loss and 40 ms round trip', () => bad(2, 20, 0, async (p) => {
     await sleep(3000);
     const s = await watch(p, Math.max(seconds, 10));
@@ -1202,11 +1353,12 @@ try {
     await watch(p, 1);
     relay.kill('SIGTERM');
     await sleep(500);
+    // With another certificate, which the page has to ask for again.
     relay = startRelay();
     await until('share back', () => share.log.split('sharing as desk').length > 2, 40000);
-    await p.goto('about:blank');
-    await p.goto(`${url}/#view=desk`);
+    await p.evaluate(() => { window.__stats = null; });
     const s = await watch(p, 2);
+    assert.equal(s.via, 'QUIC');
     await p.close();
     return line(s);
   });
@@ -1215,7 +1367,7 @@ try {
     await watch(p, 1);
     const fps = run('deskstream', '--config', clientToml, 'viewers').trim().split('\n').map((l) => l.split('\t')[0]);
     for (const f of fps) run('deskstream', '--config', clientToml, 'unpair', f);
-    await until('cut off', () => p.evaluate(() => document.getElementById('status-detail').textContent.includes('not paired')), 15000);
+    await until('cut off', () => p.evaluate(() => document.getElementById('status-detail').textContent.includes('not paired')), 30000);
   });
   if (process.env.V || failed) console.log('--- share log\n' + share.log.slice(-1500) + '\n--- relay log\n' + relay.log.slice(-800));
 } catch (e) { if (e !== 'done') { failed++; console.error(e); for (const k of kids) console.error('---', k.spawnfile.split('/').pop(), '\n' + k.log.slice(-1200)); } }

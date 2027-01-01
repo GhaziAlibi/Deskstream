@@ -42,20 +42,30 @@ fn code_file(dir: &Path, code: &str) -> PathBuf {
     dir.join("codes").join(wire::b64(h.as_ref()))
 }
 
-pub fn write_private(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        // Commands are often run as root while the relay runs as its own user.
-        if let Some(m) = path.parent().and_then(|p| std::fs::metadata(p).ok()) {
-            let _ = chown(&tmp, Some(m.uid()), Some(m.gid()));
+/// Replaces a file, or leaves it as it was, also when the disk is full or the power goes.
+pub fn write_private(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+    // A name of its own, as a command may write at the same time as the relay.
+    let tmp = path.with_extension(format!("{}.tmp", u64::from_le_bytes(wire::random())));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        f.write_all(data.as_ref())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, chown};
+            // Commands are often run as root while the relay runs as its own user.
+            if let Some(m) = path.parent().and_then(|p| std::fs::metadata(p).ok()) {
+                let _ = chown(&tmp, Some(m.uid()), Some(m.gid()));
+            }
         }
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(&tmp))).with_context(|| format!("cannot write {}", path.display()))
 }
 
 impl Store {
@@ -75,17 +85,27 @@ impl Store {
 
     pub fn all(&self) -> Result<Devices> {
         match std::fs::read_to_string(self.dir.join("devices.json")) {
-            Ok(t) => serde_json::from_str(&t).context("devices.json is corrupt"),
+            Ok(t) => serde_json::from_str(&t).with_context(|| {
+                let file = self.dir.join("devices.json");
+                format!("{} is damaged. Put back a copy of it, or delete it and let every computer join again", file.display())
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Devices::new()),
-            Err(e) => Err(e).context("cannot read devices.json"),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", self.dir.join("devices.json").display())),
         }
     }
 
     fn edit<T>(&self, f: impl FnOnce(&mut Devices) -> T) -> Result<T> {
         let _g = self.lock.lock().unwrap();
+        // And against commands, which are programs of their own. Let go when it is closed.
+        #[cfg(unix)]
+        let _dir = {
+            let d = std::fs::File::open(&self.dir)?;
+            d.lock()?;
+            d
+        };
         let mut d = self.all()?;
         let r = f(&mut d);
-        write_private(&self.dir.join("devices.json"), &serde_json::to_string_pretty(&d)?)?;
+        write_private(&self.dir.join("devices.json"), serde_json::to_string_pretty(&d)?)?;
         Ok(r)
     }
 
@@ -121,7 +141,7 @@ impl Store {
         const A: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         let raw: String = wire::random::<12>().iter().map(|b| A[(b & 31) as usize] as char).collect();
         let until = (SystemTime::now() + CODE_LIFE).duration_since(UNIX_EPOCH)?.as_secs();
-        write_private(&code_file(&self.dir, &raw), &format!("{until} {name}"))?;
+        write_private(&code_file(&self.dir, &raw), format!("{until} {name}"))?;
         Ok([&raw[..4], &raw[4..8], &raw[8..]].join("-"))
     }
 
@@ -156,7 +176,7 @@ impl Store {
     /// Lets new machines join without a code for a while.
     pub fn open_joining(&self) -> Result<()> {
         let until = (SystemTime::now() + CODE_LIFE).duration_since(UNIX_EPOCH)?.as_secs();
-        write_private(&self.dir.join("join-until"), &until.to_string())
+        write_private(&self.dir.join("join-until"), until.to_string())
     }
 
     fn joining_open(&self) -> bool {
@@ -173,7 +193,7 @@ impl Store {
         }
         if !self.joining_open() {
             let Some(code) = code else {
-                bail!("the server is not accepting new machines right now. On the server, run: deskstream-server allow");
+                bail!("the server is not accepting new computers right now. On the server, run: deskstream-server allow. With Docker: docker exec deskstream deskstream-server allow");
             };
             if self.take_code(code)? != ANY {
                 bail!("this code is for `deskstream enroll`");
@@ -270,6 +290,24 @@ mod tests {
         let again = s.new_code("desk").unwrap();
         s.redeem(&again, "k9").unwrap();
         assert!(!s.login_opens("desk"), "another machine under the same name has not agreed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_change_is_lost_between_programs() {
+        let dir = std::env::temp_dir().join(format!("ds-store-{}", wire::b64(&wire::random::<6>())));
+        // Two stores on one directory, as the relay and a command have.
+        let (a, b) = (Store::new(&dir).unwrap(), Store::new(&dir).unwrap());
+        a.open_joining().unwrap();
+        std::thread::scope(|t| {
+            for (s, who) in [(&a, "a"), (&b, "b")] {
+                t.spawn(move || (0..40).for_each(|i| drop(s.join(&format!("{who}{i}"), &format!("{who}{i}"), None).unwrap())));
+            }
+        });
+        assert_eq!(a.all().unwrap().len(), 80);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::write(dir.join("devices.json"), "").unwrap();
+        assert!(format!("{:#}", a.all().err().unwrap()).contains("devices.json is damaged"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
