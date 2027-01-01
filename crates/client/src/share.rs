@@ -863,6 +863,10 @@ fn media_thread(sh: Arc<Shared>, mut pipe: Pipe, tx: std_mpsc::SyncSender<Encode
                     scaled_at = Instant::now();
                 }
             }
+            // The last one may have left during the wait for the picture. Any codec would do for nobody.
+            if !sh.watched() {
+                break;
+            }
             let Some(codec) = sh.codecs().into_iter().find(|c| !broken.contains(c)) else {
                 if !broken.is_empty() && pipe.no_rest() {
                     broken.clear();
