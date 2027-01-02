@@ -67,7 +67,7 @@ impl Relay {
     }
 
     pub fn identity(&self) -> Result<Identity> {
-        self.state.lock().unwrap().identity()
+        self.state.lock().unwrap().identity(&self.url)
     }
 
     fn remembered(&self) -> state::Server {

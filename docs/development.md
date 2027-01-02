@@ -113,7 +113,7 @@ After a release, the two AUR packages in `deploy/aur` are built from it and upda
 ## Not tested yet
 
 - The driver for games, with a real game or with a program against cheating.
-- On Windows: switching displays, files, and the microphone with VB-CABLE.
+- On Windows: switching displays, one that is turned or unplugged, files, and the microphone with VB-CABLE.
 - Several displays on Wayland desktops other than KDE, and on KDE without control.
 - Recordings in QuickTime, Safari and the player of Windows, HEVC recorded from a real browser, and recordings of an hour or more.
 - The microphone in Safari, in a real call, and its echo through speakers.

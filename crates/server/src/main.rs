@@ -12,7 +12,7 @@ mod tls;
 
 use anyhow::{Context, Result, bail};
 use quinn::Runtime as _;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 const USAGE: &str = "\
 deskstream-server [--config FILE] COMMAND
@@ -89,10 +89,9 @@ fn main() -> Result<()> {
 async fn run(cfg: config::Config, store: store::Store) -> Result<()> {
     store.all()?;
     let tls = tls::setup(&cfg).await?;
-    let mut addr: SocketAddr = cfg.listen.parse().context("listen must look like [::]:443 or 0.0.0.0:443")?;
-    if addr.ip() == std::net::Ipv6Addr::UNSPECIFIED && std::net::UdpSocket::bind("[::1]:0").is_err() {
+    let addr = cfg.address()?;
+    if addr.is_ipv4() && cfg.listen.starts_with('[') {
         wire::log!("this system has no IPv6; listening on IPv4 only");
-        addr.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
     }
 
     let mut quic = quinn::ServerConfig::with_crypto(Arc::new(

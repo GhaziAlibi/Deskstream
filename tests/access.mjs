@@ -200,6 +200,17 @@ try {
     await until('files', () => p.evaluate(() => document.getElementById('folder').textContent.includes('Deskstream')));
     await p.close();
   });
+  await check('a PIN that was changed meanwhile opens nothing', async () => {
+    const p = await visit(me, '#view=desk');
+    await shows(p, 'unlock', 'Unlock desk');
+    deskstream(['pin'], '135790\n');
+    await enter(p, '246810');
+    await shows(p, 'unlock', 'After 9 more wrong tries');
+    await enter(p, '135790');
+    await plays(p);
+    await p.close();
+    deskstream(['pin'], '246810\n');
+  });
   await check('files are refused without the PIN', async () => {
     const p = await visit(me, '');
     const said = await p.evaluate(async () => {

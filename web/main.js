@@ -547,7 +547,7 @@ async function open(m, secret, more) {
   lastStats = null;
   over = false;
   if (files.of !== m.name) files.reset();
-  view = { id: ++visits, m, secret, canvas, w: 16, h: 9, held: new Set(), chain: Promise.resolve(), input: false, ...more };
+  view = { id: ++visits, m, secret, canvas, w: 16, h: 9, held: new Set(), releases: 0, chain: Promise.resolve(), input: false, ...more };
   const off = canvas.transferControlToOffscreen();
   const { port1, port2 } = new MessageChannel();
   view.port = port2;
@@ -1360,7 +1360,9 @@ const bytes = (type, ...vals) => {
   return b;
 };
 const emit = (b, fast = false) => { if (view?.input) send('input', { b, fast }); };
-const releaseAll = () => { ctrl.forget(); if (view?.held.size) { view.held.clear(); emit(Uint8Array.of(6)); } };
+const letGo = () => { ctrl.forget(); if (view?.held.size) { view.held.clear(); emit(Uint8Array.of(6)); } };
+/** For when the page may not hear of these keys again. So those that wait behind a paste must not go down after it. */
+const releaseAll = () => { if (view) view.releases++; letGo(); };
 
 /**
  * Windows reports AltGr as left Ctrl and then right Alt, and Ctrl+AltGr types nothing on Linux.
@@ -1495,7 +1497,9 @@ function key(e, down) {
 function pass(e, down, paste = false) {
   const v = view, code = KEYS[e.code];
   if (!v) return;
+  const { releases } = v;
   const go = () => {
+    if (down && (view !== v || v.releases !== releases)) return;
     const b = new Uint8Array(4);
     new DataView(b.buffer).setUint16(1, code);
     b[0] = 5;
@@ -1503,7 +1507,7 @@ function pass(e, down, paste = false) {
     v.held[down ? 'add' : 'delete'](code);
     emit(b);
     // macOS never reports the release of keys that were held together with Command.
-    if (!down && e.code.startsWith('Meta')) releaseAll();
+    if (!down && e.code.startsWith('Meta')) letGo();
   };
   if (!paste && !v.busy) return go();
   // Hand over the clipboard first; later keys wait their turn behind it.

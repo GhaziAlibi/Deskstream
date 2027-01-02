@@ -69,7 +69,7 @@ This cuts off whoever is watching for a moment.
 | `deskstream-server devices` | Lists the registered computers |
 | `deskstream-server remove NAME` | Takes one off, and cuts it off within a few seconds |
 
-All take `--config FILE`. The default is `/etc/deskstream/server.toml`.
+All take `--config FILE`. The default is `/etc/deskstream/server.toml`. For `start`, the file and the `state_dir` in it cannot be in a home folder or under `/tmp`, as the service does not see those.
 
 ## Let a computer join
 

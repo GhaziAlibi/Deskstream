@@ -58,8 +58,10 @@ pub fn offer(cfg: &Config, at: Vec<Server>) -> Result<Offer> {
         bail!("run `deskstream share start` once before pairing, so that this machine knows its name");
     }
     let t = trust::Trust::new(&cfg.dir);
+    // First, as a browser could not be added to a list that cannot be read.
+    let before = t.read()?.len();
     let (code, secret) = t.offer()?;
-    Ok(Offer { at, code, secret, before: t.all().len() })
+    Ok(Offer { at, code, secret, before })
 }
 
 impl Offer {

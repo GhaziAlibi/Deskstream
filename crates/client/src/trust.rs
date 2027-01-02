@@ -2,7 +2,7 @@
 //! `pair` and `unpair` commands reach a running `share`.
 
 use crate::{config::{keep_private, write_private}, pin::TRIES};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -87,7 +87,17 @@ impl Trust {
 
     /// An unreadable file means nobody is trusted.
     pub fn all(&self) -> Vec<Viewer> {
-        std::fs::read(self.file()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+        self.read().unwrap_or_default()
+    }
+
+    /// For what writes the list again: what cannot be read must not be written over.
+    pub fn read(&self) -> Result<Vec<Viewer>> {
+        let f = self.file();
+        match std::fs::read(&f) {
+            Ok(t) => serde_json::from_slice(&t).with_context(|| format!("{} is damaged. Put back a copy of it, or delete it and pair every browser again", f.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", f.display())),
+        }
     }
 
     pub fn role(&self, key: &[u8; 32]) -> Option<Role> {
@@ -100,7 +110,7 @@ impl Trust {
 
     pub fn add(&self, key: &[u8; 32], role: Role) -> Result<()> {
         let _g = self.lock();
-        let mut all = self.all();
+        let mut all = self.read()?;
         all.retain(|v| v.key() != *key);
         all.push(Viewer { key: wire::b64(key), added: now(), role, tries: 0 });
         keep_private(&self.file(), &serde_json::to_vec_pretty(&all)?)
@@ -108,7 +118,7 @@ impl Trust {
 
     pub fn remove(&self, fingerprint: &str) -> Result<bool> {
         let _g = self.lock();
-        let mut all = self.all();
+        let mut all = self.read()?;
         let n = all.len();
         all.retain(|v| wire::e2e::fingerprint(&v.key()) != fingerprint);
         keep_private(&self.file(), &serde_json::to_vec_pretty(&all)?)?;
@@ -117,7 +127,7 @@ impl Trust {
 
     fn edit_tries(&self, key: &[u8; 32], f: impl FnOnce(u32) -> u32) -> Result<Option<u32>> {
         let _g = self.lock();
-        let mut all = self.all();
+        let mut all = self.read()?;
         let Some(v) = all.iter_mut().find(|v| v.key() == *key) else { return Ok(None) };
         let before = v.tries;
         v.tries = f(before);
@@ -192,7 +202,7 @@ impl Trust {
             links.push(wire::e2e::pair_id(&o.secret));
         }
         let _g = self.lock();
-        let (guests, owners): (Vec<_>, Vec<_>) = self.all().into_iter().partition(|v| v.role == Role::Guest);
+        let (guests, owners): (Vec<_>, Vec<_>) = self.read()?.into_iter().partition(|v| v.role == Role::Guest);
         if !guests.is_empty() {
             keep_private(&self.file(), &serde_json::to_vec_pretty(&owners)?)?;
         }
@@ -290,6 +300,20 @@ mod tests {
         t.add(&[5; 32], Role::Owner).unwrap();
         assert!(t.all().len() == 1 && t.role(&[5; 32]) == Some(Role::Owner) && t.role(&[6; 32]).is_none());
         assert!(t.remove(&wire::e2e::fingerprint(&[5; 32])).unwrap() && t.role(&[5; 32]).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_kept() {
+        let dir = std::env::temp_dir().join(format!("ds-kept-{}", wire::b64(&wire::random::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Trust::new(&dir);
+        t.add(&[1; 32], Role::Owner).unwrap();
+        let half = &std::fs::read(t.file()).unwrap()[..20];
+        std::fs::write(t.file(), half).unwrap();
+        assert!(t.all().is_empty() && t.role(&[1; 32]).is_none(), "nobody is trusted");
+        assert!(t.add(&[2; 32], Role::Owner).is_err() && t.remove("x").is_err() && t.take_try(&[1; 32]).is_err() && t.end_guests().is_err());
+        assert_eq!(std::fs::read(t.file()).unwrap(), half);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

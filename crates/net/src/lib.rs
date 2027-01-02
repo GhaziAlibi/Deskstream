@@ -202,6 +202,10 @@ pub fn parse(address: &str) -> Result<(String, bool)> {
         bail!("the address must start with https:// or be just an IP or a name");
     }
     let host = u.host_str().context("the address has no host")?;
+    // No host is called that, and the window puts the address in a command line on Windows.
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)) {
+        bail!("{address} is not an address");
+    }
     // A public name can have a real certificate, so a bad one there is a warning sign.
     let own = !matches!(u.host(), Some(url::Host::Domain(d)) if d.contains('.') && !d.ends_with(".local") && !d.ends_with(".lan"));
     let port = u.port().unwrap_or(if own && !address.contains("://") { DEFAULT_PORT } else { 443 });
@@ -335,7 +339,8 @@ async fn open(server: &str, pin: Option<Pin>, max_mbps: u32) -> Result<Conn> {
     checked(way.connect().await?, &way, pinned)
 }
 
-/// Signing for another domain would let one relay log in to another in our name.
+/// Signing for another domain would let one relay log in to another in our name. One with a pinned key
+/// may call itself anything, as it is the only one that knows the key we sign with there.
 fn checked(c: Conn, way: &Way, pinned: bool) -> Result<Conn> {
     if !pinned && !c.domain.eq_ignore_ascii_case(&way.host) {
         bail!("the server at {} calls itself {}; change `domain` in its server.toml", way.host, c.domain);
@@ -637,5 +642,9 @@ mod tests {
             assert_eq!(parse(a).unwrap(), (url.to_string(), own), "{a}");
         }
         assert!(parse("http://x").is_err());
+        for bad in ["a.example&calc", "a.example\"&calc", "a.example;x", "$(x)", "`x`", "a'b"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse("my_pc").unwrap().0, "https://my_pc:8443");
     }
 }
