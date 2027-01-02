@@ -43,8 +43,13 @@ const calls = () => readFileSync(process.env.PORTAL, 'utf8');
 try {
   assert(process.env.PORTAL, 'run this through tests/portal/desktop.sh');
   writeFileSync(relayToml, `domain = "127.0.0.1"\nlisten = "[::]:${PORT}"\nself_signed = true\nstate_dir = "${dir}/state"\n`);
-  const relay = start('relay', bin('deskstream-server'), ['--config', relayToml, 'run']);
-  const key = (await until('relay', () => relay.log.match(/server_key = "(.+)"/)))[1];
+  const startRelay = async () => {
+    const r = start('relay', bin('deskstream-server'), ['--config', relayToml, 'run']);
+    await until('relay', () => /server_key = "(.+)"/.test(r.log));
+    return r;
+  };
+  let relay = await startRelay();
+  const key = relay.log.match(/server_key = "(.+)"/)[1];
   const code = run(bin('deskstream-server'), ['--config', relayToml, 'enroll', 'desk']).match(/[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}/)[0];
   run(bin('deskstream'), ['--config', clientToml, 'enroll', URL_, code, '--server-key', key]);
   writeFileSync(clientToml, readFileSync(clientToml, 'utf8').replace('enabled = false', 'enabled = true').replace('allow_input = false', 'allow_input = true').replace('clipboard = false', 'clipboard = true').replace('"auto"', '"software"'));
@@ -55,7 +60,7 @@ try {
   };
   await startShare();
   const pair = start('pair', bin('deskstream'), ['--config', clientToml, 'pair']);
-  const link = (await until('link', () => pair.log.match(/https:\S+#pair=\S+/)))[0];
+  const pairing = (await until('code', () => pair.log.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/)))[0];
   await sleep(1000);
 
   // An X server as large as the first window, itself a window of the shared desktop. Without a
@@ -69,15 +74,47 @@ try {
   const hands = async (...lines) => { let r; for (const l of lines) { hand.stdin.write(`${l}\n`); r = (await said.next()).value; } return r; };
 
   const heard = join(dir, 'heard.raw');
-  const open = async (args, env) => {
-    const from = share.log.length;
-    const v = start('view', bin('deskstream-view'), ['--state', join(dir, 'view.json'), ...args], { ...x, ...env });
-    await until('watching', () => share.log.slice(from).includes('is watching')).catch((e) => { throw new Error(e.message + v.log); });
-    return v;
+  const open = (args, env) => start('view', bin('deskstream-view'), ['--state', join(dir, 'view.json'), ...args], { ...x, ...env });
+  const focus = async () => {
+    await until('the window', () => hands('focus')).catch((e) => { throw new Error(`${e.message}: ${hand.log} ${v.log} ${x11.log}`); });
+    // It is found before it can take the keyboard.
+    await sleep(300);
+    await hands('focus');
   };
-  let v = await open([link], { SDL_AUDIO_DRIVER: 'disk', SDL_AUDIO_DISK_OUTPUT_FILE: heard });
-  await until('the window', () => hands('focus')).catch((e) => { throw new Error(`${e.message}: ${hand.log} ${v.log} ${x11.log}`); });
-  await sleep(1000);
+  const watching = async (f, ms) => {
+    const from = share.log.length;
+    await f();
+    await until('watching', () => share.log.slice(from).includes('is watching'), ms).catch((e) => { throw new Error(e.message + v.log); });
+  };
+  const ENTER = 28, TAB = 15, CTRL = 29, ALT = 56;
+  const press = (...k) => hands(...k.map((k) => `key ${k} 1`), ...[...k].reverse().map((k) => `key ${k} 0`));
+  /** By the clipboard, as the keys would depend on the layout. */
+  const write = async (t) => { await hands(`copy ${JSON.stringify(t)}`); await press(CTRL, 47); await sleep(200); };
+  /** Without a pause. */
+  const type = (t) => hands(...[...t].map((c) => c === ' ' ? 57 : [[16, 'qwertyuiop'], [30, 'asdfghjkl'], [44, 'zxcvbnm']].map(([n, row]) => row.includes(c) && n + row.indexOf(c)).find(Boolean)).flatMap((k) => [`key ${k} 1`, `key ${k} 0`]));
+  const leaves = () => press(CTRL, ALT, 16);
+  const ended = () => Promise.race([v.over, sleep(3000).then(() => 'still there')]);
+  let v;
+  await check('a computer is added with its code', async () => {
+    v = open([], { SDL_AUDIO_DRIVER: 'disk', SDL_AUDIO_DISK_OUTPUT_FILE: heard });
+    await focus();
+    await watching(async () => {
+      await sleep(300);
+      await write(`127.0.0.1:${PORT}`);
+      await press(TAB);
+      await write(pairing);
+      await press(ENTER);
+      // The server is new, and Enter alone must not trust it.
+      await sleep(1000);
+      await press(ENTER);
+      await sleep(300);
+      assert(!share.log.includes('is watching'));
+      await press(TAB);
+      await press(ENTER);
+    });
+    await sleep(1000);
+  });
+  if (failed) throw new Error('no computer to try the rest with');
   /** What the shared desktop got from something done in the window. */
   const does = async (what, lines, wanted) => {
     const from = calls().length;
@@ -155,26 +192,54 @@ try {
   await check('leaving lets go of everything', async () => {
     await does('held', ['key 42 1'], /key 42 1/);
     await does('released', ['key 29 1', 'key 56 1', 'key 16 1', 'key 16 0', 'key 56 0', 'key 29 0', 'key 42 0'], /key 42 0/);
-    assert.equal(await Promise.race([v.over, sleep(3000).then(() => 'still there')]), 0);
   });
-  await check('leaving while the PIN is asked for again', async () => {
+  await check('the list opens it again', async () => {
+    await sleep(700);
+    await watching(() => hands('move 600 130', 'button 1 1', 'button 1 0'));
+    await sleep(500);
+    await leaves();
+    await sleep(500);
+    await press(CTRL, 16);
+    assert.equal(await ended(), 0);
+  });
+  await check('the PIN is asked for again in the window', async () => {
     const pin = async (args, input) => {
       share.kill(); await share.over;
       run(bin('deskstream'), ['--config', clientToml, 'pin', ...args], { input });
       await startShare();
     };
-    v = await open([]);
+    await watching(() => { v = open([URL_, 'desk']); });
+    await focus();
     await pin([], '482915\n482915\n');
-    await until('the question', () => v.log.includes('PIN of desk'), 15000);
-    await until('the window', () => hands('focus'));
-    await hands('key 29 1', 'key 56 1', 'key 16 1', 'key 16 0', 'key 56 0', 'key 29 0');
-    const end = await Promise.race([v.over, sleep(3000).then(() => 'still there')]);
+    // It is asked for as soon as the connection is back.
+    await watching(async () => { await sleep(4000); await write('482915'); await press(ENTER); });
+    await pin(['--remove']);
+    await pin([], '482915\n482915\n');
+    await sleep(4000);
+    await leaves();
+    const end = await ended();
     await pin(['--remove']);
     assert.equal(end, 0);
   });
+  await check('a login, typed as fast as a password manager does', async () => {
+    const before = readFileSync(relayToml, 'utf8');
+    writeFileSync(relayToml, before + run(bin('deskstream'), ['password', 'me'], { input: 'correct horse\n' }));
+    relay.kill(); await relay.over;
+    relay = await startRelay();
+    await until('share is back', () => share.log.slice(share.log.lastIndexOf('sharing as desk') - 200).includes('sharing as desk'), 15000);
+    v = open([URL_]);
+    await focus();
+    await sleep(1000);
+    await type('me'); await press(TAB); await type('wrong'); await press(ENTER);
+    await sleep(2500);
+    for (const t of ['me', 'correct horse']) { await type(t); await press(ENTER); }
+    await until('the login is kept', () => /"cookie": *"[^"]/.test(readFileSync(join(dir, 'view.json'), 'utf8')), 6000);
+    await press(CTRL, 16);
+    assert.equal(await ended(), 0, v.log);
+  });
   await check('a Wayland window', async () => {
     const file = join(dir, 'w.png');
-    v = await open(['--picture', file, '--statistics'], { SDL_VIDEO_DRIVER: 'wayland' });
+    v = open(['--picture', file, '--statistics'], { SDL_VIDEO_DRIVER: 'wayland' });
     assert.equal(await Promise.race([v.over, sleep(8000).then(() => 'still there')]), 0, v.log);
     assert(existsSync(file));
     return v.log.match(/.*fps.*/)?.[0];

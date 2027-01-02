@@ -6,7 +6,6 @@
 mod app;
 mod autostart;
 mod command;
-mod glyph;
 mod icon;
 mod jobs;
 mod list;
@@ -17,6 +16,7 @@ mod watch;
 
 use anyhow::{Context, Result, bail};
 use eframe::egui;
+use look::glyph;
 use std::{fs::File, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
 
 const USAGE: &str = "\

@@ -5,7 +5,7 @@ use eframe::egui::{Align, Layout, Rect, Sense, Ui, emath::easing, vec2};
 
 /// How long a line takes to open or close, in seconds.
 const TIME: f64 = 0.18;
-pub const HEIGHT: f32 = 54.0;
+const HEIGHT: f32 = theme::LINE;
 
 struct Line<T> {
     id: String,

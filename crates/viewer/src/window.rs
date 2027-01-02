@@ -1,29 +1,33 @@
-//! The window: shows pictures as soon as they are there, and passes on what is typed and clicked.
+//! The window: first the computers there are, then the one that was opened.
 
 use crate::{
-    Look,
-    keys,
-    link::{Fresh, Offer, Stats, ToNet, ToWindow, Ui, tell},
+    Opt,
+    ask::{Asks, Question},
+    link::Visit,
+    paint::Paint,
+    relay::{self, Machine, Relay, Shared},
+    start::{Act, News, Questions, Start},
+    view::{Do, View},
 };
 use anyhow::{Result, bail};
+use egui::{Pos2, Vec2, pos2, vec2};
 use sdl3_sys::everything::*;
 use std::{
     ffi::{CStr, CString},
-    path::PathBuf,
+    path::Path,
     ptr::null_mut,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        mpsc::Receiver,
+        mpsc,
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::UnboundedSender;
-use wire::msg::{Display, ToHost};
+use tokio::{runtime::Runtime, task::{AbortHandle, JoinHandle}};
 
-/// How long the machine gets to take over the clipboard before the keys that paste it.
-const PASTE: Duration = Duration::from_millis(120);
-const HELP: &str = "Ctrl+Alt with: F full screen, G capture the mouse, D next display, S statistics, Q leave";
+const TITLE: &str = "Deskstream Viewer";
+/// How often the servers are asked while somebody looks at the list.
+const LOOK: Duration = Duration::from_secs(20);
 
 static WAKE: AtomicU32 = AtomicU32::new(0);
 static WAKING: AtomicBool = AtomicBool::new(false);
@@ -56,114 +60,16 @@ pub fn init() {
     }
 }
 
-/// Where the picture goes in the window, as large as it fits: left, top, width, height.
-fn fit((w, h): (f32, f32), (pw, ph): (f32, f32)) -> (f32, f32, f32, f32) {
-    let s = (w / pw).min(h / ph);
-    let (a, b) = ((pw * s).round().min(w), (ph * s).round().min(h));
-    (((w - a) / 2.0).floor(), ((h - b) / 2.0).floor(), a, b)
+/// The window itself, and what draws in it.
+pub struct Screen {
+    pub win: *mut SDL_Window,
+    pub ren: *mut SDL_Renderer,
+    pub full: bool,
+    largest: usize,
 }
 
-/// The place on the machine's screen under a point of the window.
-fn place(r: (f32, f32, f32, f32), x: f32, y: f32) -> (u16, u16) {
-    let f = |v: f32, from: f32, size: f32| (((v - from) / size.max(1.0)).clamp(0.0, 1.0) * 65535.0).round() as u16;
-    (f(x, r.0, r.2), f(y, r.1, r.3))
-}
-
-/// What is held on the machine, so that nothing stays held.
-#[derive(Default)]
-struct Hands {
-    keys: Vec<u16>,
-    buttons: Vec<u8>,
-    /// Parts of a step of the captured mouse and of the wheel that are too small to send yet.
-    rest: (f32, f32),
-    scroll: (f32, f32),
-}
-
-impl Hands {
-    fn key(&mut self, code: u16, down: bool, repeat: bool) -> Option<Vec<u8>> {
-        let held = self.keys.contains(&code);
-        // What was let go here already, or went down in another window, is not the machine's business.
-        if !down && !held || repeat && !held {
-            return None;
-        }
-        self.keys.retain(|k| *k != code);
-        if down {
-            self.keys.push(code);
-        }
-        Some(keys::key(code, down, repeat))
-    }
-
-    fn button(&mut self, which: u8, down: bool, at: Option<(u16, u16)>) -> Option<Vec<u8>> {
-        if !down && !self.buttons.contains(&which) {
-            return None;
-        }
-        self.buttons.retain(|b| *b != which);
-        if down {
-            self.buttons.push(which);
-        }
-        Some(keys::button(which, down, at))
-    }
-
-    fn whole(rest: &mut (f32, f32), x: f32, y: f32) -> Option<(i16, i16)> {
-        let (x, y) = (rest.0 + x, rest.1 + y);
-        let (a, b) = (x.trunc().clamp(-32000.0, 32000.0), y.trunc().clamp(-32000.0, 32000.0));
-        *rest = (x.fract(), y.fract());
-        (a != 0.0 || b != 0.0).then_some((a as i16, b as i16))
-    }
-
-    fn moved_by(&mut self, x: f32, y: f32) -> Option<Vec<u8>> {
-        Self::whole(&mut self.rest, x, y).map(|(x, y)| keys::moved_by(x, y))
-    }
-
-    /// In notches, right and up being positive as SDL has it.
-    fn wheel(&mut self, x: f32, y: f32) -> Option<Vec<u8>> {
-        Self::whole(&mut self.scroll, x * 120.0, -y * 120.0).map(|(x, y)| keys::wheel(x, y))
-    }
-
-    fn release(&mut self) -> Option<Vec<u8>> {
-        let any = !self.keys.is_empty() || !self.buttons.is_empty();
-        self.keys.clear();
-        self.buttons.clear();
-        any.then(|| keys::RELEASE_ALL.to_vec())
-    }
-}
-
-struct Texture {
-    raw: *mut SDL_Texture,
-    w: i32,
-    h: i32,
-    planes: usize,
-}
-
-pub struct Window {
-    win: *mut SDL_Window,
-    ren: *mut SDL_Renderer,
-    tex: Option<Texture>,
-    /// Of the machine's screen.
-    size: (u16, u16),
-    net: UnboundedSender<ToNet>,
-    offer: Offer,
-    displays: (Vec<Display>, usize),
-    hands: Hands,
-    full: bool,
-    captured: bool,
-    /// The clipboard as both sides have it.
-    clip: String,
-    notice: Option<(String, Instant)>,
-    /// Why there is no connection right now.
-    away: Option<String>,
-    stats: Stats,
-    /// Time to decode a picture, in milliseconds.
-    decoding: f64,
-    playing: String,
-    show_stats: bool,
-    /// Pictures shown since the last statistics, and how many that is each second.
-    shown: (u32, Instant, f64),
-    leaving: bool,
-}
-
-impl Window {
-    fn open(offer: Offer, full: bool, net: UnboundedSender<ToNet>) -> Result<Self> {
+impl Screen {
+    fn open(title: &str, full: bool) -> Result<Self> {
         // SAFETY: plain calls on the main thread, with errors checked.
         unsafe {
             if !SDL_InitSubSystem(SDL_INIT_VIDEO) {
@@ -171,58 +77,35 @@ impl Window {
             }
             WAKE.store(SDL_RegisterEvents(1), Relaxed);
             let (mut win, mut ren) = (null_mut(), null_mut());
-            let title = CString::new(format!("{} - Deskstream", offer.name)).unwrap_or_default();
             let mut flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
             if full {
                 flags |= SDL_WINDOW_FULLSCREEN;
             }
-            if !SDL_CreateWindowAndRenderer(title.as_ptr(), 1280, 720, flags, &mut win, &mut ren) {
+            // Where the window is measured in pixels, as on Windows, those may be small.
+            let scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()).clamp(1.0, 4.0);
+            let size = |n: f32| (n * scale) as i32;
+            let title = CString::new(title).unwrap_or_default();
+            if !SDL_CreateWindowAndRenderer(title.as_ptr(), size(1280.0), size(720.0), flags, &mut win, &mut ren) {
                 bail!("cannot open a window: {}", error());
             }
+            SDL_SetWindowMinimumSize(win, size(480.0), size(320.0));
             // Waiting for the screen would only make pictures older.
             SDL_SetRenderVSync(ren, SDL_RENDERER_VSYNC_DISABLED);
             SDL_SetWindowKeyboardGrab(win, full);
-            Ok(Self {
-                win,
-                ren,
-                tex: None,
-                size: (16, 9),
-                net,
-                offer,
-                displays: (vec![], 0),
-                hands: Hands::default(),
-                full,
-                captured: false,
-                clip: String::new(),
-                notice: Some((HELP.into(), Instant::now())),
-                away: None,
-                stats: Stats::default(),
-                decoding: 0.0,
-                playing: String::new(),
-                show_stats: false,
-                shown: (0, Instant::now(), 0.0),
-                leaving: false,
-            })
+            let mut icon = look::icon::draw(64, look::icon::Look::On);
+            let s = SDL_CreateSurfaceFrom(64, 64, SDL_PIXELFORMAT_RGBA32, icon.as_mut_ptr().cast(), 64 * 4);
+            if !s.is_null() {
+                // SDL copies it.
+                SDL_SetWindowIcon(win, s);
+                SDL_DestroySurface(s);
+            }
+            let largest = SDL_GetNumberProperty(SDL_GetRendererProperties(ren), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 2048).clamp(2048, 8192) as usize;
+            Ok(Self { win, ren, full, largest })
         }
-    }
-
-    fn send(&self, m: ToNet) {
-        let _ = self.net.send(m);
-    }
-
-    /// Input that must arrive.
-    fn input(&self, b: Option<Vec<u8>>) {
-        if let Some(b) = b.filter(|_| self.offer.input) {
-            self.send(ToNet::Send(b));
-        }
-    }
-
-    fn say(&mut self, t: impl Into<String>) {
-        self.notice = Some((t.into(), Instant::now()));
     }
 
     /// Size of the window in pixels, and how many of those a unit of the mouse's position is.
-    fn room(&self) -> ((f32, f32), f32) {
+    pub fn room(&self) -> ((f32, f32), f32) {
         let (mut w, mut h) = (0, 0);
         // SAFETY: both pointers are valid.
         let density = unsafe {
@@ -232,270 +115,82 @@ impl Window {
         ((w.max(1) as f32, h.max(1) as f32), if density > 0.0 { density } else { 1.0 })
     }
 
-    fn at(&self, x: f32, y: f32) -> (u16, u16) {
-        let (room, d) = self.room();
-        place(fit(room, (self.size.0 as f32, self.size.1 as f32)), x * d, y * d)
-    }
-
-    fn capture(&mut self, on: bool) {
-        self.captured = on;
+    /// How many pixels a unit of text and controls is.
+    pub fn scale(&self) -> f32 {
         // SAFETY: the window is open.
-        unsafe {
-            SDL_SetWindowRelativeMouseMode(self.win, on);
-            SDL_SetWindowKeyboardGrab(self.win, on || self.full);
-        }
+        let s = unsafe { SDL_GetWindowDisplayScale(self.win) };
+        if s > 0.0 { s } else { 1.0 }
     }
 
-    /// What Ctrl+Alt and a key do here. `false`: the machine gets the key.
-    fn shortcut(&mut self, k: SDL_Scancode) -> bool {
-        match k {
-            SDL_SCANCODE_F => {
-                self.full = !self.full;
-                // SAFETY: the window is open.
-                unsafe {
-                    SDL_SetWindowFullscreen(self.win, self.full);
-                    SDL_SetWindowKeyboardGrab(self.win, self.full || self.captured);
-                }
-            }
-            SDL_SCANCODE_G if self.offer.input => self.capture(!self.captured),
-            SDL_SCANCODE_D => {
-                let (list, current) = &self.displays;
-                if list.len() > 1 {
-                    self.send(tell(&ToHost::Display { id: (current + 1) % list.len() }));
-                } else {
-                    self.say("This machine has one display.");
-                }
-            }
-            SDL_SCANCODE_S => self.show_stats = !self.show_stats,
-            SDL_SCANCODE_Q => self.leaving = true,
-            // The desktop here keeps Ctrl+Alt+Del for itself.
-            SDL_SCANCODE_END if self.offer.attention => self.send(tell(&ToHost::Attention)),
-            _ => return false,
-        }
-        // The machine has seen Ctrl and Alt go down.
-        let r = self.hands.release();
-        self.input(r);
-        true
+    /// In the units of text and controls.
+    pub fn size(&self) -> Vec2 {
+        let ((w, h), _) = self.room();
+        vec2(w, h) / self.scale()
     }
 
-    /// Hands over the clipboard before the keys that paste it.
-    fn paste(&mut self) {
-        // SAFETY: SDL returns a text that is ours to free.
-        let text = unsafe {
-            let p = SDL_GetClipboardText();
-            if p.is_null() {
-                return;
-            }
-            let t = CStr::from_ptr(p).to_string_lossy().into_owned();
-            SDL_free(p.cast());
-            t
-        };
-        if !text.is_empty() && text != self.clip && text.len() < 200_000 {
-            self.clip = text.clone();
-            self.send(tell(&ToHost::Clip { text }));
-            self.send(ToNet::Wait(PASTE));
-        }
+    /// From the units of the mouse's position to those of text and controls.
+    pub fn point(&self, x: f32, y: f32) -> Pos2 {
+        let f = self.room().1 / self.scale();
+        pos2(x * f, y * f)
     }
 
-    fn event(&mut self, e: &SDL_Event) {
-        // SAFETY: the type says which part of the union is filled in.
-        unsafe {
-            match SDL_EventType(e.r#type) {
-                SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED => self.leaving = true,
-                SDL_EVENT_WINDOW_FOCUS_LOST => {
-                    let r = self.hands.release();
-                    self.input(r);
-                    if self.captured {
-                        self.capture(false);
-                    }
-                }
-                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
-                    let k = e.key;
-                    let held = |m: SDL_Keymod| (k.r#mod.0 & m.0) != 0;
-                    if k.down && !k.repeat && held(SDL_KMOD_CTRL) && held(SDL_KMOD_ALT) && self.shortcut(k.scancode) {
-                        return;
-                    }
-                    if k.down && !k.repeat && k.scancode == SDL_SCANCODE_V && self.offer.clipboard && held(SDL_KMOD_CTRL) {
-                        self.paste();
-                    }
-                    if let Some(c) = keys::code(k.scancode) {
-                        let b = self.hands.key(c, k.down, k.repeat);
-                        self.input(b);
-                    }
-                }
-                SDL_EVENT_MOUSE_MOTION if self.offer.input => {
-                    let m = e.motion;
-                    let b = if self.captured { self.hands.moved_by(m.xrel, m.yrel) } else { Some(keys::moved(self.at(m.x, m.y))) };
-                    if let Some(b) = b {
-                        self.send(ToNet::Fast(b));
-                    }
-                }
-                SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
-                    let b = e.button;
-                    let at = (!self.captured).then(|| self.at(b.x, b.y));
-                    if let Some(which) = keys::which(b.button) {
-                        let b = self.hands.button(which, b.down, at);
-                        self.input(b);
-                    }
-                }
-                SDL_EVENT_MOUSE_WHEEL => {
-                    let w = e.wheel;
-                    let b = self.hands.wheel(w.x, w.y);
-                    self.input(b);
-                }
-                _ => {}
-            }
-        }
+    pub fn largest_texture(&self) -> usize {
+        self.largest
     }
 
-    /// Something from the network. Whether it is over, and why.
-    fn hear(&mut self, m: ToWindow) -> Option<Option<String>> {
-        match m {
-            ToWindow::Offer(o) => self.offer = o,
-            ToWindow::Control(on) => {
-                if !on && self.captured {
-                    self.capture(false);
-                }
-                self.offer.input = on;
-            }
-            ToWindow::Displays(list, current) => {
-                if self.displays.0.len() > 1 && self.displays.1 != current
-                    && let Some(d) = list.get(current)
-                {
-                    self.say(format!("Display {} of {}, {}x{}", current + 1, list.len(), d.width, d.height));
-                }
-                self.displays = (list, current);
-            }
-            ToWindow::Clip(t) => {
-                if let Ok(c) = CString::new(t.clone()) {
-                    // SAFETY: SDL copies the text.
-                    unsafe { SDL_SetClipboardText(c.as_ptr()) };
-                    self.clip = t;
-                }
-            }
-            ToWindow::Notice(t) => self.say(t),
-            ToWindow::Again(why) => {
-                self.away = why.map(|w| format!("Connecting again: {w}"));
-                // The machine lets go of everything when a viewer is gone.
-                self.hands.release();
-            }
-            // Until it was right, as nothing else happens before.
-            ToWindow::Pin => self.away = Some("Type the PIN in the terminal where you started this program.".into()),
-            ToWindow::Stats(s) => {
-                self.stats = s;
-                let t = self.shown.1.elapsed().as_secs_f64();
-                self.shown = (0, Instant::now(), self.shown.0 as f64 / t.max(0.001));
-            }
-            ToWindow::End(why) => return Some(why),
-        }
-        None
+    pub fn set_full(&mut self, on: bool) {
+        self.full = on;
+        // SAFETY: the window is open.
+        unsafe { SDL_SetWindowFullscreen(self.win, on) };
     }
 
-    /// Hands a picture to the graphics card.
-    fn load(&mut self, f: &Fresh) -> Result<()> {
-        let p = &f.picture;
-        self.size = (f.size.0.min(p.w as u16), f.size.1.min(p.h as u16));
-        self.playing = format!("{:?} with {}", f.codec, f.decoder);
-        // Without what the encoder added at the edges, which would shine through.
-        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        // SAFETY: the planes are at least as large as the texture, which was made for this size and format.
-        unsafe {
-            if self.tex.as_ref().is_none_or(|t| (t.w, t.h, t.planes) != (w, h, p.planes.len())) {
-                if let Some(t) = self.tex.take() {
-                    SDL_DestroyTexture(t.raw);
-                }
-                let props = SDL_CreateProperties();
-                let format = if p.planes.len() == 2 { SDL_PIXELFORMAT_NV12 } else { SDL_PIXELFORMAT_IYUV };
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT709_LIMITED.0 as i64);
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, format.0 as i64);
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING.0 as i64);
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w as i64);
-                SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h as i64);
-                let raw = SDL_CreateTextureWithProperties(self.ren, props);
-                SDL_DestroyProperties(props);
-                if raw.is_null() {
-                    bail!("cannot show pictures: {}", error());
-                }
-                self.tex = Some(Texture { raw, w, h, planes: p.planes.len() });
-            }
-            let t = self.tex.as_ref().unwrap().raw;
-            let ok = match p.planes[..] {
-                [y, uv] => SDL_UpdateNVTexture(t, std::ptr::null(), y.0, y.1, uv.0, uv.1),
-                [y, u, v] => SDL_UpdateYUVTexture(t, std::ptr::null(), y.0, y.1, u.0, u.1, v.0, v.1),
-                _ => bail!("unknown kind of picture"),
-            };
-            if !ok {
-                bail!("cannot show pictures: {}", error());
-            }
-        }
-        Ok(())
+    /// Whether shortcuts of this desktop go to the machine too.
+    pub fn grab(&self, on: bool) {
+        // SAFETY: the window is open.
+        unsafe { SDL_SetWindowKeyboardGrab(self.win, on) };
     }
 
-    fn lines(&self, stats: bool) -> Vec<String> {
-        let mut l = vec![];
-        if stats {
-            let s = &self.stats;
-            l.push(format!("{:.0} fps, {}x{}, {}, {:.1} ms each", self.shown.2, self.size.0, self.size.1, self.playing, self.decoding));
-            l.push(format!("{:.1} Mbps over {}, round trip {:.0} ms, queue {:.0} ms", s.mbps, s.via, s.rtt, s.delay));
-            l.push(format!("lost {}, repaired {}", s.lost, s.repaired));
-        }
-        l
+    fn title(&self, t: &str) {
+        let t = CString::new(t).unwrap_or_default();
+        // SAFETY: SDL copies the text.
+        unsafe { SDL_SetWindowTitle(self.win, t.as_ptr()) };
     }
 
-    /// Draws everything. `file`: also saves it there, without the texts.
-    fn draw(&mut self, file: Option<&PathBuf>) -> Result<()> {
-        let (room, density) = self.room();
-        let (x, y, w, h) = fit(room, (self.size.0 as f32, self.size.1 as f32));
-        // SAFETY: all pointers are valid, and SDL copies the texts.
+    fn clear(&self) {
+        // SAFETY: the window is open.
         unsafe {
             SDL_SetRenderDrawColor(self.ren, 0, 0, 0, 255);
             SDL_RenderClear(self.ren);
-            if let Some(t) = &self.tex {
-                SDL_RenderTexture(self.ren, t.raw, std::ptr::null(), &SDL_FRect { x, y, w, h });
-            }
-            if let Some(f) = file {
-                let s = SDL_RenderReadPixels(self.ren, std::ptr::null());
-                let name = CString::new(f.as_os_str().as_encoded_bytes())?;
-                let ok = !s.is_null() && SDL_SavePNG(s, name.as_ptr());
-                SDL_DestroySurface(s);
-                if !ok {
-                    bail!("cannot save the picture: {}", error());
-                }
-            }
-            let mut lines = self.lines(self.show_stats);
-            lines.extend(self.away.clone());
-            lines.extend(self.notice.iter().map(|n| n.0.clone()));
-            if !lines.is_empty() {
-                // The letters are 8 pixels wide and high.
-                let scale = (density * 1.5).round().max(1.0);
-                let wide = (room.0 / scale / 8.0) as usize;
-                SDL_SetRenderScale(self.ren, scale, scale);
-                SDL_SetRenderDrawBlendMode(self.ren, SDL_BLENDMODE_BLEND);
-                let mut row = 4.0;
-                for l in lines.iter().flat_map(|l| wrap(l, wide.saturating_sub(2).max(8))) {
-                    SDL_SetRenderDrawColor(self.ren, 0, 0, 0, 190);
-                    SDL_RenderFillRect(self.ren, &SDL_FRect { x: 4.0, y: row, w: l.len() as f32 * 8.0 + 8.0, h: 14.0 });
-                    SDL_SetRenderDrawColor(self.ren, 255, 255, 255, 255);
-                    let text = CString::new(l).unwrap_or_default();
-                    SDL_RenderDebugText(self.ren, 8.0, row + 3.0, text.as_ptr());
-                    row += 14.0;
-                }
-                SDL_SetRenderScale(self.ren, 1.0, 1.0);
-            }
-            SDL_RenderPresent(self.ren);
+        }
+    }
+
+    fn show(&self) {
+        // SAFETY: the window is open.
+        unsafe { SDL_RenderPresent(self.ren) };
+    }
+
+    /// What was drawn, as a file.
+    fn save(&self, file: &Path) -> Result<()> {
+        let name = CString::new(file.as_os_str().as_encoded_bytes())?;
+        // SAFETY: all pointers are valid, and SDL allows the surface to be null where it is freed.
+        let ok = unsafe {
+            let s = SDL_RenderReadPixels(self.ren, std::ptr::null());
+            let ok = !s.is_null() && SDL_SavePNG(s, name.as_ptr());
+            SDL_DestroySurface(s);
+            ok
+        };
+        if !ok {
+            bail!("cannot save the picture: {}", error());
         }
         Ok(())
     }
 }
 
-impl Drop for Window {
+impl Drop for Screen {
     fn drop(&mut self) {
         // SAFETY: made by `open`, and gone after this.
         unsafe {
             WAKE.store(0, Relaxed);
-            if let Some(t) = self.tex.take() {
-                SDL_DestroyTexture(t.raw);
-            }
             SDL_DestroyRenderer(self.ren);
             SDL_DestroyWindow(self.win);
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -503,139 +198,346 @@ impl Drop for Window {
     }
 }
 
-/// Breaks a text into rows. The letters SDL has are only those of ASCII.
-fn wrap(text: &str, wide: usize) -> Vec<String> {
-    let mut rows = vec![String::new()];
-    for word in text.split_whitespace() {
-        let word: String = word.chars().map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect();
-        let row = rows.last_mut().unwrap();
-        if !row.is_empty() && row.len() + 1 + word.len() > wide {
-            rows.push(word);
-        } else {
-            if !row.is_empty() {
-                row.push(' ');
+/// Waits for something to happen and passes on all of it, or until `each` says that the rest must wait.
+fn events(wait: Duration, mut each: impl FnMut(&SDL_Event) -> bool) {
+    let mut e = SDL_Event::default();
+    // SAFETY: `e` is valid.
+    unsafe {
+        let mut some = SDL_WaitEventTimeout(&mut e, wait.as_millis().clamp(1, 60_000) as i32);
+        WAKING.store(false, Relaxed);
+        while some {
+            if e.r#type != WAKE.load(Relaxed) && !each(&e) {
+                break;
             }
-            row.push_str(&word);
+            some = SDL_PollEvent(&mut e);
         }
     }
-    rows.retain(|r| !r.is_empty());
-    rows
 }
 
-/// Runs until the person leaves or the connection ends for good. Returns the reason for the latter.
-pub fn run(rx: Receiver<ToWindow>, ui: Arc<Ui>, net: UnboundedSender<ToNet>, look: &Look) -> Result<Option<String>> {
-    // Until the machine lets this viewer in, there are only questions in the terminal.
-    let offer = loop {
-        match rx.recv() {
-            Ok(ToWindow::Offer(o)) => break o,
-            Ok(ToWindow::End(why)) => return Ok(why),
-            Ok(_) => {}
-            Err(_) => return Ok(None),
+/// Whether what is typed next may be for another field. Programs that fill in passwords are quick.
+fn moves_on(e: &SDL_Event) -> bool {
+    // SAFETY: the type says which part of the union is filled in.
+    unsafe {
+        match SDL_EventType(e.r#type) {
+            SDL_EVENT_KEY_DOWN => matches!(e.key.scancode, SDL_SCANCODE_ESCAPE | SDL_SCANCODE_TAB | SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER),
+            SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => true,
+            _ => false,
         }
-    };
-    let mut w = Window::open(offer, look.full, net)?;
-    let (mut pictures, start) = (0, Instant::now());
-    let mut dirty = true;
-    loop {
-        let mut e = SDL_Event::default();
-        // SAFETY: `e` is valid. Everything that happened is taken at once.
-        unsafe {
-            let mut some = SDL_WaitEventTimeout(&mut e, 100);
-            WAKING.store(false, Relaxed);
-            while some {
-                dirty |= e.r#type != WAKE.load(Relaxed) && e.r#type != SDL_EVENT_MOUSE_MOTION.0;
-                w.event(&e);
-                some = SDL_PollEvent(&mut e);
+    }
+}
+
+/// What goes on besides the window.
+struct Desk<'a> {
+    rt: &'a Runtime,
+    state: Shared,
+    opt: &'a Opt,
+    asks: Asks,
+    start: Start,
+    view: Option<View>,
+    news: (mpsc::Sender<News>, mpsc::Receiver<News>),
+    job: Option<AbortHandle>,
+    /// Those that were left, until they have said goodbye.
+    ending: Vec<JoinHandle<()>>,
+    looked: Instant,
+    quit: bool,
+}
+
+impl Desk<'_> {
+    fn act(&mut self, a: Act, screen: &mut Screen) {
+        let (state, tcp, asks, most) = (self.state.clone(), self.opt.tcp, self.asks.clone(), self.opt.most);
+        if matches!(a, Act::Open { .. } | Act::Add { .. } | Act::LogIn(_)) {
+            self.start.calm();
+        }
+        match a {
+            Act::Open { url, name } => {
+                let n = name.clone();
+                self.open(name, async move {
+                    let mut r = Relay::meet(state, &url, tcp, asks).await?;
+                    let m = r.named(&n).await?;
+                    Ok(Visit::new(r, m, most))
+                });
             }
-        }
-        for m in rx.try_iter() {
-            dirty = true;
-            if let Some(why) = w.hear(m) {
-                return Ok(why);
-            }
-        }
-        if w.leaving {
-            let r = w.hands.release();
-            w.input(r);
-            w.send(ToNet::Close);
-            // What was still held is let go before the connection ends.
-            let end = Instant::now() + Duration::from_millis(700);
-            while let Ok(m) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                if matches!(m, ToWindow::End(_)) {
-                    break;
+            Act::Add { address, code } => match relay::parse_link(&address) {
+                Err(e) => self.start.fail(format!("{e:#}")),
+                Ok(Some((url, m))) => self.open(m.name.clone(), async move { Ok(Visit::new(Relay::meet(state, &url, tcp, asks).await?, m, most)) }),
+                Ok(None) if code.is_empty() => self.list(address),
+                Ok(None) => match relay::code(&code) {
+                    Err(e) => self.start.fail(format!("{e:#}")),
+                    Ok(c) => self.open("the computer with this code".into(), async move {
+                        let mut r = Relay::meet(state, &address, tcp, asks).await?;
+                        let m: Machine = r.find(&c).await?;
+                        Ok(Visit::new(r, m, most))
+                    }),
+                },
+            },
+            Act::LogIn(url) => self.list(url),
+            Act::Forget(url) => {
+                let r = self.state.lock().unwrap().change(|all| drop(all.remove(&url)));
+                if let Err(e) = r {
+                    self.start.fail(format!("{e:#}"));
                 }
             }
-            return Ok(None);
-        }
-        let fresh = ui.picture.lock().unwrap().take();
-        if let Some(f) = fresh {
-            w.load(&f)?;
-            w.decoding = ui.decoding.load(Relaxed) as f64 / 1000.0;
-            w.shown.0 += 1;
-            pictures += 1;
-            dirty = true;
-        }
-        if w.notice.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(6)) {
-            w.notice = None;
-            dirty = true;
-        }
-        // The first pictures are often of low quality.
-        let save = look.picture.as_ref().filter(|_| pictures > 0 && start.elapsed() > Duration::from_secs(2));
-        if std::mem::take(&mut dirty) || save.is_some() {
-            w.draw(save)?;
-        }
-        if save.is_some() {
-            if look.stats {
-                w.lines(true).iter().for_each(|l| eprintln!("{l}"));
+            Act::Look => self.look(),
+            Act::Stop => {
+                if let Some(j) = self.job.take() {
+                    j.abort();
+                }
+                self.start.busy = false;
+                self.leave(screen);
             }
-            w.leaving = true;
+            Act::Quit => self.quit = true,
         }
+        self.start.follow(&self.state.lock().unwrap());
+    }
+
+    fn open(&mut self, name: String, visit: impl Future<Output = Result<Visit>> + Send + 'static) {
+        self.view = Some(View::open(self.rt, name, visit));
+    }
+
+    /// Asks a server for its machines, and the person for what that takes.
+    fn list(&mut self, address: String) {
+        let (state, tcp, asks, tx) = (self.state.clone(), self.opt.tcp, self.asks.clone(), self.news.0.clone());
+        self.start.busy = true;
+        self.job = Some(self.rt.spawn(async move {
+            let r = async {
+                let mut r = Relay::meet(state, &address, tcp, asks).await?;
+                let all = r.list().await?;
+                Ok((r.url, all))
+            };
+            let _ = tx.send(News::Added(r.await));
+            wake();
+        }).abort_handle());
+    }
+
+    /// Asks all servers for their machines, and nobody for anything.
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        let all: Vec<String> = self.state.lock().unwrap().servers.keys().cloned().collect();
+        for url in all {
+            let (state, tcp, tx) = (self.state.clone(), self.opt.tcp, self.news.0.clone());
+            self.rt.spawn(async move {
+                let r = async { Relay::meet(state, &url, tcp, Asks::Nobody).await?.list().await };
+                let _ = tx.send(News::Listed(url.clone(), r.await));
+                wake();
+            });
+        }
+    }
+
+    /// Back to the list.
+    fn leave(&mut self, screen: &mut Screen) {
+        let Some(v) = self.view.take() else { return };
+        if v.on() {
+            self.start.opened();
+            screen.title(TITLE);
+        }
+        self.look();
+        self.ending.retain(|t| !t.is_finished());
+        self.ending.push(v.close(screen));
+        screen.grab(false);
+        if screen.full {
+            screen.set_full(false);
+        }
+    }
+
+    /// What was held on machines is let go before the connections end.
+    fn goodbye(mut self, screen: &mut Screen) {
+        self.leave(screen);
+        let all = std::mem::take(&mut self.ending);
+        let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_millis(700), async { for t in all { let _ = t.await; } }).await });
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_mouse_points_where_the_picture_is() {
-        // Bars on the left and right.
-        let r = fit((2000.0, 900.0), (1920.0, 1080.0));
-        assert_eq!(r, (200.0, 0.0, 1600.0, 900.0));
-        assert_eq!(place(r, 200.0, 0.0), (0, 0));
-        assert_eq!(place(r, 1000.0, 450.0), (32768, 32768));
-        assert_eq!(place(r, 1990.0, 900.0), (65535, 65535));
-        // Bars above and below.
-        assert_eq!(fit((1000.0, 1000.0), (2000.0, 1000.0)), (0.0, 250.0, 1000.0, 500.0));
-        assert_eq!(fit((1280.0, 720.0), (640.0, 360.0)), (0.0, 0.0, 1280.0, 720.0));
+/// Runs until the person closes the window. `first` is done at once; after leaving the machine that this
+/// opens, the window closes too.
+pub fn run(rt: &Runtime, state: Shared, opt: &Opt, first: Option<Act>) -> Result<()> {
+    init();
+    let mut screen = Screen::open(TITLE, false)?;
+    let mut paint = Paint::new();
+    let (ask, asked) = mpsc::channel::<Question>();
+    let asks = Asks::Window(Arc::new(move |q| {
+        let _ = ask.send(q);
+        wake();
+    }));
+    let mut questions = Questions::default();
+    let mut d = Desk { rt, state, opt, asks, start: Start::default(), view: None, news: mpsc::channel(), job: None, ending: vec![], looked: Instant::now(), quit: false };
+    let mut focused = true;
+    d.start.follow(&d.state.lock().unwrap());
+    let mut only = false;
+    match first {
+        // The first page has the fields already.
+        Some(Act::Add { address, code }) if address.is_empty() => d.start.add(address, code),
+        Some(a) => {
+            if let Act::Add { address, code } = &a {
+                d.start.add(address.clone(), code.clone());
+            }
+            d.act(a, &mut screen);
+            only = d.view.is_some();
+        }
+        None => {}
     }
+    d.look();
+    let mut anew = true;
+    let r = loop {
+        let wait = if d.view.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) };
+        let (mut dirty, asking) = (false, questions.any());
+        let wait = if anew { Duration::ZERO } else { paint.rest().map_or(wait, |r| r.min(wait)) };
+        events(wait, |e| {
+            // SAFETY: every event begins with its type.
+            let kind = SDL_EventType(unsafe { e.r#type });
+            match kind {
+                SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED => d.quit = true,
+                SDL_EVENT_WINDOW_FOCUS_LOST => focused = false,
+                SDL_EVENT_WINDOW_FOCUS_GAINED => {
+                    focused = true;
+                    if d.view.is_none() && d.looked.elapsed() > Duration::from_secs(5) {
+                        d.look();
+                    }
+                }
+                SDL_EVENT_RENDER_TARGETS_RESET | SDL_EVENT_RENDER_DEVICE_RESET => {
+                    paint.lost(&screen);
+                    d.view.iter_mut().for_each(View::forget);
+                    anew = true;
+                }
+                _ => {}
+            }
+            dirty |= matches!(kind, SDL_EVENT_WINDOW_EXPOSED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+            let taken = d.view.as_mut().filter(|v| v.on()).is_some_and(|v| v.event(&mut screen, e, asking));
+            if !taken {
+                anew |= paint.event(e, &screen);
+            }
+            taken || !moves_on(e)
+        });
+        while let Ok(q) = asked.try_recv() {
+            questions.push(q);
+            d.view.iter_mut().for_each(|v| v.release(&screen));
+            anew = true;
+        }
+        anew |= questions.tidy();
+        while let Ok(n) = d.news.1.try_recv() {
+            d.start.follow(&d.state.lock().unwrap());
+            d.start.news(n);
+            anew = true;
+        }
+        if let Some(v) = &mut d.view {
+            let was = v.on();
+            let end = v.hear(Some(&screen));
+            if v.on() && !was {
+                screen.title(&format!("{} - Deskstream", v.title()));
+                d.start.opened();
+                if opt.full {
+                    screen.set_full(true);
+                    screen.grab(true);
+                }
+                anew = true;
+            }
+            match end {
+                Some(why) => {
+                    d.quit |= only && why.is_none();
+                    only = false;
+                    d.leave(&mut screen);
+                    d.start.follow(&d.state.lock().unwrap());
+                    if let Some(w) = why {
+                        d.start.fail(w);
+                    }
+                    anew = true;
+                }
+                None if v.leaving => {
+                    d.quit |= only;
+                    d.leave(&mut screen);
+                    anew = true;
+                }
+                None => match v.look(&screen) {
+                    Ok(new) => dirty |= new,
+                    Err(e) => break Err(e),
+                },
+            }
+        } else if focused && d.looked.elapsed() > LOOK {
+            d.look();
+        }
+        if d.quit {
+            break Ok(());
+        }
+        if let Some(v) = &mut d.view
+            && std::mem::take(&mut v.changed)
+        {
+            anew = true;
+            if !v.controls() && !questions.any() {
+                paint.leave();
+            }
+        }
+        if anew || paint.rest().is_some_and(|r| r.is_zero()) {
+            let (mut acts, mut dos): (Vec<Act>, Vec<Do>) = (vec![], vec![]);
+            paint.run(&screen, |ui| {
+                match &mut d.view {
+                    Some(v) if v.on() => v.over(ui, screen.full, &mut dos),
+                    // A question is about the same, and goes first.
+                    v => d.start.draw(ui, v.as_ref().filter(|_| !questions.any()).map(|v| v.name.as_str()), &mut acts),
+                }
+                questions.draw(ui.ctx());
+            });
+            anew = !acts.is_empty() || !dos.is_empty();
+            dirty = true;
+            for a in acts {
+                d.act(a, &mut screen);
+            }
+            for w in dos {
+                if let Some(v) = &mut d.view {
+                    v.act(&mut screen, w);
+                }
+            }
+        }
+        if dirty {
+            screen.clear();
+            if let Some(v) = d.view.as_ref().filter(|v| v.on()) {
+                v.draw(&screen);
+            }
+            paint.draw(&screen);
+            screen.show();
+        }
+    };
+    d.goodbye(&mut screen);
+    paint.close();
+    r
+}
 
-    #[test]
-    fn nothing_stays_held() {
-        let mut h = Hands::default();
-        assert!(h.key(30, false, false).is_none(), "went down elsewhere");
-        assert!(h.key(30, true, true).is_none());
-        assert_eq!(h.key(30, true, false).unwrap(), [5, 0, 30, 1]);
-        assert_eq!(h.key(30, true, true).unwrap(), [5, 0, 30, 2]);
-        assert_eq!(h.button(0, true, None).unwrap(), [3, 0, 1]);
-        assert_eq!(h.release().unwrap(), [6]);
-        assert!(h.release().is_none() && h.key(30, false, false).is_none() && h.button(0, false, None).is_none());
+/// Saves one picture of a machine, for scripts.
+pub fn picture(rt: &Runtime, opt: &Opt, file: &Path, visit: Visit) -> Result<()> {
+    init();
+    let mut v = View::open(rt, String::new(), async { Ok(visit) });
+    // Until the machine lets this viewer in, there are only questions in the terminal.
+    let mut screen: Option<(Screen, Instant)> = None;
+    let r = loop {
+        if screen.is_some() {
+            events(Duration::from_millis(100), |_| true);
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(why) = v.hear(screen.as_ref().map(|s| &s.0)) {
+            break why.map_or(Ok(()), |w| Err(anyhow::anyhow!(w)));
+        }
+        let Some((s, since)) = &screen else {
+            if v.on() {
+                screen = Some((Screen::open(TITLE, opt.full)?, Instant::now()));
+            }
+            continue;
+        };
+        if let Err(e) = v.look(s) {
+            break Err(e);
+        }
+        // The first pictures are often of low quality.
+        if v.pictures > 0 && since.elapsed() > Duration::from_secs(2) {
+            s.clear();
+            v.draw(s);
+            let r = s.save(file);
+            if opt.stats {
+                v.lines().iter().for_each(|l| eprintln!("{l}"));
+            }
+            break r;
+        }
+    };
+    if let Some((s, _)) = &screen {
+        let end = v.close(s);
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_millis(700), end).await });
     }
-
-    #[test]
-    fn small_steps_add_up() {
-        let mut h = Hands::default();
-        assert!(h.moved_by(0.4, -0.4).is_none());
-        assert_eq!(h.moved_by(0.7, -0.7).unwrap(), keys::moved_by(1, -1));
-        // One notch up.
-        assert_eq!(h.wheel(0.0, 1.0).unwrap(), keys::wheel(0, -120));
-        assert!(h.wheel(0.0, 0.005).is_none());
-    }
-
-    #[test]
-    fn long_texts_are_broken() {
-        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap("caf\u{e9}", 7), ["caf?"]);
-        assert!(wrap("", 7).is_empty());
-    }
+    r
 }

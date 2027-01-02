@@ -12,6 +12,7 @@ bundled-opus = ["client/bundled-opus"]
 
 [dependencies]
 client = { path = "../client" }
+look.workspace = true
 wire.workspace = true
 net.workspace = true
 anyhow.workspace = true

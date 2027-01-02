@@ -45,6 +45,20 @@ impl State {
         write_private(&self.path, &serde_json::to_vec_pretty(self)?).with_context(|| format!("cannot write {}", self.path.display()))
     }
 
+    /// Changes what is remembered. Another window may have done so since the file was read.
+    pub fn change(&mut self, what: impl FnOnce(&mut BTreeMap<String, Server>)) -> Result<()> {
+        if self.path.exists()
+            && let Ok(now) = Self::load(self.path.clone())
+        {
+            (self.seed, self.servers) = (now.seed, now.servers);
+        }
+        what(&mut self.servers);
+        if std::fs::read(&self.path).is_ok_and(|b| serde_json::to_vec_pretty(self).is_ok_and(|now| now == b)) {
+            return Ok(());
+        }
+        self.save()
+    }
+
     pub fn identity(&self) -> Result<Identity> {
         Ok(Identity::from_seed(&wire::unb64_32(&self.seed).context("the key in the state file is damaged")?))
     }
@@ -86,6 +100,26 @@ mod tests {
         assert_eq!(t.servers["https://x"].machines["desk"], "k");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_remember_together() {
+        let dir = std::env::temp_dir().join(format!("deskstream-view-{}", wire::b64(&wire::random::<9>())));
+        let path = dir.join("viewer.json");
+        let (mut a, mut b) = (State::load(path.clone()).unwrap(), State::load(path.clone()).unwrap());
+        a.change(|s| drop(s.entry("https://a".into()).or_default())).unwrap();
+        b.change(|s| drop(s.entry("https://b".into()).or_default())).unwrap();
+        assert_eq!(a.identity().unwrap().public(), b.identity().unwrap().public());
+        b.change(|s| drop(s.remove("https://a"))).unwrap();
+        a.change(|_| {}).unwrap();
+        assert_eq!(a.servers.keys().collect::<Vec<_>>(), ["https://b"]);
+        // Nothing new is not written.
+        let written = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = written();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.change(|s| drop(s.entry("https://b".into()).or_default())).unwrap();
+        assert_eq!(written(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

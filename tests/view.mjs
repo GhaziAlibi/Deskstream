@@ -149,8 +149,8 @@ try {
     } finally { await again(() => writeFileSync(clientToml, before)); }
   });
   await check('it connects again by itself', async () => {
-    const v = start('deskstream-view', ['--state', state('a')], quiet);
-    await until('watching', () => share.log.includes('is watching'));
+    const from = share.log.length, v = start('deskstream-view', ['--state', state('a'), URL_, 'desk'], quiet);
+    await until('watching', () => share.log.slice(from).includes('is watching'));
     await again();
     await until('watching again', () => share.log.includes('is watching'), 20000);
     assert.equal(v.exitCode, null);

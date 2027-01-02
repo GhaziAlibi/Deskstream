@@ -22,7 +22,7 @@ package() {
   install -Dm755 deskstream deskstream-view deskstream-ui -t "$pkgdir/usr/bin/"
   sed 's|/usr/local/bin/|/usr/bin/|; /^# systemd user unit/d' deskstream.service |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/deskstream.service"
-  install -Dm644 deskstream.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 deskstream.desktop deskstream-view.desktop -t "$pkgdir/usr/share/applications/"
   install -Dm644 deskstream.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
 }
