@@ -1,6 +1,28 @@
 # Watching without a browser
 
-`deskstream-view` is a program of its own that shows a shared computer without a web engine. It comes with `deskstream`. Open **Deskstream Viewer** from the menu of programs.
+`deskstream-view` is a program of its own that shows a shared computer without a web engine. The computer you watch from needs nothing else of Deskstream.
+
+## Install
+
+All downloads are in the [releases](https://github.com/GhaziAlibi/Deskstream/releases).
+
+- **Windows:** run `deskstream-view-windows-x86_64-setup.exe`. It needs no administrator rights. Like the [other one](install.md#windows), it is not signed, and `/S` installs it without questions. `deskstream-view-windows-x86_64.zip` holds the program without an installer.
+- **Arch, CachyOS:** `yay -S deskstream-view-bin`, or `deskstream-view` to compile it. Or download `deskstream-view-linux-arch-x86_64.tar.gz`, which needs `sudo pacman -S --needed ffmpeg libva opus sdl3`.
+- **Ubuntu 24.04:** download `deskstream-view-linux-ubuntu-24.04-x86_64.tar.gz`, which needs `sudo apt install libavcodec60 libopus0 libva2 libpipewire-0.3-0t64 libegl1 libgles2 libwayland-cursor0 libwayland-egl1 libxkbcommon0`.
+
+In the unpacked folder of a Linux download:
+
+```sh
+sudo install -m755 deskstream-view /usr/local/bin/
+sudo install -Dm644 deskstream-view.desktop -t /usr/local/share/applications/
+sudo install -Dm644 deskstream-view.svg -t /usr/local/share/icons/hicolor/scalable/apps/
+```
+
+To update it, close its window and install the new version the same way.
+
+## Start
+
+Open **Deskstream Viewer** from the menu of programs.
 
 1. Type the address of your server.
 2. Type the pairing code that **Pair a browser** or `deskstream pair` shows on the computer you want to see. Or paste the whole pairing link instead of the address.

@@ -6,7 +6,6 @@ $dir = "$env:LOCALAPPDATA\Programs\Deskstream"
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Deskstream'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Deskstream.lnk"
-$viewer = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Deskstream Viewer.lnk"
 $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 
 function Check($what, [bool]$ok) { if (-not $ok) { throw "FAIL  $what" }; Write-Host "ok    $what" }
@@ -21,7 +20,7 @@ Set-Content "$env:APPDATA\deskstream\client.toml" 'server = "https://a.example"'
 
 Check 'installs without questions' ((Install) -eq 0)
 Check 'the program runs' ((& "$dir\deskstream.exe" help | Out-String) -match 'join SERVER')
-Check 'the viewer runs' ((& "$dir\deskstream-view.exe" --help | Out-String) -match 'pairing link')
+Check 'the viewer is not part of it' (-not (Test-Path "$dir\deskstream-view.exe"))
 Check 'the window is there and starts' ((Start-Process "$dir\deskstream-ui.exe" 'version' -Wait -PassThru).ExitCode -eq 0)
 Check 'the driver for the service is there' (Test-Path "$dir\deskstream-input.dll")
 Check 'PATH has the folder at the end, and the rest unchanged' ((UserPath) -ceq "$before;$dir")
@@ -31,14 +30,15 @@ $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 Check 'a new terminal finds the command' ((where.exe deskstream) -contains "$dir\deskstream.exe")
 $env:PATH = $mine
 Check 'the Start menu opens the window' ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq "$dir\deskstream-ui.exe")
-Check 'and the viewer' ((New-Object -ComObject WScript.Shell).CreateShortcut($viewer).TargetPath -eq "$dir\deskstream-view.exe")
 Check 'is in the list of apps' ((Get-ItemProperty $uninstall).DisplayName -eq 'Deskstream')
 Check 'does not start at login unless asked to' (-not (Get-ItemProperty $run -ErrorAction Ignore).Deskstream)
 
 # A fresh Windows may not have this key yet.
 if (-not (Test-Path $run)) { New-Item $run | Out-Null }
 Set-ItemProperty $run Deskstream "`"$dir\deskstream.exe`" share"
+Set-Content "$dir\deskstream-view.exe" 'as versions until 0.1.32 had it'
 Check 'installs over itself' ((Install) -eq 0)
+Check 'and takes the viewer of before away' (-not (Test-Path "$dir\deskstream-view.exe"))
 Check 'PATH has the folder once' ((UserPath) -ceq "$before;$dir")
 Check 'sharing at login needs no terminal any more' ((Get-ItemProperty $run).Deskstream -ceq "`"$dir\deskstream-ui.exe`" tray share")
 & "$dir\deskstream.exe" status | Out-Null
@@ -60,7 +60,7 @@ Start-Process "$dir\uninstall.exe" '/S' -Wait
 # The uninstaller goes on from a copy of itself.
 for ($i = 0; $i -lt 60 -and (Test-Path $uninstall); $i++) { Start-Sleep -Milliseconds 500 }
 Start-Sleep 1
-Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\deskstream-input.dll") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link) -and -not (Test-Path $viewer))
+Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\deskstream-input.dll") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
 Check 'nothing starts at login any more' (-not (Get-ItemProperty $run -ErrorAction Ignore).DeskstreamTray)
 Check 'PATH is as before' ((UserPath) -ceq $before)
 Check 'leaves files of others alone' (Test-Path "$dir\mine.txt")

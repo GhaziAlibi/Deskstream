@@ -15,7 +15,7 @@ crates/ui            deskstream-ui: the window and the icon beside the clock
 crates/viewer        deskstream-view: SDL shows the picture, and egui the rest in the same window; decode.c is the FFmpeg part, decode_windows.rs the one for Windows
 crates/server        deskstream-server
 web/                 the viewer: plain JavaScript, no build step, compiled into the relay
-deploy/              examples for the server, the installer for Windows, the packages for the AUR
+deploy/              examples for the server, the installers for Windows, the packages for the AUR
 docs/                these pages
 ```
 
@@ -44,8 +44,9 @@ Then install it:
 
 ```sh
 sudo install -m755 target/release/deskstream target/release/deskstream-view target/release/deskstream-ui /usr/local/bin/
-sudo install -Dm644 deploy/deskstream.desktop -t /usr/local/share/applications/
+sudo install -Dm644 deploy/deskstream.desktop deploy/deskstream-view.desktop -t /usr/local/share/applications/
 sudo install -Dm644 deploy/deskstream.svg -t /usr/local/share/icons/hicolor/scalable/apps/
+sudo install -Dm644 deploy/deskstream.svg /usr/local/share/icons/hicolor/scalable/apps/deskstream-view.svg
 ```
 
 ## Build for Windows
@@ -89,7 +90,7 @@ target/release/examples/relay_load URL CODE 40 10       # relay delay and loss a
 
 `PLAYWRIGHT_DIR` names the folder to load playwright from, if it is not beside the tests.
 
-Two more run only on a throwaway Windows, as they change it: `tests/windows-installer.ps1` and `tests/windows-driver.ps1`. GitHub runs both.
+Three more run only on a throwaway Windows, as they change it: `tests/windows-installer.ps1`, `tests/windows-viewer-installer.ps1` and `tests/windows-driver.ps1`. GitHub runs them.
 
 ## Releases
 
@@ -97,7 +98,7 @@ Every change to `main` becomes a release: GitHub builds and tests everything, th
 
 The last number of the version goes up by itself. For a larger step, set `version` in `Cargo.toml`, such as `0.2.0`, and build once so that `Cargo.lock` follows.
 
-After a release, the two AUR packages in `deploy/aur` are built from it and updated. This needs the secret `AUR_SSH_KEY` in the repository: a private key that is registered in the AUR account. Without it, only that step is skipped. The versions in `deploy/aur` stay as they are, as the right ones are filled in on the way.
+After a release, the AUR packages in `deploy/aur` are built from it and updated. This needs the secret `AUR_SSH_KEY` in the repository: a private key that is registered in the AUR account. Without it, only that step is skipped. The versions in `deploy/aur` stay as they are, as the right ones are filled in on the way.
 
 ## Rules for changes
 

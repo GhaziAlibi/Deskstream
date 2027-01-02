@@ -38,7 +38,7 @@ Open **Deskstream** from the menu of programs, type the address of the server an
 deskstream join SERVER_IP
 ```
 
-**3. On the device you watch from,** open the link that `join` prints. In the window, **Pair a browser** under **Servers** shows one. The browser warns about the certificate, because the server made its own.
+**3. On the device you watch from,** open the link that `join` prints. In the window, **Pair a browser** under **Servers** shows one. The browser warns about the certificate, because the server made its own. Or [install the viewer](docs/desktop-viewer.md#install) and paste the link there.
 
 The same with more words: [Quick start](docs/quick-start.md).
 
