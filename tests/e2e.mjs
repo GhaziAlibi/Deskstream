@@ -405,6 +405,21 @@ try {
       await until('the keys', () => /key 47 1\nkey 47 0\nkey 29 0/.test(calls().slice(from)), 3000);
       await q.close();
     });
+    await check('a paste leaves no key held when the window is left meanwhile', async () => {
+      const q = await fresh('#view=desk');
+      await watch(q, 1);
+      await q.evaluate(() => navigator.clipboard.writeText('left by then'));
+      await q.evaluate(() => addEventListener('paste', () => setTimeout(() => dispatchEvent(new Event('blur')), 20)));
+      const from = calls().length;
+      await q.keyboard.down('Control'); await q.keyboard.down('KeyV');
+      await until('release', () => /key 29 1\n[^]*key 29 0/.test(calls().slice(from)), 3000);
+      await sleep(500);
+      assert(!/key 47 1/.test(calls().slice(from)), calls().slice(from));
+      await q.keyboard.up('KeyV'); await q.keyboard.up('Control');
+      await q.keyboard.press('KeyA');
+      await until('the next key', () => /key 30 1\nkey 30 0/.test(calls().slice(from)), 3000);
+      await q.close();
+    });
     await check('a text that is too long is not pasted, and the page says so', async () => {
       const q = await fresh('#view=desk');
       await watch(q, 1);

@@ -60,7 +60,7 @@ fn listen() -> String {
     "[::]:443".into()
 }
 fn state_dir() -> PathBuf {
-    "/var/lib/deskstream".into()
+    DEFAULT_STATE.into()
 }
 fn max_mbps() -> u32 {
     80
@@ -141,6 +141,14 @@ impl Config {
     pub fn port(&self) -> u16 {
         self.listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(443)
     }
+    /// What to bind: `listen`, or all of IPv4 where that says all of IPv6 and there is none.
+    pub fn address(&self) -> Result<std::net::SocketAddr> {
+        let mut a: std::net::SocketAddr = self.listen.parse().context("listen must look like [::]:443 or 0.0.0.0:443")?;
+        if a.ip() == std::net::Ipv6Addr::UNSPECIFIED && std::net::UdpSocket::bind("[::1]:0").is_err() {
+            a.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+        }
+        Ok(a)
+    }
     /// Where computers reach the relay. Behind a proxy, `domain` leads to the proxy instead.
     pub fn host(&self) -> String {
         if self.public_url.is_none() {
@@ -162,6 +170,8 @@ impl Config {
 }
 
 pub const DEFAULT_PATH: &str = "/etc/deskstream/server.toml";
+/// What the service makes by itself, see `StateDirectory` in its unit.
+pub const DEFAULT_STATE: &str = "/var/lib/deskstream";
 
 /// What a server without a config file uses.
 pub fn default_text() -> String {

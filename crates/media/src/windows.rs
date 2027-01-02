@@ -17,7 +17,7 @@ use windows::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::*,
             Dxgi::{Common::*, *},
-            Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+            Gdi::{DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW},
         },
         Media::Audio::*,
         System::{
@@ -52,6 +52,39 @@ struct Screen {
     dup: Option<IDXGIOutputDuplication>,
     retry_at: Instant,
     rect: RECT,
+    /// How far its pictures have to be turned, clockwise. They come the way the display was built.
+    turn: D3D11_VIDEO_PROCESSOR_ROTATION,
+}
+
+/// Turns the picture of a display that hangs on its side or upside down.
+struct Turner {
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    from: (u32, u32),
+    by: D3D11_VIDEO_PROCESSOR_ROTATION,
+    /// The picture as it came. What Windows lends us may not be read by the video processor.
+    flat: ID3D11Texture2D,
+}
+
+/// The displays in use when the capture was opened, to notice when others are.
+struct Attached {
+    names: Vec<[u16; 32]>,
+    /// There was none at all for a while.
+    gone: bool,
+    looked: Instant,
+}
+
+impl Attached {
+    fn new() -> Self {
+        Self { names: attached(), gone: false, looked: Instant::now() }
+    }
+
+    /// Whether these are others than at first. Without any, the old ones stay: there is nothing else to
+    /// open, and the mouse of a viewer may wake them up.
+    fn changed(&mut self, now: Vec<[u16; 32]>) -> bool {
+        self.gone |= now.is_empty();
+        !now.is_empty() && (self.gone || now != self.names)
+    }
 }
 
 /// Scales and converts BGRA to NV12 on the GPU.
@@ -69,8 +102,10 @@ pub struct Pipe {
     /// Empty for the test picture.
     outputs: Vec<Output>,
     displays: Vec<Display>,
+    attached: Attached,
     /// The one that is captured.
     at: usize,
+    turner: Option<Turner>,
     /// The desktop as last received, without the pointer.
     clean: Option<ID3D11Texture2D>,
     /// The same with the pointer drawn in.
@@ -117,6 +152,93 @@ fn enumerate() -> Result<Vec<Output>> {
         }
     }
     Ok(all)
+}
+
+/// The names of the displays in use, such as \\.\DISPLAY1. Much quicker than `enumerate`.
+fn attached() -> Vec<[u16; 32]> {
+    let mut all = vec![];
+    for n in 0.. {
+        let mut d = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        // SAFETY: it only fills in `d`, whose size it was told.
+        if !unsafe { EnumDisplayDevicesW(None, n, &mut d, 0) }.as_bool() {
+            break;
+        }
+        if d.StateFlags.contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) {
+            all.push(d.DeviceName);
+        }
+    }
+    all.sort();
+    all
+}
+
+fn turn_of(r: DXGI_MODE_ROTATION) -> D3D11_VIDEO_PROCESSOR_ROTATION {
+    match r {
+        DXGI_MODE_ROTATION_ROTATE90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+        DXGI_MODE_ROTATION_ROTATE180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+        DXGI_MODE_ROTATION_ROTATE270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+        _ => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+    }
+}
+
+/// The size of a picture once it is turned.
+fn turned((w, h): (u32, u32), by: D3D11_VIDEO_PROCESSOR_ROTATION) -> (u32, u32) {
+    if [D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_270].contains(&by) { (h, w) } else { (w, h) }
+}
+
+/// Bit fields: RGB_Range at bit 1, YCbCr_Matrix at bit 2 (1 = BT.709), Nominal_Range at bits 4-5.
+const FULL_RGB: D3D11_VIDEO_PROCESSOR_COLOR_SPACE = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+const BT709_TV: D3D11_VIDEO_PROCESSOR_COLOR_SPACE = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 };
+
+impl Gpu {
+    /// Makes pictures of one size and kind from RGB ones of another.
+    fn processor(&self, from: (u32, u32), to: (u32, u32), fps: u32, kind: &D3D11_VIDEO_PROCESSOR_COLOR_SPACE) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+        let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: from.0,
+            InputHeight: from.1,
+            OutputFrameRate: rate,
+            OutputWidth: to.0,
+            OutputHeight: to.1,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        unsafe {
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&desc)?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0)?;
+            let v = &self.vctx;
+            v.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            // Drivers may otherwise "improve" the picture, which costs time and changes it.
+            v.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            v.VideoProcessorSetStreamColorSpace(&processor, 0, &FULL_RGB);
+            v.VideoProcessorSetOutputColorSpace(&processor, kind);
+            Ok((enumerator, processor))
+        }
+    }
+
+    fn process(&self, by: (&ID3D11VideoProcessorEnumerator, &ID3D11VideoProcessor), from: &ID3D11Texture2D, to: &ID3D11Texture2D) -> Result<()> {
+        unsafe {
+            let mut iv = None;
+            let mut id = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default() };
+            id.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 };
+            self.video.CreateVideoProcessorInputView(from, by.0, &id, Some(&mut iv))?;
+            let mut ov = None;
+            let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
+            self.video.CreateVideoProcessorOutputView(to, by.0, &od, Some(&mut ov))?;
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(iv), ..Default::default() };
+            let r = self.vctx.VideoProcessorBlt(by.1, &ov.unwrap(), 0, std::slice::from_ref(&stream));
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            Ok(r?)
+        }
+    }
+
+    /// Whether the card can turn pictures, which not every driver offers.
+    fn turns(&self) -> Result<bool> {
+        let (enumerator, _) = self.processor((1920, 1080), (1080, 1920), 60, &FULL_RGB)?;
+        let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+        unsafe { enumerator.GetVideoProcessorCaps(&mut caps)? };
+        Ok(caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 != 0)
+    }
 }
 
 fn make_gpu(adapter: &IDXGIAdapter1) -> Result<Gpu> {
@@ -171,6 +293,8 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
+    // Before they are listed, so that a change in between is noticed.
+    let attached = Attached::new();
     let mut screens = enumerate()?;
     if let Some(p) = Pattern::all(&opt.display, opt.fps) {
         let f: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -179,7 +303,7 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
             None => unsafe { f.EnumAdapters1(0) }.context("this machine has no graphics card")?,
         };
         let displays = p.iter().map(|p| Display { width: p.w as u32, height: p.h as u32 }).collect();
-        return Ok((Pipe::new(make_gpu(&adapter)?, Source::Test(p), vec![], displays, 0), None));
+        return Ok((Pipe::new(make_gpu(&adapter)?, Source::Test(p), vec![], displays, attached, 0), None));
     }
     // The primary display is the one at the origin.
     screens.sort_by_key(|(_, _, r)| ((r.left, r.top) != (0, 0), r.left, r.top));
@@ -194,7 +318,7 @@ pub async fn open(opt: &Options) -> Result<(Pipe, Option<Injector>)> {
     let rects: Vec<RECT> = screens.iter().map(|s| s.2).collect();
     let names = screens.iter().map(|s| Ok(unsafe { s.1.GetDesc()? }.DeviceName)).collect::<Result<Vec<_>>>()?;
     let displays = rects.iter().map(|r| Display { width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }).collect();
-    let pipe = Pipe::of_output(screens, displays, n)?;
+    let pipe = Pipe::of_output(screens, displays, attached, n)?;
     Ok((pipe, opt.input.then_some(Injector { names, rects, at: n, looked: Instant::now(), hands: opt.devices.then(Hands::new) })))
 }
 
@@ -218,16 +342,16 @@ pub fn stopped_by_user() -> bool {
 }
 
 impl Pipe {
-    fn new(gpu: Gpu, source: Source, outputs: Vec<Output>, displays: Vec<Display>, at: usize) -> Self {
-        Self { gpu, source, outputs, displays, at, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0), failures: Failures::default(), bad: None, age: None }
+    fn new(gpu: Gpu, source: Source, outputs: Vec<Output>, displays: Vec<Display>, attached: Attached, at: usize) -> Self {
+        Self { gpu, source, outputs, displays, attached, at, turner: None, clean: None, work: None, size: (0, 0), have_picture: false, dirty: false, conv: None, enc: None, enc_size: (0, 0), failures: Failures::default(), bad: None, age: None }
     }
 
     /// Displays may hang on different graphics cards, so each gets its own device.
-    fn of_output(outputs: Vec<Output>, displays: Vec<Display>, at: usize) -> Result<Self> {
+    fn of_output(outputs: Vec<Output>, displays: Vec<Display>, attached: Attached, at: usize) -> Result<Self> {
         let (adapter, output, rect) = outputs[at].clone();
         let gpu = make_gpu(&adapter)?;
-        let screen = Screen { output, dup: None, retry_at: Instant::now(), rect };
-        Ok(Self::new(gpu, Source::Screen(screen), outputs, displays, at))
+        let screen = Screen { output, dup: None, retry_at: Instant::now(), rect, turn: D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY };
+        Ok(Self::new(gpu, Source::Screen(screen), outputs, displays, attached, at))
     }
 
     /// How old the last new picture was when it was captured.
@@ -256,7 +380,8 @@ impl Pipe {
         self.close_encoder();
         self.have_picture = false;
         if let Source::Screen(_) = self.source {
-            *self = Self::of_output(self.outputs.clone(), self.displays.clone(), to)?;
+            let attached = Attached { names: self.attached.names.clone(), ..self.attached };
+            *self = Self::of_output(self.outputs.clone(), self.displays.clone(), attached, to)?;
         }
         self.at = to;
         Ok(())
@@ -291,6 +416,29 @@ impl Pipe {
         Ok(())
     }
 
+    /// Keeps a picture of the screen, the way the desktop is seen.
+    fn take(&mut self, tex: &ID3D11Texture2D, turn: D3D11_VIDEO_PROCESSOR_ROTATION) -> Result<()> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut d) };
+        let from = (d.Width, d.Height);
+        let to = turned(from, turn);
+        self.resize(to.0, to.1)?;
+        let clean = self.clean.as_ref().unwrap();
+        if turn == D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY {
+            unsafe { self.gpu.ctx.CopyResource(clean, tex) };
+            return Ok(());
+        }
+        if self.turner.as_ref().is_none_or(|t| (t.from, t.by) != (from, turn)) {
+            let (enumerator, processor) = self.gpu.processor(from, to, 60, &FULL_RGB)?;
+            unsafe { self.gpu.vctx.VideoProcessorSetStreamRotation(&processor, 0, true, turn) };
+            let flat = self.texture(from.0, from.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_RESOURCE_MISC_FLAG(0))?;
+            self.turner = Some(Turner { enumerator, processor, from, by: turn, flat });
+        }
+        let t = self.turner.as_ref().unwrap();
+        unsafe { self.gpu.ctx.CopyResource(&t.flat, tex) };
+        self.gpu.process((&t.enumerator, &t.processor), &t.flat, clean).context("the picture could not be turned")
+    }
+
     /// Waits for a change on screen. Returns whether there was one.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool> {
         if let Source::Test(all) = &mut self.source {
@@ -320,6 +468,11 @@ impl Pipe {
             follow_desktop();
             match unsafe { s.output.DuplicateOutput(&self.gpu.device) } {
                 Ok(d) => {
+                    s.turn = turn_of(unsafe { d.GetDesc() }.Rotation);
+                    if s.turn != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY && !self.gpu.turns().unwrap_or(false) {
+                        eprintln!("the graphics card cannot turn the picture of this display, so it is shown as it comes");
+                        s.turn = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
+                    }
                     s.dup = Some(d);
                     s.rect = unsafe { s.output.GetDesc()? }.DesktopCoordinates;
                 }
@@ -330,6 +483,7 @@ impl Pipe {
             }
             return Ok(false);
         };
+        let turn = s.turn;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res = None;
         let ms = timeout.as_micros().div_ceil(1000) as u32;
@@ -348,10 +502,7 @@ impl Pipe {
             }
             self.age = since(info.LastPresentTime);
             let tex: ID3D11Texture2D = res.context("no picture in the frame")?.cast()?;
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            unsafe { tex.GetDesc(&mut d) };
-            self.resize(d.Width, d.Height)?;
-            unsafe { self.gpu.ctx.CopyResource(self.clean.as_ref().unwrap(), &tex) };
+            self.take(&tex, turn)?;
             self.have_picture = true;
             Ok(true)
         })();
@@ -452,9 +603,14 @@ impl Pipe {
         self.enc.as_mut().is_some_and(|e| e.set_bitrate(bps))
     }
 
-    /// The displays are followed while it runs.
-    pub fn outdated(&self, _idle: bool) -> bool {
-        false
+    /// Whether other displays are in use than when it was opened, so that it has to be opened anew. A
+    /// display that only moved or changed its size is followed while this runs.
+    pub fn outdated(&mut self, _idle: bool) -> bool {
+        if matches!(self.source, Source::Test(_)) || self.attached.looked.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.attached.looked = Instant::now();
+        self.attached.changed(attached())
     }
 
     /// No encoder rests there.
@@ -468,35 +624,11 @@ impl Pipe {
     }
 
     fn converter(&self, w: u32, h: u32, fps: u32) -> Result<Converter> {
-        let (sw, sh) = self.size;
-        let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
-        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: rate,
-            InputWidth: sw,
-            InputHeight: sh,
-            OutputFrameRate: rate,
-            OutputWidth: w,
-            OutputHeight: h,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-        };
-        unsafe {
-            let enumerator = self.gpu.video.CreateVideoProcessorEnumerator(&desc)?;
-            let processor = self.gpu.video.CreateVideoProcessor(&enumerator, 0)?;
-            let v = &self.gpu.vctx;
-            v.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            // Drivers may otherwise "improve" the picture, which costs time and changes it.
-            v.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            // Bit fields: RGB_Range at bit 1, YCbCr_Matrix at bit 2 (1 = BT.709), Nominal_Range at bits 4-5.
-            let full_rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-            let bt709_tv = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 };
-            v.VideoProcessorSetStreamColorSpace(&processor, 0, &full_rgb);
-            v.VideoProcessorSetOutputColorSpace(&processor, &bt709_tv);
-            let out = (0..4)
-                .map(|_| self.texture(w, h, DXGI_FORMAT_NV12, D3D11_RESOURCE_MISC_FLAG(0)))
-                .collect::<Result<_>>()?;
-            Ok(Converter { enumerator, processor, out, turn: 0 })
-        }
+        let (enumerator, processor) = self.gpu.processor(self.size, (w, h), fps, &BT709_TV)?;
+        let out = (0..4)
+            .map(|_| self.texture(w, h, DXGI_FORMAT_NV12, D3D11_RESOURCE_MISC_FLAG(0)))
+            .collect::<Result<_>>()?;
+        Ok(Converter { enumerator, processor, out, turn: 0 })
     }
 
     fn compose(&mut self) -> Result<()> {
@@ -507,20 +639,10 @@ impl Pipe {
                 // A picture without the pointer is better than no picture.
                 let _ = draw_pointer(work, &s.rect);
             }
-            let c = self.conv.as_mut().unwrap();
-            c.turn = (c.turn + 1) % c.out.len();
-            let mut iv = None;
-            let mut id = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, ..Default::default() };
-            id.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 };
-            self.gpu.video.CreateVideoProcessorInputView(work, &c.enumerator, &id, Some(&mut iv))?;
-            let mut ov = None;
-            let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
-            self.gpu.video.CreateVideoProcessorOutputView(&c.out[c.turn], &c.enumerator, &od, Some(&mut ov))?;
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(iv), ..Default::default() };
-            let r = self.gpu.vctx.VideoProcessorBlt(&c.processor, &ov.unwrap(), 0, std::slice::from_ref(&stream));
-            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-            r.context("colour conversion failed")
         }
+        let c = self.conv.as_mut().unwrap();
+        c.turn = (c.turn + 1) % c.out.len();
+        self.gpu.process((&c.enumerator, &c.processor), work, &c.out[c.turn]).context("colour conversion failed")
     }
 }
 
@@ -938,6 +1060,75 @@ mod tests {
     use windows::Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, UI::Input::*};
     use windows::core::w;
     use windows::Win32::Graphics::Gdi::{CDS_TYPE, ChangeDisplaySettingsW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH};
+
+    #[test]
+    fn other_displays_are_noticed() {
+        let name = |n: u16| [n; 32];
+        let mut a = Attached { names: vec![name(1), name(2)], gone: false, looked: Instant::now() };
+        assert!(!a.changed(vec![name(1), name(2)]));
+        assert!(a.changed(vec![name(1)]) && a.changed(vec![name(1), name(2), name(3)]) && a.changed(vec![name(1), name(3)]));
+        assert!(!a.changed(vec![]), "nothing else to open");
+        assert!(a.changed(vec![name(1), name(2)]), "they are back");
+    }
+
+    #[test]
+    fn a_picture_on_its_side_changes_places() {
+        assert_eq!(turned((1920, 1080), turn_of(DXGI_MODE_ROTATION_ROTATE90)), (1080, 1920));
+        assert_eq!(turned((1920, 1080), turn_of(DXGI_MODE_ROTATION_ROTATE270)), (1080, 1920));
+        assert_eq!(turned((1920, 1080), turn_of(DXGI_MODE_ROTATION_ROTATE180)), (1920, 1080));
+        assert_eq!(turn_of(DXGI_MODE_ROTATION_UNSPECIFIED), D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+    }
+
+    /// cargo test -p media -- --ignored turned_the_right_way
+    #[test]
+    #[ignore = "needs a graphics card that can turn pictures"]
+    fn pictures_are_turned_the_right_way() {
+        const W: u32 = 256;
+        const H: u32 = 128;
+        let adapter = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().unwrap().EnumAdapters1(0).unwrap() };
+        let mut p = Pipe::new(make_gpu(&adapter).unwrap(), Source::Test(vec![]), vec![], vec![], Attached::new(), 0);
+        assert!(p.gpu.turns().unwrap());
+        // White in the top left quarter, and black elsewhere.
+        let from: Vec<u32> = (0..W * H).map(|i| if i % W < W / 2 && i / W < H / 2 { 0xFFFF_FFFF } else { 0xFF00_0000 }).collect();
+        let tex = p.texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_RESOURCE_MISC_FLAG(0)).unwrap();
+        unsafe { p.gpu.ctx.UpdateSubresource(&tex, 0, None, from.as_ptr().cast(), W * 4, 0) };
+        // Which quarter is white then: to the right, and below.
+        for (r, white) in [
+            (DXGI_MODE_ROTATION_IDENTITY, (false, false)),
+            (DXGI_MODE_ROTATION_ROTATE90, (true, false)),
+            (DXGI_MODE_ROTATION_ROTATE180, (true, true)),
+            (DXGI_MODE_ROTATION_ROTATE270, (false, true)),
+        ] {
+            p.take(&tex, turn_of(r)).unwrap();
+            let (w, h) = p.size;
+            assert_eq!((w, h), turned((W, H), turn_of(r)));
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut copy = None;
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                p.gpu.device.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+                let copy = copy.unwrap();
+                p.gpu.ctx.CopyResource(&copy, p.clean.as_ref().unwrap());
+                p.gpu.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            }
+            for (right, below) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (x, y) = (w / 4 + if right { w / 2 } else { 0 }, h / 4 + if below { h / 2 } else { 0 });
+                // SAFETY: the point is inside the picture, which stays mapped until its texture is gone.
+                let green = unsafe { *m.pData.cast::<u8>().add((y * m.RowPitch + x * 4 + 1) as usize) };
+                assert_eq!(green > 128, (right, below) == white, "{r:?} at {x} {y}: {green}");
+            }
+        }
+    }
 
     /// cargo test -p media -- --ignored positions
     #[test]

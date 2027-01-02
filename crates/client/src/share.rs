@@ -134,6 +134,11 @@ fn busy() -> Refusal {
     Refusal { text: "It is in use through another server. Try again when they are done.".into(), busy: true }
 }
 
+/// Everyone gets the same video, so an owner has to play what the others do.
+fn no_common_codec() -> Refusal {
+    Refusal { text: "Somebody else is watching, and there is no video format that both browsers can play. Try again when they are done, or use another browser.".into(), busy: true }
+}
+
 /// Current media key. Everyone watching holds the same one; it changes whenever somebody joins
 /// or leaves, so nobody can read what was sent before or after their visit.
 struct MediaKey {
@@ -263,17 +268,21 @@ impl Shared {
             if let Some(v) = viewers.remove(id) {
                 let _ = v.out.try_send(ToViewer::Bye { text: why.into(), busy: false });
             }
-            // For one that does not read its last message.
-            let viewer = *id as u32;
-            if let Some(c) = self.links[link_of(*id)].cmd.lock().unwrap().clone() {
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let _ = c.send(HostCmd::Drop { viewer });
-                });
-            }
+            self.drop_soon(*id);
         }
         if !ids.is_empty() {
             self.rekey(viewers);
+        }
+    }
+
+    /// For a viewer that does not read its last messages.
+    fn drop_soon(&self, id: Id) {
+        let viewer = id as u32;
+        if let Some(c) = self.links[link_of(id)].cmd.lock().unwrap().clone() {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = c.send(HostCmd::Drop { viewer });
+            });
         }
     }
 
@@ -495,6 +504,9 @@ impl Shared {
             }
         }
         if !v.guest() {
+            if self.common_codecs(viewers.values().chain([&v])).is_empty() {
+                return Err(no_common_codec());
+            }
             let _ = v.out.try_send(self.displays());
         }
         // The first one hears it from the media thread, where that runs.
@@ -503,7 +515,7 @@ impl Shared {
         }
         self.active.store(link_of(id), Relaxed);
         viewers.insert(id, v);
-        self.rekey(&viewers);
+        self.rekey(&mut viewers);
         if self.sharing.lock().unwrap().is_some() {
             self.announce(&viewers);
         }
@@ -515,7 +527,7 @@ impl Shared {
     fn leave(&self, id: Id) {
         let mut viewers = self.viewers.lock().unwrap();
         if viewers.remove(&id).is_some() {
-            self.rekey(&viewers);
+            self.rekey(&mut viewers);
         }
         if *self.sharing.lock().unwrap() == Some(id) {
             self.stop_sharing(&mut viewers);
@@ -569,12 +581,20 @@ impl Shared {
         ok
     }
 
-    fn rekey(&self, viewers: &Viewers) {
+    fn rekey(&self, viewers: &mut Viewers) {
         let mut k = self.media_key.write().unwrap();
         *k = new_key(k.epoch.wrapping_add(1));
-        for v in viewers.values() {
-            let _ = v.out.try_send(ToViewer::Key { epoch: k.epoch, key: wire::b64(&k.raw) });
-        }
+        viewers.retain(|id, v| {
+            let told = v.out.try_send(ToViewer::Key { epoch: k.epoch, key: wire::b64(&k.raw) });
+            // So much waits for it that there is no room for the key, without which it would see nothing
+            // more. Its visit ends, and it connects again once it can. One that is closed is leaving.
+            let full = matches!(told, Err(mpsc::error::TrySendError::Full(_)));
+            if full {
+                eprintln!("viewer {} does not keep up, and has to connect again", e2e::fingerprint(&v.key));
+                self.drop_soon(*id);
+            }
+            !full
+        });
         self.idr.store(true, Relaxed);
         self.note_watchers(viewers);
     }
@@ -613,8 +633,12 @@ impl Shared {
 
     /// Codecs every owner can play, best first.
     fn codecs(&self) -> Vec<Codec> {
-        let v = self.viewers.lock().unwrap();
-        self.cfg.share.codecs.iter().copied().filter(|c| v.values().filter(|v| !v.guest()).all(|v| v.codecs.contains(c))).collect()
+        self.common_codecs(self.viewers.lock().unwrap().values())
+    }
+
+    fn common_codecs<'a>(&self, viewers: impl Iterator<Item = &'a ViewerState>) -> Vec<Codec> {
+        let owners: Vec<_> = viewers.filter(|v| !v.guest()).collect();
+        self.cfg.share.codecs.iter().copied().filter(|c| owners.iter().all(|v| v.codecs.contains(c))).collect()
     }
 
     /// How this machine is connected, for the log.
@@ -1615,10 +1639,11 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
         Ok(b)
     };
     let guest = role == Role::Guest;
+    let first = serde_json::from_slice(&read(&mut r).await?)?;
     // Guests have no PIN: what they may do is little, unless an owner gives them more, and only while
     // that owner shares.
     let lock = pin::stored(&sh.cfg.dir).filter(|_| !guest);
-    let (codecs, unlock) = match serde_json::from_slice(&read(&mut r).await?)? {
+    let (codecs, unlock) = match first {
         ToHost::Hello { mut codecs, more, unlock } => {
             codecs.extend(more.iter().filter_map(|c| Codec::named(c)));
             (codecs, unlock)
@@ -1632,7 +1657,7 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
     };
     // Held until the visit ends.
     let mut visit = lock.as_ref().and_then(|l| sh.resume(&who, l, unlock));
-    if let Some(lock) = lock.filter(|_| visit.is_none()) {
+    if lock.is_some() && visit.is_none() {
         let until = tokio::time::Instant::now() + PIN_TIME;
         let mut wrong = false;
         let left = || if by_login { Ok(trust.login_tries_left()) } else { trust.tries_left(&who) };
@@ -1656,6 +1681,8 @@ async fn viewer(sh: Arc<Shared>, link: usize, id: Arc<Identity>, cmd: mpsc::Unbo
                     break pin;
                 }
             };
+            // Read again, as it may have been changed since, perhaps because somebody knows the old one.
+            let Some(lock) = pin::stored(&sh.cfg.dir) else { break };
             let counted = if by_login { trust.take_login_try()? } else { trust.take_try(&who)? };
             let stored = lock.clone();
             if counted && tokio::task::spawn_blocking(move || pin::matches(&stored, &given)).await? {
@@ -2215,6 +2242,38 @@ mod tests {
         assert!(sh.viewers.lock().unwrap().is_empty());
         assert_eq!(*sh.links[1].stale.lock().unwrap(), [[4; 32]]);
         assert!(sh.links[0].stale.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owners_need_a_codec_in_common() {
+        let (sh, dir) = shared();
+        sh.admit(1, someone(1, Role::Owner, &[Codec::Hevc]).0).unwrap();
+        assert!(sh.admit(2, someone(2, Role::Owner, &[Codec::H264]).0).unwrap_err().busy);
+        assert_eq!(sh.codecs(), [Codec::Hevc], "whoever was there goes on");
+        sh.admit(2, someone(2, Role::Owner, BOTH).0).unwrap();
+        sh.leave(1);
+        sh.admit(3, someone(3, Role::Owner, &[Codec::H264]).0).unwrap();
+        assert_eq!(sh.codecs(), [Codec::H264]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nobody_stays_without_the_key() {
+        let (sh, dir) = shared();
+        let (slow, mut rx) = someone(1, Role::Owner, BOTH);
+        sh.admit(1, slow).unwrap();
+        let (quick, mut other) = someone(2, Role::Owner, BOTH);
+        sh.admit(2, quick).unwrap();
+        while sh.viewers.lock().unwrap()[&1].out.try_send(ToViewer::Pong { id: 0 }).is_ok() {}
+        sh.admit(3, someone(3, Role::Owner, BOTH).0).unwrap();
+        assert!(!sh.viewers.lock().unwrap().contains_key(&1), "has to connect again");
+        while rx.try_recv().is_ok() {}
+        assert!(rx.is_closed());
+        let now = sh.media_key.read().unwrap().epoch;
+        assert!(std::iter::from_fn(|| other.try_recv().ok()).any(|m| matches!(m, ToViewer::Key { epoch, .. } if epoch == now)));
+        sh.leave(1);
+        assert_eq!(sh.viewers.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

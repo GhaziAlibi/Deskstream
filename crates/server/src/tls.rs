@@ -11,7 +11,7 @@ use rustls::{
 };
 use std::{
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub struct Tls {
@@ -52,13 +52,19 @@ pub fn sha256(d: &[u8]) -> Vec<u8> {
 /// Browsers accept a pinned certificate only if it is P-256 and valid for at most 14 days.
 fn self_signed(c: &Config, key: &rcgen::KeyPair) -> Result<(Arc<CertifiedKey>, Vec<u8>)> {
     let mut p = rcgen::CertificateParams::new(vec![c.domain.clone()])?;
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
     p.not_before = (now - Duration::from_secs(3600)).into();
     p.not_after = (now + Duration::from_secs(13 * 86400)).into();
     let cert = p.self_signed(key)?.der().clone();
     let hash = sha256(&cert);
     let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     Ok((Arc::new(CertifiedKey::new(vec![cert], any_supported_type(&der)?)), hash))
+}
+
+/// Whether a certificate made then should be replaced, well before it ends. Also when the clock was
+/// ahead back then, as such a one is not valid yet.
+fn is_old(made: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(made).map_or(true, |age| age >= Duration::from_secs(10 * 86400))
 }
 
 pub async fn setup(c: &Config) -> Result<Tls> {
@@ -140,9 +146,13 @@ pub async fn setup(c: &Config) -> Result<Tls> {
         let r = Arc::new(Swappable(RwLock::new(ck)));
         let (r2, c, h) = (r.clone(), c.clone(), cert_hash.clone());
         tokio::spawn(async move {
+            let mut made = SystemTime::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(10 * 86400)).await;
-                if let Ok((ck, hash)) = self_signed(&c, &key) {
+                // One long sleep would not count the time in which the computer itself sleeps.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let now = SystemTime::now();
+                if is_old(made, now) && let Ok((ck, hash)) = self_signed(&c, &key) {
+                    made = now;
                     *r2.0.write().unwrap() = ck;
                     *h.write().unwrap() = Some(hash);
                 }
@@ -170,4 +180,18 @@ pub async fn setup(c: &Config) -> Result<Tls> {
 
 fn webpki_roots() -> &'static [rustls::pki_types::TrustAnchor<'static>] {
     webpki_roots::TLS_SERVER_ROOTS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificates_are_renewed_by_the_clock() {
+        let made = SystemTime::now();
+        let after = |days: u64| made + Duration::from_secs(days * 86400);
+        assert!(!is_old(made, made) && !is_old(made, after(9)));
+        assert!(is_old(made, after(10)) && is_old(made, after(15)));
+        assert!(is_old(after(1), made), "the clock was set back");
+    }
 }
