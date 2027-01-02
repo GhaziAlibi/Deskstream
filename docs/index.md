@@ -2,9 +2,12 @@
 
 Share a Windows or Linux screen at 120 fps through your own server, and watch and control it from any current browser, or from a [window of its own](desktop-viewer.md).
 
-```
-computer you share ──QUIC──▶ your server (relay) ──QUIC──▶ device you watch from
-capture, encode, encrypt      passes on ciphertext          decrypt, decode, draw
+```mermaid
+flowchart LR
+    A["<b>Computer you share</b><br/>capture, encode, encrypt"]
+    B["<b>Your server (relay)</b><br/>passes on ciphertext"]
+    C["<b>Device you watch from</b><br/>decrypt, decode, draw"]
+    A -- QUIC --> B -- QUIC --> C
 ```
 
 There are three places, and each needs something else:

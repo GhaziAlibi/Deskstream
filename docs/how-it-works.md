@@ -1,7 +1,11 @@
 # How it works
 
-```
-computer (capture, encode, encrypt) ──QUIC──▶ relay on your server ──QUIC──▶ browser (decrypt, decode, draw)
+```mermaid
+flowchart LR
+    A["<b>Computer</b><br/>capture, encode, encrypt"]
+    B["<b>Relay on your server</b>"]
+    C["<b>Browser</b><br/>decrypt, decode, draw"]
+    A -- QUIC --> B -- QUIC --> C
 ```
 
 There is no WebRTC. Media goes over QUIC (WebTransport in the browser), and over a WebSocket on TCP where UDP is blocked. Both use the same port.
