@@ -5,48 +5,54 @@ mod ask;
 mod decode;
 mod keys;
 mod link;
+mod paint;
+mod relay;
 mod sound;
+mod start;
 mod state;
 mod stream;
+mod view;
 mod window;
 
 use anyhow::{Context, Result, bail};
-use net::{Answer, Extra, Known};
-use serde::Deserialize;
+use ask::Asks;
+use link::{Most, Visit};
+use relay::Relay;
+use start::Act;
 use state::State;
 use std::{
     collections::BTreeMap,
-    io::IsTerminal,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicU32, mpsc},
+    sync::{Arc, Mutex},
 };
-use wire::{e2e, msg::HostEntry};
 
 const HELP: &str = "\
 deskstream-view: see and use a shared machine
 
-  deskstream-view                     choose a machine on the server used before
-  deskstream-view SERVER [MACHINE]    open a machine; SERVER is its address
+  deskstream-view                     open the window with your machines
+  deskstream-view SERVER [MACHINE]    the same for a server at this address, or open one of its machines
   deskstream-view LINK                open the machine that made this pairing link
   deskstream-view list [SERVER]       print the machines
   deskstream-view pair [SERVER] CODE  open the machine that made this pairing code
   deskstream-view forget SERVER       forget a server, its login and its machines
 
-  --full-screen      start with that
+  --full-screen      show machines in full screen
   --height N         at most this many lines, for a slow connection
   --mbps N           at most this many megabits a second
   --tcp              do not try QUIC
-  --picture FILE     save one picture of the screen as PNG, and leave
+  --picture FILE     without a window to use: save one picture of the screen as PNG, and leave
   --statistics       with --picture: print how well it went
   --state FILE       where to remember things
 
-In the window, Ctrl+Alt and
+While watching, the controls are at the top edge of the window. Or press Ctrl+Alt and
   F  full screen        G  capture the mouse, for games     D  next display
   S  statistics         Q  leave                            End  Ctrl+Alt+Del on the machine";
 
-/// How to show it.
-pub struct Look {
+/// What the options say.
+pub struct Opt {
     pub full: bool,
+    pub tcp: bool,
+    pub most: Most,
     pub picture: Option<PathBuf>,
     pub stats: bool,
 }
@@ -75,181 +81,6 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args> {
         }
     }
     Ok(a)
-}
-
-/// Whom to open.
-#[derive(Debug, PartialEq)]
-struct Machine {
-    name: String,
-    key: [u8; 32],
-    /// From a pairing code or link.
-    secret: Option<Vec<u8>>,
-}
-
-/// A pairing link: the server and the machine.
-fn parse_link(l: &str) -> Result<Option<(String, Machine)>> {
-    let Some((server, rest)) = l.split_once("#pair=") else { return Ok(None) };
-    let broken = || format!("this pairing link is incomplete; copy all of it, in quotes: '{}#pair=...'", server);
-    let mut p = rest.split('.');
-    let (Some(name), Some(key), Some(secret), None) = (p.next(), p.next(), p.next(), p.next()) else { bail!(broken()) };
-    let key = wire::unb64_32(key).with_context(broken)?;
-    let secret = wire::unb64(secret).filter(|s| s.len() == 16).with_context(broken)?;
-    Ok(Some((server.trim_end_matches('/').into(), Machine { name: name.into(), key, secret: Some(secret) })))
-}
-
-/// What the page is told, see the server's `/config.json`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Page {
-    #[serde(default)]
-    tcp: bool,
-    #[serde(default)]
-    ticket: Option<String>,
-}
-
-struct App {
-    state: State,
-    url: String,
-    known: Known,
-    tcp: bool,
-    ticket: Option<String>,
-}
-
-impl App {
-    fn server(&mut self) -> &mut state::Server {
-        self.state.servers.entry(self.url.clone()).or_default()
-    }
-
-    async fn request(&mut self, path: &str, json: Option<String>) -> Result<Answer> {
-        let cookie = self.server().cookie.clone();
-        net::request(&self.url, &self.known, path, cookie.as_deref(), json).await
-    }
-
-    /// Finds out what the server wants. The first time, asks about a certificate that nobody vouches for.
-    async fn meet(mut state: State, address: &str, tcp: bool) -> Result<Self> {
-        let (url, own) = net::parse(address)?;
-        let known = match state.servers.get(&url).and_then(|s| s.key.clone()) {
-            Some(k) => Known::Key(k),
-            None if own => Known::New(Arc::new(Mutex::new(None))),
-            None => Known::Public,
-        };
-        state.servers.entry(url.clone()).or_default();
-        let mut app = Self { state, url, known, tcp, ticket: None };
-        let page = app.page().await?;
-        if let Known::New(slot) = &app.known {
-            let key = slot.lock().unwrap().clone().context("the server showed no certificate")?;
-            if std::io::stdin().is_terminal() {
-                eprintln!("{} has a certificate of its own, with this key:\n  {key}", app.url);
-                eprintln!("It should be the server_key that the server prints when it starts.");
-                if !ask::line("Go on, and trust it from now on? [y/N]")?.to_lowercase().starts_with('y') {
-                    bail!("stopped");
-                }
-            }
-            app.known = Known::Key(key.clone());
-            app.server().key = Some(key);
-        }
-        app.tcp |= page.tcp;
-        app.ticket = page.ticket;
-        app.state.save()?;
-        Ok(app)
-    }
-
-    async fn page(&mut self) -> Result<Page> {
-        let a = self.request("/config.json", None).await?;
-        let hint = "is there a deskstream server, or a proxy with a login of its own in front of it? That only works in a browser";
-        serde_json::from_slice(&a.body).ok().filter(|_| a.status == 200).with_context(|| format!("{} answered {}; {hint}", self.url, a.status))
-    }
-
-    async fn log_in(&mut self, why: &str) -> Result<()> {
-        eprintln!("{why}");
-        for _ in 0..3 {
-            let user = ask::line("User:")?;
-            let password = ask::secret("Password:")?;
-            let a = self.request("/login", Some(serde_json::json!({ "user": user, "password": password }).to_string())).await?;
-            match a.status {
-                204 | 200 => {
-                    let cookie = a.header("set-cookie").and_then(|c| c.split(';').next()).context("the server sent no login")?;
-                    self.server().cookie = Some(cookie.into());
-                    self.state.save()?;
-                    self.ticket = self.page().await?.ticket;
-                    return if self.ticket.is_some() { Ok(()) } else { bail!("the server did not accept the login") };
-                }
-                403 => eprintln!("The user or the password is wrong."),
-                429 => bail!("too many wrong tries; wait 15 minutes, then try again"),
-                s => bail!("the server answered {s}"),
-            }
-        }
-        bail!("not logged in")
-    }
-
-    /// Asks the relay something, after logging in if it wants that.
-    async fn ask(&mut self, role: &str, pair: Option<String>) -> Result<wire::msg::AuthResult> {
-        loop {
-            let mut c = net::connect_to_page(&self.url, &self.known, self.tcp).await?;
-            let r = c.ask(&self.state.identity()?, role, Extra { pair: pair.clone(), login: self.ticket.clone(), ..Default::default() }).await?;
-            c.session.close("done");
-            if r.ok {
-                return Ok(r);
-            }
-            let why = r.error.unwrap_or("the server refused".into());
-            if !r.login {
-                bail!(why);
-            }
-            self.log_in(&why).await?;
-        }
-    }
-
-    async fn list(&mut self) -> Result<Vec<HostEntry>> {
-        Ok(self.ask("list", None).await?.hosts)
-    }
-
-    /// Finds the machine that made a code.
-    async fn find(&mut self, code: &str) -> Result<Machine> {
-        let secret = e2e::code_secret(code).to_vec();
-        let r = self.ask("find", Some(e2e::pair_id(&secret))).await?;
-        let h = r.hosts.into_iter().next().context("the server found no machine")?;
-        let key = wire::unb64_32(&h.key).context("bad key")?;
-        // The relay names the machine; only the machine itself can prove that it knows the code.
-        if r.proof.as_deref() != Some(e2e::host_proof(&secret, &h.name, &key).as_str()) {
-            bail!("the machine could not prove that this code is its own");
-        }
-        Ok(Machine { name: h.name, key, secret: Some(secret) })
-    }
-
-    /// The key to expect of a machine: the one it had before, or what the server says of a new one.
-    fn known_as(&mut self, h: &HostEntry) -> Result<Machine> {
-        let k = self.server().machines.get(&h.name).unwrap_or(&h.key);
-        Ok(Machine { name: h.name.clone(), key: wire::unb64_32(k).context("bad key")?, secret: None })
-    }
-
-    async fn choose(&mut self) -> Result<Machine> {
-        loop {
-            let mut all = self.list().await?;
-            if all.is_empty() {
-                eprintln!("There is no machine for you on {} yet.\nRun `deskstream pair` on the one you want to see.", self.url);
-                return self.find(&code(ask::line("Pairing code:")?)?).await;
-            }
-            all.sort_by_key(|h| !h.online);
-            if all.len() == 1 && all[0].online {
-                return self.known_as(&all[0]);
-            }
-            for (i, h) in all.iter().enumerate() {
-                eprintln!("{:3}  {}{}", i + 1, h.name, if h.online { "" } else { "  (offline)" });
-            }
-            let a = ask::line("Which one?")?;
-            if let Some(h) = a.parse::<usize>().ok().and_then(|n| all.get(n.wrapping_sub(1))).or_else(|| all.iter().find(|h| h.name == a)) {
-                return self.known_as(h);
-            }
-        }
-    }
-}
-
-fn code(typed: String) -> Result<String> {
-    let c: String = typed.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
-    if c.len() != 8 {
-        bail!("a pairing code has 8 letters and digits");
-    }
-    Ok(c)
 }
 
 fn which_server(state: &State, given: Option<&String>) -> Result<String> {
@@ -290,11 +121,14 @@ fn run(a: Args) -> Result<()> {
         return Ok(());
     }
     let number = |n: &str| a.values.get(n).map(|v| v.parse::<u32>().ok().filter(|v| *v > 0).with_context(|| format!("{n} needs a number"))).transpose();
-    let (max_height, max_mbps) = (number("--height")?, number("--mbps")?);
-    let look = Look { full: a.flags.contains(&"--full-screen"), picture: a.values.get("--picture").map(Into::into), stats: a.flags.contains(&"--statistics") };
-    let tcp = a.flags.contains(&"--tcp");
-    let mut state = State::load(a.values.get("--state").map(PathBuf::from).map_or_else(state::usual, Ok)?)?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let opt = Opt {
+        full: a.flags.contains(&"--full-screen"),
+        tcp: a.flags.contains(&"--tcp"),
+        most: Most { height: number("--height")?, mbps: number("--mbps")? },
+        picture: a.values.get("--picture").map(Into::into),
+        stats: a.flags.contains(&"--statistics"),
+    };
+    let state = State::load(a.values.get("--state").map(PathBuf::from).map_or_else(state::usual, Ok)?)?;
     let words: Vec<&String> = a.words.iter().collect();
     let (command, rest) = match words.split_first() {
         Some((c, rest)) if ["list", "pair", "forget"].contains(&c.as_str()) => (c.as_str(), rest),
@@ -309,73 +143,87 @@ fn run(a: Args) -> Result<()> {
     }
     if command == "forget" {
         let url = net::parse(rest.first().context("which server? See --help")?)?.0;
+        let mut state = state;
         if state.servers.remove(&url).is_none() {
             bail!("{url} is not known here");
         }
         return state.save();
     }
-    let (server, last) = match (command, rest) {
-        ("pair", [c]) => (which_server(&state, None)?, Some(*c)),
-        ("pair", []) => bail!("which code? See --help"),
-        (_, r) => (which_server(&state, r.first().copied())?, r.get(1).copied()),
-    };
-    let link = parse_link(&server)?;
-    let address = link.as_ref().map_or(server.as_str(), |l| &l.0);
-    let mut app = rt.block_on(App::meet(state, address, tcp))?;
-    if command == "list" {
-        for h in rt.block_on(app.list())? {
-            println!("{}{}", h.name, if h.online { "" } else { "  (offline)" });
-        }
-        return Ok(());
+    if command == "pair" && rest.is_empty() {
+        bail!("which code? See --help");
     }
-    let machine = match (link, command, last) {
-        (Some((_, m)), _, _) => m,
-        (_, "pair", Some(c)) => rt.block_on(app.find(&code(c.clone())?))?,
-        (_, _, Some(name)) => {
-            // Without asking for the list if possible, as those who came with a link may have no login.
-            let key = match app.server().machines.get(name).cloned() {
-                Some(k) => k,
-                None => rt.block_on(app.list())?.into_iter().find(|h| h.name == *name)
-                    .with_context(|| format!("there is no machine {name} for you on {}; pair with it first", app.url))?.key,
-            };
-            Machine { name: name.clone(), key: wire::unb64_32(&key).context("bad key")?, secret: None }
+    let rt = tokio::runtime::Runtime::new()?;
+    let r = match &opt.picture {
+        None if command != "list" => {
+            let first = first(&state, command, rest)?;
+            #[cfg(windows)]
+            leave_console();
+            window::run(&rt, Arc::new(Mutex::new(state)), &opt, first)
         }
-        _ => rt.block_on(app.choose())?,
+        file => script(&rt, state, &opt, command, rest, file.as_ref()),
     };
-    let r = watch(&rt, app, machine, (max_height, max_mbps), &look);
     // Without waiting for an answer to a question in the terminal.
     rt.shutdown_background();
     r
 }
 
-fn watch(rt: &tokio::runtime::Runtime, mut app: App, m: Machine, most: (Option<u32>, Option<u32>), look: &Look) -> Result<()> {
-    window::init();
-    let (tx, rx) = mpsc::channel();
-    let ui = Arc::new(link::Ui { tx, picture: Mutex::new(None), decoding: AtomicU32::new(0) });
-    let (up, down) = tokio::sync::mpsc::unbounded_channel();
-    let visit = link::Visit {
-        server: app.url.clone(),
-        known: app.known.clone(),
-        over_tcp: app.tcp,
-        id: app.state.identity()?,
-        name: m.name.clone(),
-        key: m.key,
-        secret: m.secret,
-        ticket: app.ticket.clone(),
-        unlock: None,
-        max_height: most.0,
-        max_mbps: most.1,
-        entered: Some(Box::new(move || {
-            app.server().machines.insert(m.name, wire::b64(&m.key));
-            if let Err(e) = app.state.save() {
-                eprintln!("{e:#}");
-            }
-        })),
+/// What the window does first.
+fn first(state: &State, command: &str, rest: &[&String]) -> Result<Option<Act>> {
+    let add = |address: &str, code: &str| Some(Act::Add { address: address.into(), code: code.into() });
+    Ok(match (command, rest) {
+        ("pair", [code]) => {
+            relay::code(code)?;
+            // With several, the person says which one.
+            let mut all = state.servers.keys();
+            add(all.next().filter(|_| all.next().is_none()).map_or("", |u| u), code)
+        }
+        ("pair", [server, code, ..]) => {
+            relay::code(code)?;
+            add(server, code)
+        }
+        (_, []) => None,
+        (_, [server]) => {
+            relay::parse_link(server)?;
+            add(server, "")
+        }
+        (_, [server, name, ..]) => Some(Act::Open { url: net::parse(server)?.0, name: name.to_string() }),
+    })
+}
+
+/// What needs no window to use. Questions are in the terminal.
+fn script(rt: &tokio::runtime::Runtime, state: State, opt: &Opt, command: &str, rest: &[&String], picture: Option<&PathBuf>) -> Result<()> {
+    let (server, last) = match (command, rest) {
+        ("pair", [c]) => (which_server(&state, None)?, Some(*c)),
+        (_, r) => (which_server(&state, r.first().copied())?, r.get(1).copied()),
     };
-    rt.spawn(link::stay(visit, down, up.clone(), ui.clone()));
-    match window::run(rx, ui, up, look)? {
-        Some(why) => bail!(why),
-        None => Ok(()),
+    let link = relay::parse_link(&server)?;
+    let address = link.as_ref().map_or(server.as_str(), |l| &l.0);
+    let mut relay = rt.block_on(Relay::meet(Arc::new(Mutex::new(state)), address, opt.tcp, Asks::Terminal))?;
+    let Some(file) = picture.filter(|_| command != "list") else {
+        for h in rt.block_on(relay.list())? {
+            println!("{}{}", h.name, if h.online { "" } else { "  (offline)" });
+        }
+        return Ok(());
+    };
+    let machine = match (link, command, last) {
+        (Some((_, m)), _, _) => m,
+        (_, "pair", Some(c)) => rt.block_on(relay.find(&relay::code(c)?))?,
+        (_, _, Some(name)) => rt.block_on(relay.named(name))?,
+        _ => rt.block_on(relay.choose())?,
+    };
+    window::picture(rt, opt, file, Visit::new(relay, machine, opt.most))
+}
+
+/// Started from a menu, this program needs no console. Windows 11 makes none, see `build.rs`; older ones
+/// have made one that nobody else uses.
+#[cfg(windows)]
+fn leave_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    // SAFETY: plain calls with room for two numbers.
+    unsafe {
+        if GetConsoleProcessList(&mut [0; 2]) == 1 {
+            let _ = FreeConsole();
+        }
     }
 }
 
@@ -392,15 +240,20 @@ mod tests {
     }
 
     #[test]
-    fn links_and_codes() {
-        let (key, secret) = (wire::b64(&[1; 32]), wire::b64(&[2; 16]));
-        let l = parse_link(&format!("https://h:8443/#pair=desk.{key}.{secret}")).unwrap().unwrap();
-        assert_eq!(l, ("https://h:8443".into(), Machine { name: "desk".into(), key: [1; 32], secret: Some(vec![2; 16]) }));
-        assert!(parse_link("https://h:8443").unwrap().is_none());
-        for bad in ["", "desk", "desk.x.y", &format!("desk.{key}"), &format!("desk.{key}.{secret}.z")] {
-            assert!(parse_link(&format!("https://h/#pair={bad}")).is_err(), "{bad}");
-        }
-        assert_eq!(code("ab2c-d3ef ".into()).unwrap(), "AB2CD3EF");
-        assert!(code("abc".into()).is_err());
+    fn what_the_window_does_first() {
+        let mut s = State::load(std::env::temp_dir().join("deskstream-view-none")).unwrap();
+        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let first = |s: &State, command: &str, w: &[&str]| first(s, command, &words(w).iter().collect::<Vec<_>>());
+        let add = |address: &str, code: &str| Some(Act::Add { address: address.into(), code: code.into() });
+        assert_eq!(first(&s, "", &[]).unwrap(), None);
+        assert_eq!(first(&s, "", &["h"]).unwrap(), add("h", ""));
+        assert_eq!(first(&s, "", &["192.0.2.1", "desk"]).unwrap(), Some(Act::Open { url: "https://192.0.2.1:8443".into(), name: "desk".into() }));
+        assert_eq!(first(&s, "pair", &["h", "AB2C-D3EF"]).unwrap(), add("h", "AB2C-D3EF"));
+        assert!(first(&s, "pair", &["h", "AB"]).is_err() && first(&s, "", &["https://h/#pair=x"]).is_err());
+        assert_eq!(first(&s, "pair", &["AB2C-D3EF"]).unwrap(), add("", "AB2C-D3EF"));
+        s.servers.insert("https://a".into(), Default::default());
+        assert_eq!(first(&s, "pair", &["AB2C-D3EF"]).unwrap(), add("https://a", "AB2C-D3EF"));
+        s.servers.insert("https://b".into(), Default::default());
+        assert_eq!(first(&s, "pair", &["AB2C-D3EF"]).unwrap(), add("", "AB2C-D3EF"));
     }
 }

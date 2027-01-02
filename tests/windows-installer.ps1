@@ -6,6 +6,7 @@ $dir = "$env:LOCALAPPDATA\Programs\Deskstream"
 $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Deskstream'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Deskstream.lnk"
+$viewer = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Deskstream Viewer.lnk"
 $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 
 function Check($what, [bool]$ok) { if (-not $ok) { throw "FAIL  $what" }; Write-Host "ok    $what" }
@@ -30,6 +31,7 @@ $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 Check 'a new terminal finds the command' ((where.exe deskstream) -contains "$dir\deskstream.exe")
 $env:PATH = $mine
 Check 'the Start menu opens the window' ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq "$dir\deskstream-ui.exe")
+Check 'and the viewer' ((New-Object -ComObject WScript.Shell).CreateShortcut($viewer).TargetPath -eq "$dir\deskstream-view.exe")
 Check 'is in the list of apps' ((Get-ItemProperty $uninstall).DisplayName -eq 'Deskstream')
 Check 'does not start at login unless asked to' (-not (Get-ItemProperty $run -ErrorAction Ignore).Deskstream)
 
@@ -58,7 +60,7 @@ Start-Process "$dir\uninstall.exe" '/S' -Wait
 # The uninstaller goes on from a copy of itself.
 for ($i = 0; $i -lt 60 -and (Test-Path $uninstall); $i++) { Start-Sleep -Milliseconds 500 }
 Start-Sleep 1
-Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\deskstream-input.dll") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link))
+Check 'uninstalls' (-not (Test-Path $uninstall) -and -not (Test-Path "$dir\deskstream.exe") -and -not (Test-Path "$dir\deskstream-view.exe") -and -not (Test-Path "$dir\deskstream-ui.exe") -and -not (Test-Path "$dir\deskstream-input.dll") -and -not (Test-Path "$dir\uninstall.exe") -and -not (Test-Path $link) -and -not (Test-Path $viewer))
 Check 'nothing starts at login any more' (-not (Get-ItemProperty $run -ErrorAction Ignore).DeskstreamTray)
 Check 'PATH is as before' ((UserPath) -ceq $before)
 Check 'leaves files of others alone' (Test-Path "$dir\mine.txt")

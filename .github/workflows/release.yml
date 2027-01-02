@@ -89,7 +89,7 @@ jobs:
           ./target/release/deskstream-view --help
           ./target/release/deskstream-ui help
           mkdir -p "out/$NAME"
-          cp target/release/deskstream target/release/deskstream-view target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
+          cp target/release/deskstream target/release/deskstream-view target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream-view.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
           tar -czf "out/$NAME.tar.gz" -C out "$NAME"
       - name: Keep only the libraries for the next time
         run: .github/libraries.sh only

@@ -5,6 +5,8 @@ use client::{config::Share, join, say::Offer, status::{Paired, State}, watching:
 use eframe::egui::{self, Align, Align2, CentralPanel, Color32, Context, Frame, Key, Label, Layout, Margin, Modifiers, Panel, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
 use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
 
+pub use crate::theme::begin;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Sharing,
@@ -672,13 +674,6 @@ impl App {
 fn middle(ui: &mut Ui, side: f32, add: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap().shrink2(vec2(side, 0.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add);
-}
-
-/// Typing begins here, unless something else has the keyboard already.
-pub fn begin(ui: &Ui, r: &egui::Response) {
-    if ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Enter)) {
-        r.request_focus();
-    }
 }
 
 impl eframe::App for App {

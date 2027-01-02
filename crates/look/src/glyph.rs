@@ -1,6 +1,6 @@
 //! The signs in the window, drawn as lines of one width so that they are sharp at any size and need no font.
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Glyph {
@@ -15,6 +15,8 @@ pub enum Glyph {
     Close,
     Done,
     Alert,
+    /// Look again.
+    Again,
 }
 
 /// In a square around the middle, `size` wide. The drawings are in units of 24.
@@ -101,6 +103,11 @@ pub fn draw(p: &Painter, what: Glyph, mid: Pos2, size: f32, color: Color32) {
             line(&[(12.0, 7.5), (12.0, 12.8)]);
             dot(12.0, 16.4);
         }
+        Glyph::Again => {
+            let arc: Vec<(f32, f32)> = (0..=18).map(|i| std::f32::consts::PI * (-0.25 + i as f32 / 18.0 * 1.6)).map(|a| (12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())).collect();
+            line(&arc);
+            line(&[(17.5, 2.8), (17.5, 7.0), (13.3, 7.0)]);
+        }
     }
 }
 
@@ -118,7 +125,7 @@ pub fn screen(p: &Painter, rect: Rect, lit: f32, watched: bool) {
     p.rect_filled(inner, 5.0 * u, dark.lerp_to_gamma(Color32::from_rgb(0x0f, 0x7a, 0x69), lit));
     let play = Color32::from_rgb(0x8a, 0x97, 0x9a).lerp_to_gamma(Color32::WHITE, lit);
     let c = inner.center();
-    p.add(eframe::egui::Shape::convex_polygon(vec![c + vec2(-6.0, -9.0) * u, c + vec2(9.0, 0.0) * u, c + vec2(-6.0, 9.0) * u], play, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, -9.0) * u, c + vec2(9.0, 0.0) * u, c + vec2(-6.0, 9.0) * u], play, Stroke::NONE));
     if watched {
         p.circle_filled(inner.right_top() + vec2(-8.0, 8.0) * u, 4.0 * u, crate::theme::LIVE);
     }

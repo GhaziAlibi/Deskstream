@@ -1,7 +1,7 @@
 //! The icon beside the clock: shows whether this screen is shared and watched, also while the window is
 //! closed. A program of its own, as a window that is closed then costs nothing.
 
-use crate::{close_window, icon::{self, Look}, jobs, watch::Watch};
+use crate::{close_window, icon, jobs, watch::Watch};
 use anyhow::{Context, Result};
 use client::status::State;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, thread::JoinHandle, time::Duration};
@@ -99,7 +99,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
         fn icon_pixmap(&self) -> Vec<Icon> {
             [22, 32, 48].into_iter().map(|size| {
-                let mut data = icon::draw(size, Look::of(&self.state));
+                let mut data = icon::draw(size, icon::look(&self.state));
                 // Alpha comes first here.
                 data.chunks_exact_mut(4).for_each(|p| p.rotate_right(1));
                 Icon { width: size as i32, height: size as i32, data }
@@ -150,7 +150,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::{Menu, MenuEvent, MenuItem}};
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SetTimer, TranslateMessage};
 
-    let draw = |s: &State| Icon::from_rgba(icon::draw(32, Look::of(s)), 32, 32);
+    let draw = |s: &State| Icon::from_rgba(icon::draw(32, icon::look(s)), 32, 32);
     let build = |s: &State| -> Result<(Menu, Vec<(tray_icon::menu::MenuId, Act)>)> {
         let (m, mut ids) = (Menu::new(), vec![]);
         for (label, what) in menu(s) {

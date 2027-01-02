@@ -1,13 +1,17 @@
 //! One visit to a machine: from the relay through the handshake to its last message.
 
 use crate::{
+    ask::Stopped,
     decode::{Decoder, Picture, playable},
+    relay::{Machine, Relay},
     sound::Sound,
     stream::{Encoded, Ms, Out, Receiver},
 };
 use anyhow::{Context, Result, bail};
-use net::{Extra, Known, SendStream};
+use net::{Extra, SendStream};
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
@@ -17,7 +21,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use wire::{
-    e2e::{self, Identity, Key},
+    e2e::{self, Key},
     frame,
     msg::{Display, ToHost, ToViewer},
     packet::INPUT,
@@ -69,8 +73,6 @@ pub enum ToWindow {
     Notice(String),
     /// The connection was lost and is being made again. `None`: it is back.
     Again(Option<String>),
-    /// The machine wants its PIN, which is typed elsewhere.
-    Pin,
     Stats(Stats),
     /// No more will come. The reason, unless the person asked for it.
     End(Option<String>),
@@ -95,29 +97,39 @@ pub struct Ui {
 }
 
 impl Ui {
+    pub fn end(&self, why: Option<String>) {
+        self.say(ToWindow::End(why));
+    }
+
     fn say(&self, m: ToWindow) {
         let _ = self.tx.send(m);
         crate::window::wake();
     }
 }
 
-/// Whom to visit, and as who.
+/// Whom to visit, and how.
 pub struct Visit {
-    pub server: String,
-    pub known: Known,
-    pub over_tcp: bool,
-    pub id: Identity,
-    pub name: String,
-    pub key: [u8; 32],
-    /// From a pairing code or link, until it is used up.
-    pub secret: Option<Vec<u8>>,
-    pub ticket: Option<String>,
+    relay: Relay,
+    /// Its secret is gone once it is used up.
+    machine: Machine,
     /// Stands for the PIN when connecting again.
-    pub unlock: Option<String>,
-    pub max_height: Option<u32>,
-    pub max_mbps: Option<u32>,
-    /// Runs once, when the machine lets this viewer in.
-    pub entered: Option<Box<dyn FnOnce() + Send>>,
+    unlock: Option<String>,
+    most: Most,
+    /// The machine let this viewer in.
+    seen: bool,
+}
+
+/// What a slow connection can carry.
+#[derive(Clone, Copy, Default)]
+pub struct Most {
+    pub height: Option<u32>,
+    pub mbps: Option<u32>,
+}
+
+impl Visit {
+    pub fn new(relay: Relay, machine: Machine, most: Most) -> Self {
+        Self { relay, machine, unlock: None, most, seen: false }
+    }
 }
 
 struct Job {
@@ -187,24 +199,12 @@ async fn writer(mut w: SendStream, key: Key, mut rx: mpsc::UnboundedReceiver<ToN
     Ok(())
 }
 
-/// Asks for the PIN where this program was started.
-async fn ask_pin(name: &str, left: u32, wrong: bool) -> Result<String> {
-    if wrong {
-        eprintln!("That was not the PIN. Tries left: {left}");
-    }
-    let text = format!("PIN of {name}:");
-    let p = tokio::task::spawn_blocking(move || crate::ask::secret(&text)).await??;
-    if p.is_empty() {
-        bail!("a PIN is needed");
-    }
-    Ok(p)
-}
-
 /// Watches until something ends it. An error means that trying again may help.
-pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back: &mpsc::UnboundedSender<ToNet>, ui: &Arc<Ui>, seen: &mut bool) -> Result<End> {
-    let mut c = net::connect_to_page(&v.server, &v.known, v.over_tcp).await?;
-    let extra = Extra { host: Some(v.name.clone()), pair: v.secret.as_deref().map(e2e::pair_id), login: v.ticket.clone(), ..Default::default() };
-    let r = c.ask(&v.id, "viewer", extra).await?;
+async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back: &mpsc::UnboundedSender<ToNet>, ui: &Arc<Ui>) -> Result<End> {
+    let (id, asks) = (v.relay.identity()?, v.relay.asks().clone());
+    let mut c = net::connect_to_page(&v.relay.url, &v.relay.known, v.relay.tcp).await?;
+    let extra = Extra { host: Some(v.machine.name.clone()), pair: v.machine.secret.as_deref().map(e2e::pair_id), login: v.relay.ticket.clone(), ..Default::default() };
+    let r = c.ask(&id, "viewer", extra).await?;
     if !r.ok {
         let why = r.error.unwrap_or("the server refused".into());
         if r.login {
@@ -213,10 +213,10 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
         bail!(why);
     }
     let (mut r, mut w, session) = (c.r, c.w, c.session);
-    let (pending, hello) = e2e::viewer_hello(&v.id);
+    let (pending, hello) = e2e::viewer_hello(&id);
     frame::write_json(&mut w, &hello).await?;
     let reply = tokio::time::timeout(Duration::from_secs(10), frame::read_json(&mut r)).await.context("the machine does not answer")??;
-    let (keys, finish) = pending.finish(&v.id, &v.key, &reply, v.secret.as_deref())?;
+    let (keys, finish) = pending.finish(&id, &v.machine.key, &reply, v.machine.secret.as_deref())?;
     frame::write_json(&mut w, &finish).await?;
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -246,7 +246,7 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
     if codecs.is_empty() && more.is_empty() {
         bail!("this computer has no decoder for H.264, HEVC or AV1");
     }
-    let limits = ToHost::Quality { max_height: v.max_height, max_mbps: v.max_mbps };
+    let limits = ToHost::Quality { max_height: v.most.height, max_mbps: v.most.mbps };
     send(&ToHost::Hello { codecs, more, unlock: v.unlock.clone() });
 
     let start = Instant::now();
@@ -260,26 +260,27 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
     // Input must not go out before the machine is ready for it.
     let mut open = false;
     let mut logs = false;
+    // Until it is typed. Everything else goes on meanwhile.
+    let mut pin: Option<Pin<Box<dyn Future<Output = Result<String>> + Send>>> = None;
 
     let end = loop {
         tokio::select! {
             m = inbox.recv() => match m.context("the connection was closed")?? {
                 ToViewer::Pin { left, wrong } => {
-                    ui.say(ToWindow::Pin);
-                    let pin = ask_pin(&v.name, left, wrong).await?;
-                    send(&ToHost::Pin { pin });
+                    let (asks, name) = (asks.clone(), v.machine.name.clone());
+                    pin = Some(Box::pin(async move { asks.pin(&name, wrong.then_some(left)).await }));
                 }
                 ToViewer::Unlocked { token } => v.unlock = Some(token),
                 ToViewer::Info { name, input, clipboard, audio, attention, log, .. } => {
-                    (*seen, open, logs) = (true, true, log);
+                    (open, logs) = (true, log);
                     // It has done its work: the machine knows this viewer now.
-                    v.secret = None;
-                    if let Some(f) = v.entered.take() {
-                        f();
+                    v.machine.secret = None;
+                    if !std::mem::replace(&mut v.seen, true) && let Err(e) = v.relay.entered(&v.machine.name, &v.machine.key) {
+                        eprintln!("{e:#}");
                     }
                     send(&limits);
                     ui.say(ToWindow::Again(None));
-                    ui.say(ToWindow::Offer(Offer { name: if name.is_empty() { v.name.clone() } else { name }, input, clipboard, attention }));
+                    ui.say(ToWindow::Offer(Offer { name: if name.is_empty() { v.machine.name.clone() } else { name }, input, clipboard, attention }));
                     if audio {
                         sound = Sound::open().map_err(|e| eprintln!("{e:#}")).ok();
                     }
@@ -291,7 +292,7 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
                 ToViewer::Clip { text } => ui.say(ToWindow::Clip(text)),
                 ToViewer::Pong { id } if id == ping.0 => stats.rtt = ping.1.elapsed().as_secs_f64() * 1000.0,
                 ToViewer::Error { text } => {
-                    if !*seen {
+                    if !v.seen {
                         eprintln!("{text}");
                     }
                     ui.say(ToWindow::Notice(text));
@@ -340,6 +341,10 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
                     send(&ToHost::Stats { via: via.into(), rtt, queue, fps: 0.0, decode: 0.0, waiting, lost, repaired });
                 }
             }
+            p = async { pin.as_mut().unwrap().await }, if pin.is_some() => {
+                pin = None;
+                send(&ToHost::Pin { pin: p? });
+            }
             r = &mut writing => { r??; bail!("the connection was closed") }
         }
         // Taken in rounds, as giving up on a frame can bring others.
@@ -378,19 +383,34 @@ pub async fn visit(v: &mut Visit, up: &mut mpsc::UnboundedReceiver<ToNet>, back:
     Ok(end)
 }
 
+/// An error as the person should read it. `None`: they know, as they did it.
+pub fn reason(e: &anyhow::Error) -> Option<String> {
+    (!e.is::<Stopped>()).then(|| net::plain(e))
+}
+
 /// Visits again and again until the person leaves or the machine says goodbye.
 pub async fn stay(mut v: Visit, mut up: mpsc::UnboundedReceiver<ToNet>, back: mpsc::UnboundedSender<ToNet>, ui: Arc<Ui>) {
-    let (mut seen, mut tries) = (false, 0);
+    let (mut tries, mut logged_in) = (0, false);
     let why = loop {
         let before = Instant::now();
-        let failed = match visit(&mut v, &mut up, &back, &ui, &mut seen).await {
+        let failed = match visit(&mut v, &mut up, &back, &ui).await {
             Ok(End::Left) => break None,
             Ok(End::Over(why)) => break Some(why),
-            Ok(End::Login(why)) => break Some(format!("{why} Start this program again to log in.")),
-            Err(e) => format!("{e:#}"),
+            // Right after a login, one more would not help.
+            Ok(End::Login(why)) if logged_in => break Some(why),
+            Ok(End::Login(why)) => match v.relay.log_in(&why).await {
+                Ok(()) => {
+                    logged_in = true;
+                    continue;
+                }
+                Err(e) => break reason(&e),
+            },
+            Err(e) if e.is::<Stopped>() => break None,
+            Err(e) => net::plain(&e),
         };
+        logged_in = false;
         // Never got in: it would not help. Later the machine or the network is probably on its way back.
-        if !seen {
+        if !v.seen {
             break Some(failed);
         }
         tries = if before.elapsed() > Duration::from_secs(20) { 0 } else { tries + 1 };
@@ -408,5 +428,5 @@ pub async fn stay(mut v: Visit, mut up: mpsc::UnboundedReceiver<ToNet>, back: mp
             break None;
         }
     };
-    ui.say(ToWindow::End(why));
+    ui.end(why);
 }

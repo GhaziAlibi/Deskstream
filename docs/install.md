@@ -2,7 +2,7 @@
 
 This is for the computers whose screen you share. The device you only watch from needs nothing but a browser. The server is [another program](server.md) and does not belong on these computers.
 
-You get three programs: `deskstream` (the command), `deskstream-ui` ([the window](window.md) and the icon beside the clock) and `deskstream-view` ([to watch without a browser](desktop-viewer.md)).
+You get three programs: `deskstream` (the command), `deskstream-ui` ([the window](window.md) and the icon beside the clock) and `deskstream-view` ([to watch without a browser](desktop-viewer.md)). The last two are also in the menu of programs, as **Deskstream** and **Deskstream Viewer**.
 
 ## Windows
 
@@ -44,11 +44,11 @@ In the unpacked folder:
 
 ```sh
 sudo install -m755 deskstream deskstream-view deskstream-ui /usr/local/bin/
-sudo install -Dm644 deskstream.desktop -t /usr/local/share/applications/
+sudo install -Dm644 deskstream.desktop deskstream-view.desktop -t /usr/local/share/applications/
 sudo install -Dm644 deskstream.svg -t /usr/local/share/icons/hicolor/scalable/apps/
 ```
 
-The last two put the window in the menu of programs.
+The last two put the windows in the menu of programs.
 
 Each Linux download fits only the FFmpeg version of its system. If yours says that `libavcodec.so` is missing, [compile it](development.md#build-for-linux).
 

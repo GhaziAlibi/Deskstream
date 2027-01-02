@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Deskstream Viewer
+GenericName=Remote desktop viewer
+Comment=See and use a computer that is shared with Deskstream
+Exec=deskstream-view
+Icon=deskstream
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=screen;remote;desktop;watch;
+StartupWMClass=deskstream-view

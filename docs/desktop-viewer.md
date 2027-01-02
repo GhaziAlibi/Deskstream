@@ -1,26 +1,24 @@
 # Watching without a browser
 
-`deskstream-view` shows a shared computer in a window of its own. It comes with `deskstream`.
+`deskstream-view` is a program of its own that shows a shared computer without a web engine. It comes with `deskstream`. Open **Deskstream Viewer** from the menu of programs.
 
-```sh
-deskstream-view 203.0.113.5                    # choose a machine, or pair with a code
-deskstream-view pair 203.0.113.5 CODE          # pair at once
-deskstream-view 'https://203.0.113.5:8443/#pair=...'    # open a pairing link
-```
+1. Type the address of your server.
+2. Type the pairing code that **Pair a browser** or `deskstream pair` shows on the computer you want to see. Or paste the whole pairing link instead of the address.
+3. Click **Connect**.
 
-It asks for the login, the code and the PIN in the terminal. It remembers the server and the machines, so later `deskstream-view` alone is enough.
+From then on, the window lists your computers. Click one to open it. With [a login](access.md), leave the code empty to log in and see all of them.
 
-If the connection is lost, it connects again by itself. When that needs the PIN again, the window says so, and the question is in the terminal.
+The first time, it shows the key of a server that made its own certificate, and asks whether to trust it. It also asks for the login and the PIN when they are needed.
 
-The first time, it shows the key of a server that made its own certificate, and asks whether to trust it.
+If the connection is lost, it connects again by itself.
 
 ## What works
 
 Picture, sound, mouse, keyboard, text and switching displays work. Files, recording, the microphone and sharing with guests still need a [browser](watching.md). So do servers behind a proxy with a login of its own, such as Cloudflare Access.
 
-## Keys
+## Controls and keys
 
-Hold Ctrl+Alt and press:
+Move the pointer to the middle of the top edge for the controls. Or hold Ctrl+Alt and press:
 
 | Key | What it does |
 |---|---|
@@ -35,10 +33,12 @@ In full screen, shortcuts of your own desktop go to the computer too, where the 
 
 ## Commands and options
 
+You need none of these, but they open a computer at once, for example from a shortcut. Leaving it then closes the window.
+
 | Command | What it does |
 |---|---|
-| `deskstream-view` | Choose a machine on the server used before |
-| `deskstream-view SERVER [MACHINE]` | Open a machine |
+| `deskstream-view` | Open the window |
+| `deskstream-view SERVER [MACHINE]` | Show the machines of a server, or open one of them |
 | `deskstream-view LINK` | Open the machine that made this pairing link |
 | `deskstream-view list [SERVER]` | Print the machines |
 | `deskstream-view pair [SERVER] CODE` | Open the machine that made this code |
@@ -46,11 +46,11 @@ In full screen, shortcuts of your own desktop go to the computer too, where the 
 
 | Option | What it does |
 |---|---|
-| `--full-screen` | Start in full screen |
+| `--full-screen` | Show machines in full screen |
 | `--height N` | At most this many lines, for a slow connection |
 | `--mbps N` | At most this many megabits a second |
 | `--tcp` | Do not try QUIC |
-| `--picture FILE` | Save one picture of the screen as PNG, and leave |
+| `--picture FILE` | For scripts: save one picture of the screen as PNG, and leave. Questions are in the terminal |
 | `--statistics` | With `--picture`: print how well it went |
 | `--state FILE` | Where to remember things. By default `~/.config/deskstream/viewer.json`, or `%APPDATA%\deskstream\viewer.json` |
 

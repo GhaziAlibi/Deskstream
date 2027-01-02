@@ -10,8 +10,9 @@ crates/media         capture, encoding, sound, input; linux.c is the PipeWire an
 crates/input-driver  the driver for Windows behind the mouse and keyboard that games hear
 crates/net           connections to the relay, for the two below
 crates/client        deskstream, as a library for the window too
+crates/look          colors, controls and icons of both windows
 crates/ui            deskstream-ui: the window and the icon beside the clock
-crates/viewer        deskstream-view; decode.c is the FFmpeg part, decode_windows.rs the one for Windows
+crates/viewer        deskstream-view: SDL shows the picture, and egui the rest in the same window; decode.c is the FFmpeg part, decode_windows.rs the one for Windows
 crates/server        deskstream-server
 web/                 the viewer: plain JavaScript, no build step, compiled into the relay
 deploy/              examples for the server, the installer for Windows, the packages for the AUR
@@ -82,7 +83,7 @@ node tests/allowed.mjs                                  # which addresses may co
 node tests/start.mjs                                    # join, share start and stop, and login instead of pairing
 node tests/login.mjs                                    # the login of the page, alone and behind such a proxy
 tests/portal/desktop.sh node tests/e2e.mjs              # the same on a real Wayland desktop
-tests/portal/desktop.sh node tests/window.mjs           # the window of deskstream-view: mouse, keys, sound
+tests/portal/desktop.sh node tests/window.mjs           # the window of deskstream-view: pairing, login, PIN, mouse, keys, sound
 target/release/examples/relay_load URL CODE 40 10       # relay delay and loss at 40 Mbps
 ```
 
@@ -106,7 +107,7 @@ After a release, the two AUR packages in `deploy/aur` are built from it and upda
 
 ## Not there yet
 
-- In `deskstream-view`: files, recording, the microphone, guests, and servers behind Cloudflare Access.
+- In `deskstream-view`: screen readers, files, recording, the microphone, guests, and servers behind Cloudflare Access.
 - On Linux, the lock screen of a session that is not shared.
 
 ## Not tested yet

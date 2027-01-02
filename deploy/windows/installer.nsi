@@ -98,6 +98,7 @@ Section "Deskstream" main
   !insertmacro PATH add
 
   CreateShortcut "$SMPROGRAMS\Deskstream.lnk" "$INSTDIR\deskstream-ui.exe"
+  CreateShortcut "$SMPROGRAMS\Deskstream Viewer.lnk" "$INSTDIR\deskstream-view.exe"
   ; Before, this opened a terminal at every login.
   ReadRegStr $0 HKCU "${RUN}" "Deskstream"
   ${If} $0 == '"$INSTDIR\deskstream.exe" share'
@@ -149,6 +150,7 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Deskstream.lnk"
+  Delete "$SMPROGRAMS\Deskstream Viewer.lnk"
   DeleteRegValue HKCU "${RUN}" "Deskstream"
   DeleteRegValue HKCU "${RUN}" "DeskstreamTray"
   DeleteRegKey HKCU "${KEY}"
