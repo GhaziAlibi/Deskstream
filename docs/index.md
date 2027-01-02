@@ -32,7 +32,7 @@ The server only passes the picture on. It cannot read it, see [Security](securit
 5. [Who gets in](access.md): pairing codes, a login, a PIN
 6. [Watching in a browser](watching.md): displays, quality, files, recording, sound, microphone
 7. [Guests](guests.md): let somebody else watch
-8. [Watching without a browser](desktop-viewer.md): `deskstream-view`
+8. [Watching without a browser](desktop-viewer.md): `deskstream-view`, a download of its own
 9. [The window](window.md): Deskstream on the computer you share, and its icon
 10. [Settings](settings.md): every setting, and how to find the best ones
 11. [Several servers](several-servers.md): one computer on more than one

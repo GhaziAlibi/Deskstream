@@ -1,5 +1,5 @@
-# Every change to main publishes a release: the relay's image, and the `deskstream` command for each
-# system. Pull requests, and runs started by hand, build and test the same and publish nothing.
+# Every change to main publishes a release: the relay's image, and for each system Deskstream and, on
+# its own, the viewer. Pull requests, and runs started by hand, build and test the same and publish nothing.
 name: Release
 on:
   push:
@@ -84,13 +84,17 @@ jobs:
         if: matrix.what == 'linux'
         env:
           NAME: deskstream-linux-${{ matrix.name }}-x86_64
+          VIEW: deskstream-view-linux-${{ matrix.name }}-x86_64
         run: |
           ./target/release/deskstream help
           ./target/release/deskstream-view --help
           ./target/release/deskstream-ui help
-          mkdir -p "out/$NAME"
-          cp target/release/deskstream target/release/deskstream-view target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream-view.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
-          tar -czf "out/$NAME.tar.gz" -C out "$NAME"
+          mkdir -p "out/$NAME" "out/$VIEW"
+          cp target/release/deskstream target/release/deskstream-ui deploy/deskstream.service deploy/deskstream.desktop deploy/deskstream.svg LICENSE "out/$NAME/"
+          cp target/release/deskstream-view deploy/deskstream-view.desktop LICENSE "out/$VIEW/"
+          # Under a name of its own, so that two packages do not own one file.
+          cp deploy/deskstream.svg "out/$VIEW/deskstream-view.svg"
+          for name in "$NAME" "$VIEW"; do tar -czf "out/$name.tar.gz" -C out "$name"; done
       - name: Keep only the libraries for the next time
         run: .github/libraries.sh only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -128,11 +132,13 @@ jobs:
         env: { DESKSTREAM_VERSION: "${{ needs.version.outputs.version }}" }
       - name: Pack
         run: |
-          mkdir -p out/deskstream-windows-x86_64
-          cp target/x86_64-pc-windows-gnu/release/deskstream{,-view,-ui}.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
+          mkdir -p out/deskstream{,-view}-windows-x86_64
+          cp target/x86_64-pc-windows-gnu/release/deskstream{,-ui}.exe deploy/windows-autostart.ps1 LICENSE out/deskstream-windows-x86_64/
           cp target/x86_64-pc-windows-gnu/release/deskstream_input.dll out/deskstream-windows-x86_64/deskstream-input.dll
-          (cd out && zip -r deskstream-windows-x86_64.zip deskstream-windows-x86_64)
-          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DVIEW=$PWD/out/deskstream-windows-x86_64/deskstream-view.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DINPUT=$PWD/out/deskstream-windows-x86_64/deskstream-input.dll" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+          cp target/x86_64-pc-windows-gnu/release/deskstream-view.exe LICENSE out/deskstream-view-windows-x86_64/
+          (cd out && for name in deskstream{,-view}-windows-x86_64; do zip -r "$name.zip" "$name"; done)
+          makensis -V2 -WX "-DVERSION=$VERSION" "-DEXE=$PWD/out/deskstream-windows-x86_64/deskstream.exe" "-DUI=$PWD/out/deskstream-windows-x86_64/deskstream-ui.exe" "-DINPUT=$PWD/out/deskstream-windows-x86_64/deskstream-input.dll" "-DOUT=$PWD/out/deskstream-windows-x86_64-setup.exe" deploy/windows/installer.nsi
+          makensis -V2 -WX "-DVERSION=$VERSION" "-DVIEW=$PWD/out/deskstream-view-windows-x86_64/deskstream-view.exe" "-DOUT=$PWD/out/deskstream-view-windows-x86_64-setup.exe" deploy/windows/viewer.nsi
       # Run on a real Windows below.
       - name: Tests of the driver
         run: |
@@ -164,9 +170,11 @@ jobs:
         with:
           name: windows
           path: files
-      - name: Install, update and remove it
+      - name: Install, update and remove both
         shell: powershell
-        run: ./tests/windows-installer.ps1 "$PWD\files\deskstream-windows-x86_64-setup.exe"
+        run: |
+          ./tests/windows-installer.ps1 "$PWD\files\deskstream-windows-x86_64-setup.exe"
+          ./tests/windows-viewer-installer.ps1 "$PWD\files\deskstream-view-windows-x86_64-setup.exe"
 
   # On its own, so that it stops no release.
   driver:
@@ -267,7 +275,7 @@ jobs:
           path: /home/builder/libraries
           key: aur-${{ steps.libraries.outputs.key }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
           restore-keys: aur-${{ steps.libraries.outputs.key }}-
-      - name: Build and start both
+      - name: Build and start them
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
